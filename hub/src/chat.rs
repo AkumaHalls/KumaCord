@@ -72,6 +72,9 @@ pub struct Draft {
     pub mentions: Vec<UserId>,
     pub reply_to: Option<MessageId>,
     pub reply_mention: bool,
+    /// v1.9: the sender (whose text the hub cannot read) says it carries `@todos`. The permission
+    /// check still applies below, so this only ever skips the text scan, never the bit.
+    pub mention_everyone: bool,
     /// Who may see the channel right now (v0.9): only they can be mentioned. `None`: everybody
     /// (unit tests).
     pub access: Option<std::sync::Arc<crate::access::Rules>>,
@@ -102,8 +105,11 @@ fn parse_mentions(s: &str) -> Vec<UserId> {
 /// The checks on a new channel message by `author` (run inside its insert transaction):
 /// - mentions: real people (not the author) whose `@username` or `@display name` is in the text,
 ///   at most [`MENTIONS_MAX`];
-/// - `@todos` only counts from a Moderador or above (the *effective* role: a staff member who still
-///   has to set a personal password is a member until then);
+/// - `@todos` notifies everybody only for somebody with [`vox_proto::perm::MENTION_EVERYONE`]
+///   (Discord's rule; the fixed Moderador ladder does not carry it on its own — the base role and
+///   the custom roles do);
+/// - v1.3: `@role` notifies the members of a mentionable custom role (or of any role, for a
+///   caller with [`vox_proto::perm::MANAGE_ROLES`]), exactly like Discord's role mentions;
 /// - the reply must be a message of the same channel (otherwise it is dropped), and with
 ///   `reply_mention` its author is mentioned too;
 /// - (v0.9) only people who may see the channel are mentioned: in a private channel, nobody
@@ -111,6 +117,9 @@ fn parse_mentions(s: &str) -> Vec<UserId> {
 ///   message goes to).
 pub fn resolve_channel(conn: &Connection, author: UserId, channel_id: ChannelId, caption: &str, draft: &Draft, owner: &str) -> rusqlite::Result<Resolved> {
     let mut out = Resolved::default();
+    // v1.9: a sealed caption is opaque to the hub. Its mention list comes from the client (the
+    // only side that can read it), still bounded, still filtered by "may see the channel".
+    let sealed = vox_proto::is_sealed(caption);
     // v1.0.1: the senders refuse longer lists; this bounds the work (and the database lookups,
     // made while the hub's one connection is held) whatever the caller, and each id counts once.
     let mut looked: Vec<UserId> = Vec::new();
@@ -123,13 +132,46 @@ pub fn resolve_channel(conn: &Connection, author: UserId, channel_id: ChannelId,
         }
         looked.push(id);
         let Some(row) = db::get_user(conn, id)? else { continue };
-        let named = !find_mention(caption, &row.username).is_empty() || row.display_name.as_deref().is_some_and(|d| !find_mention(caption, d).is_empty());
+        let named = sealed || !find_mention(caption, &row.username).is_empty() || row.display_name.as_deref().is_some_and(|d| !find_mention(caption, d).is_empty());
         if named {
             out.mentions.push(id);
         }
     }
-    if has_everyone_mention(caption) {
-        out.everyone = db::get_user(conn, author)?.is_some_and(|r| r.effective_role(owner).can_moderate());
+    // v1.3: the author's own effective mask decides `@todos` and role mentions.
+    let mask = match db::get_user(conn, author)? {
+        Some(row) => crate::perms::compose(row.effective_role(owner), db::everyone_allow(conn), db::custom_allow(conn, author)?),
+        None => 0,
+    };
+    if draft.mention_everyone || has_everyone_mention(caption) {
+        out.everyone = mask & vox_proto::perm::MENTION_EVERYONE != 0;
+    }
+    // Role mentions are text too: a sealed message cannot name a role, so it never notifies one.
+    let any_role = !sealed && mask & vox_proto::perm::MANAGE_ROLES != 0;
+    let roles: Vec<(i64, String, bool)> = {
+        let mut st = conn.prepare("SELECT id, name, mentionable FROM custom_roles ORDER BY position, id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (role_id, name, mentionable) in roles {
+        if out.mentions.len() >= MENTIONS_MAX {
+            break;
+        }
+        if !(mentionable || any_role) || find_mention(caption, &name).is_empty() {
+            continue;
+        }
+        let members: Vec<UserId> = {
+            let mut st = conn.prepare("SELECT user_id FROM custom_role_members WHERE role_id = ?1 ORDER BY user_id")?;
+            let rows = st.query_map([role_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in members {
+            if out.mentions.len() >= MENTIONS_MAX {
+                break;
+            }
+            if id != author && !out.mentions.contains(&id) && draft.may_see(id, channel_id) {
+                out.mentions.push(id);
+            }
+        }
     }
     if let Some(to) = draft.reply_to {
         let same: Option<(ChannelId, UserId)> = conn.query_row("SELECT channel_id, user_id FROM messages WHERE id = ?", [to], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -303,7 +345,10 @@ pub fn toggle(conn: &mut Connection, dm: bool, id: i64, user: UserId, emoji: &st
 
 /// The checks every reaction request shares: one emoji, not too fast.
 pub fn check_request(s: &AppState, user: UserId, req: &ReactionRequest) -> Result<String, ApiErr> {
-    let emoji = clean_reaction_emoji(&req.emoji).ok_or_else(|| ApiErr::new(StatusCode::BAD_REQUEST, "a reaction must be a single emoji"))?;
+    // v1.3: a unicode emoji, or one of the server's own (`:name:`), which `react` resolves.
+    let emoji = clean_reaction_emoji(&req.emoji)
+        .or_else(|| vox_proto::clean_custom_emoji_token(&req.emoji))
+        .ok_or_else(|| ApiErr::new(StatusCode::BAD_REQUEST, "a reaction must be a single emoji"))?;
     if !s.allow_reaction(user) {
         return Err(ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "rate limited: slow down"));
     }
@@ -323,7 +368,14 @@ pub fn toggled_err(t: Toggled) -> Option<ApiErr> {
 pub async fn react(State(s): State<AppState>, AuthUser(me): AuthUser, Path(id): Path<MessageId>, body: Result<Json<ReactionRequest>, JsonRejection>) -> ApiResult<OkResponse> {
     let Json(req) = body?;
     let emoji = check_request(&s, me.id, &req)?;
+    // v1.3: reacting is `REACT` (the hub used to leave it to the UI), and a `:name:` must exist.
+    if !crate::emoji::exists(&s, &emoji).await? {
+        return Err(crate::emoji::unknown());
+    }
     let (e, add, me_id, rules) = (emoji.clone(), req.add, me.id, s.access.rules());
+    if !rules.may_anywhere(me_id, vox_proto::perm::REACT) {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_REACT));
+    }
     let (t, channel_id) = s
         .db
         .call(move |c| {

@@ -33,6 +33,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use livekit::options::{AudioEncoding, TrackPublishOptions};
 use livekit::prelude::*;
+use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
+use livekit::e2ee::EncryptionType;
+use livekit::E2eeOptions;
 use livekit::webrtc::stats::{IceCandidatePairState, RtcStats};
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
@@ -81,6 +84,10 @@ pub struct VoiceConfig {
     /// Noise suppression level ("Supressão de ruído"), owned by the caller so the UI can change
     /// it mid-call. `None` = the default level ("IA leve").
     pub noise: Option<Arc<NoiseControl>>,
+    /// v1.9: the frame key of this room (the hub key, or the DM's two-person key, derived
+    /// separately). `None` = media is not end-to-end encrypted (an older hub, or a peer that
+    /// never published a key).
+    pub e2ee_key: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -525,6 +532,16 @@ impl VoiceSession {
         options.auto_subscribe = false;
         options.adaptive_stream = false;
         options.dynacast = false;
+        // v1.9: media frames sealed with the conversation key (AES-256-GCM). The key travels in
+        // neither the token nor the SDP: every member gets it through the hub's key directory.
+        // A room where somebody joins without the key simply hears nothing.
+        if let Some(key) = cfg.e2ee_key {
+            options.encryption = Some(E2eeOptions {
+                encryption_type: EncryptionType::Gcm,
+                key_provider: KeyProvider::with_shared_key(KeyProviderOptions::default(), key.to_vec()),
+            });
+            info!("voice join: media end-to-end encryption on");
+        }
         // No SDK-internal retries: they would hide the real error behind a longer wait. The user
         // gets a retry button instead.
         options.join_retries = 0;

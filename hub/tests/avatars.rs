@@ -282,7 +282,7 @@ async fn upload_resizes_serves_and_broadcasts() {
     let ServerEvent::Ready { online, .. } = bia_ws2.wait_for("ready", |e| matches!(e, ServerEvent::Ready { .. })).await else { unreachable!() };
     assert_eq!(online.iter().find(|u| u.id == ana.user.id).and_then(|u| u.avatar.clone()).as_deref(), Some(v1.as_str()));
     let ch = env.first_text_channel(&ana).await;
-    ana_ws.0.send_text(&ClientEvent::SendMessage { channel_id: ChannelId(ch), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    ana_ws.0.send_text(&ClientEvent::SendMessage { channel_id: ChannelId(ch), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     let ServerEvent::MessageCreated { message } = bia_ws.wait_for("message", |e| matches!(e, ServerEvent::MessageCreated { .. })).await else { unreachable!() };
     assert_eq!(message.author.avatar.as_deref(), Some(v1.as_str()), "live messages carry the picture");
     let hist: Vec<Message> = env.http.get(env.url(&format!("/api/channels/{ch}/messages"))).bearer_auth(&bia.token).send().await.unwrap().json().await.unwrap();
@@ -400,7 +400,7 @@ async fn history_and_live_messages_carry_the_animation_flag() {
     let mut bia_ws = env.ws(&bia).await;
     bia_ws.wait_for("ready", |e| matches!(e, ServerEvent::Ready { .. })).await;
     let ch = env.first_text_channel(&ana).await;
-    ana_ws.0.send_text(&ClientEvent::SendMessage { channel_id: ChannelId(ch), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    ana_ws.0.send_text(&ClientEvent::SendMessage { channel_id: ChannelId(ch), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     let ServerEvent::MessageCreated { message } = bia_ws.wait_for("message", |e| matches!(e, ServerEvent::MessageCreated { .. })).await else { unreachable!() };
     assert!(message.author.avatar_animated, "live messages carry the flag");
     let hist: Vec<Message> = env.http.get(env.url(&format!("/api/channels/{ch}/messages"))).bearer_auth(&bia.token).send().await.unwrap().json().await.unwrap();

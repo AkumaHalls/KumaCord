@@ -5,10 +5,11 @@
 //! it is shown: no badges, no moderation menus, no message deletion, no server dialog.
 
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+use std::sync::mpsc as std_mpsc;
 use vox_client_core::hub::HubClient;
 use vox_proto::{
-    Account, AuditEntry, ChannelId, ChannelKind, ClaimOwnerResponse, CustomRole, CustomRoleRequest, MemberInfo, MessageId, ModAction, PrivateAccess, ResetPasswordResponse, Role,
-    ServerEvent, SetPasswordRequest, SetPasswordResponse, SetRoleRequest, SetUserCustomRolesRequest, TransferOwnerRequest, User, UserId, perm,
+    Account, AuditEntry, ChannelId, ChannelKind, ClaimOwnerResponse, CustomRole, MemberInfo, MessageId, ModAction, PrivateAccess, ResetPasswordResponse, Role,
+    ServerEvent, SetPasswordRequest, SetPasswordResponse, User, UserId, perm,
     PERSONAL_PASSWORD_MAX, PERSONAL_PASSWORD_MIN,
 };
 
@@ -18,10 +19,8 @@ use crate::theme::{self, ph, radius, size, space};
 use crate::ui_kit::{self, IconState, Kind, Size};
 
 // v1.0: the role colours stay away from the lamp (gold = speaking / main action / mentions) and
-// from "ao vivo" red: lavender, rose and teal, soft enough for the night-room palette.
-const OWNER_COLOR: Color32 = Color32::from_rgb(0xC3, 0xA6, 0xF5);
-const ADMIN_COLOR: Color32 = Color32::from_rgb(0xE9, 0x9A, 0xC0);
-const MOD_COLOR: Color32 = Color32::from_rgb(0x62, 0xC6, 0xD0);
+// from "ao vivo" red: lavender, rose and teal, soft enough for the night-room palette. v1.5: the
+// light theme needs the darker inks of the same hues, so they are palette tokens.
 /// Audit log page size.
 const AUDIT_PAGE: u32 = 100;
 /// The colour a new category gets when the field is left blank: the same one the hub's own
@@ -40,11 +39,64 @@ pub fn role_label(role: Role) -> &'static str {
 /// Staff names are drawn in their role's color (members keep their usual color).
 pub fn role_color(role: Role) -> Option<Color32> {
     match role {
-        Role::Owner => Some(OWNER_COLOR),
-        Role::Admin => Some(ADMIN_COLOR),
-        Role::Moderator => Some(MOD_COLOR),
+        Role::Owner => Some(theme::CARGO_DONO()),
+        Role::Admin => Some(theme::CARGO_ADMIN()),
+        Role::Moderator => Some(theme::CARGO_MOD()),
         Role::Member => None,
     }
+}
+
+/// The colour of a member's highest custom role (v1.3) — the one with the biggest `position`,
+/// ties by id, exactly the ordering the hub uses for the ladder. `None` for a member with no
+/// custom role, so the caller's fallback applies; Discord's rule, where only the highest role
+/// that has a colour paints the name.
+pub fn custom_color(user: &User, roles: &[vox_proto::CustomRole]) -> Option<Color32> {
+    roles
+        .iter()
+        .filter(|r| user.role_ids.contains(&r.id))
+        .max_by_key(|r| (r.position, r.id))
+        .and_then(|r| Color32::from_hex(&r.color).ok())
+}
+
+/// The fixed ladder's rank, for sorting the member list the way Discord does (top roles first).
+fn fixed_rank(role: Role) -> u8 {
+    match role {
+        Role::Owner => 3,
+        Role::Admin => 2,
+        Role::Moderator => 1,
+        Role::Member => 0,
+    }
+}
+
+/// One role's own colour (`#rrggbb` from the hub; a neutral grey if it is garbled).
+pub fn role_color_of(role: &vox_proto::CustomRole) -> Color32 {
+    Color32::from_hex(&role.color).unwrap_or(theme::NEVOA())
+}
+
+/// v1.3: the app's copy of the hub's composition (`hub/src/perms.rs::compose`) — the fixed
+/// ladder, the editable `@everyone` base and the custom roles OR-ed; any `ADMINISTRATOR`
+/// means every grantable bit. The hub is the authority; this only decides what the UI offers.
+pub fn compose_mask(role: Role, everyone: u64, custom: u64) -> u64 {
+    use vox_proto::perm;
+    let fixed = match role {
+        Role::Owner | Role::Admin => perm::GRANTABLE,
+        Role::Moderator => perm::MODERATOR_BASE,
+        Role::Member => 0,
+    };
+    let bits = fixed | (everyone & perm::GRANTABLE) | (custom & perm::GRANTABLE);
+    if bits & perm::ADMINISTRATOR != 0 {
+        perm::GRANTABLE
+    } else {
+        bits
+    }
+}
+
+/// v1.3: may somebody whose ceiling is `top` create or edit a role at `position`? The hub's
+/// rule (`admin.rs::hierarchy_ceiling`) is strict: the role must sit *below* the actor's own
+/// highest custom role; an actor with no custom role has nothing below them. Admin/Owner are
+/// off the custom scale and reach everything.
+pub fn may_touch_position(admin: bool, top: Option<i64>, position: i64) -> bool {
+    admin || top.is_some_and(|t| position < t)
 }
 
 pub(crate) fn role_icon(role: Role) -> Option<&'static str> {
@@ -67,6 +119,16 @@ pub fn role_badge(ui: &mut egui::Ui, role: Role) {
 pub fn role_name(name: &str, role: Role, fallback: Option<Color32>) -> RichText {
     let t = RichText::new(name);
     match role_color(role).or(fallback) {
+        Some(c) => t.color(c),
+        None => t,
+    }
+}
+
+/// `name` in the colour every surface with a `User` at hand uses (v1.3): the fixed ladder
+/// first, then the member's highest custom role, then `fallback`.
+pub fn role_name_with(name: &str, user: &User, roles: &[vox_proto::CustomRole], fallback: Option<Color32>) -> RichText {
+    let t = RichText::new(name);
+    match role_color(user.role).or_else(|| custom_color(user, roles)).or(fallback) {
         Some(c) => t.color(c),
         None => t,
     }
@@ -175,8 +237,9 @@ pub enum AdminCmd {
     Ban { user: User, reason: String },
     /// v1.1: remove the ban.
     Unban { user: UserId },
-    /// v1.1: create a role (the reply carries it with the id).
-    CreateCustomRole { name: String, color: String, position: i64, allow: u64 },
+    /// v1.1: create a role (the reply carries it with the id). v1.3: the whole draft, so the
+    /// editor's display fields (`hoist`, `mentionable`, the emoji) travel with it.
+    CreateCustomRole { role: CustomRole },
     /// v1.1: edit everything about one role.
     UpdateCustomRole { role: CustomRole },
     /// v1.1: delete a role (the memberships go with it).
@@ -218,6 +281,14 @@ pub enum AdminCmd {
     ClaimOwner { code: String },
     /// "Transferir posse do servidor" (owner only).
     TransferOwner { user: User },
+    /// v1.3: upload a custom emoji (the reply carries it with the id).
+    UploadEmoji { name: String, file: Vec<u8> },
+    /// v1.3: rename a custom emoji.
+    RenameEmoji { id: i64, name: String },
+    /// v1.3: delete a custom emoji.
+    DeleteEmoji { id: i64 },
+    /// v1.3: the `@everyone` base mask (the server's floor, editable).
+    SetEveryonePermissions { allow: u64 },
 }
 
 #[derive(Debug)]
@@ -230,6 +301,21 @@ pub enum AdminReply {
     Claimed(ClaimOwnerResponse),
     /// v1.1: the freshly created custom role (with its id).
     CustomRole(CustomRole),
+    /// v1.3: the freshly uploaded custom emoji (with its id).
+    Emoji(vox_proto::CustomEmoji),
+}
+
+/// v1.3: the editor's draft as the wire request (the id lives in the URL).
+fn role_request(role: &CustomRole) -> vox_proto::CustomRoleRequest {
+    vox_proto::CustomRoleRequest {
+        name: role.name.clone(),
+        color: role.color.clone(),
+        position: role.position,
+        allow: role.allow,
+        hoist: role.hoist,
+        mentionable: role.mentionable,
+        emoji: role.emoji.clone(),
+    }
 }
 
 pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, String> {
@@ -246,8 +332,8 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::SetBadges { user, flags } => hub.set_badges(user, flags).await.map(|_| AdminReply::Done),
         C::Ban { user, reason } => hub.ban_user(user.id, &reason).await.map(|_| AdminReply::Done),
         C::Unban { user } => hub.unban_user(user).await.map(|_| AdminReply::Done),
-        C::CreateCustomRole { name, color, position, allow } => hub.create_custom_role(&name, &color, position, allow).await.map(AdminReply::CustomRole),
-        C::UpdateCustomRole { role } => hub.update_custom_role(&role).await.map(|_| AdminReply::Done),
+        C::CreateCustomRole { role } => hub.create_custom_role(&role_request(&role)).await.map(AdminReply::CustomRole),
+        C::UpdateCustomRole { role } => hub.update_custom_role(role.id, &role_request(&role)).await.map(|_| AdminReply::Done),
         C::DeleteCustomRole { id } => hub.delete_custom_role(id).await.map(|_| AdminReply::Done),
         C::SetMemberCustomRoles { user, role_ids } => hub.set_custom_roles(user, &role_ids).await.map(|_| AdminReply::Done),
         C::ResetPassword { user } => hub.reset_password(user.id).await.map(AdminReply::ResetCode),
@@ -268,6 +354,10 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::ReorderStructure(req) => hub.reorder_structure(&req).await.map(|_| AdminReply::Done),
         C::ClaimOwner { code } => hub.claim_owner(&code).await.map(AdminReply::Claimed),
         C::TransferOwner { user } => hub.transfer_owner(user.id).await.map(|_| AdminReply::Done),
+        C::UploadEmoji { name, file } => hub.upload_emoji(&name, file).await.map(AdminReply::Emoji),
+        C::RenameEmoji { id, name } => hub.rename_emoji(id, &name).await.map(|_| AdminReply::Done),
+        C::DeleteEmoji { id } => hub.delete_emoji(id).await.map(|_| AdminReply::Done),
+        C::SetEveryonePermissions { allow } => hub.set_everyone_permissions(allow).await.map(|_| AdminReply::Done),
     };
     r.map_err(|e| {
         // Passwords and codes never go to the log: only which call failed.
@@ -350,6 +440,8 @@ pub enum ServerTab {
     Members,
     /// v1.1: the custom roles editor ("Cargos").
     Roles,
+    /// v1.3: the server's custom emojis (upload, rename, delete).
+    Emojis,
     Channels,
     /// v0.8 (`host.rs`).
     Invites,
@@ -395,6 +487,21 @@ pub struct RolesUi {
     pub badge_draft: Option<(UserId, u64)>,
     /// v1.1: the server's custom roles (`Ready` and `CustomRolesChanged` keep it fresh).
     pub custom: Vec<CustomRole>,
+    /// v1.3: the `@everyone` base mask, as the hub's `Ready` / `EveryonePermissionsChanged`
+    /// carried it. Every gate in the UI composes this with the fixed ladder and the custom roles.
+    pub everyone_allow: u64,
+    /// v1.3: the "Emojis" tab's upload form.
+    pub emoji_name: String,
+    /// v1.3: the file dialog is open on its own thread (the picked bytes come back).
+    pub emoji_picking: Option<std::sync::mpsc::Receiver<Option<(String, Vec<u8>)>>>,
+    /// v1.3: the emoji being renamed, and the draft name.
+    pub emoji_rename: Option<(i64, String)>,
+    /// v1.3: "Excluir emoji..." asks first.
+    pub confirm_delete_emoji: Option<i64>,
+    /// v1.3: which mask the `@everyone` editor shows and edits (a draft, saved on "Salvar").
+    pub everyone_draft: Option<u64>,
+    /// v1.3: the emoji upload/rename error, under the form.
+    pub emoji_msg: Option<String>,
     /// v1.1: the member whose cargo assignment editor is open (the draft id set).
     pub cargo_draft: Option<(UserId, Vec<i64>)>,
     /// v1.1: the role being created/edited (a new one starts with id = 0).
@@ -588,7 +695,7 @@ fn access_fields(ui: &mut egui::Ui, d: &mut AccessDraft, members: &[MemberInfo],
         let mut add = None;
         for m in found {
             ui.horizontal(|ui| {
-                ui.label(role_name(m.user.shown_name(), m.user.role, Some(theme::GIZ)));
+                ui.label(role_name(m.user.shown_name(), m.user.role, Some(theme::GIZ())));
                 if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::PLUS), "Adicionar").clicked() {
                     add = Some(m.user.id);
                 }
@@ -638,6 +745,11 @@ impl App {
     pub fn on_roles_ready(&mut self, account: Option<Account>) {
         self.roles.supported = account.is_some();
         self.roles.account = account;
+        // v1.3: a fresh session starts from the default base until `Ready` says otherwise (the
+        // `Ready` handler overwrites this right after).
+        if self.roles.everyone_allow == 0 {
+            self.roles.everyone_allow = vox_proto::perm::DEFAULT_EVERYONE;
+        }
         if !self.roles.supported || !self.my_role().can_admin() {
             self.roles.server_open = false;
         }
@@ -721,6 +833,9 @@ impl App {
             ServerEvent::CustomRolesChanged { roles } => {
                 // v1.1: the whole list swaps at once (created, edited, deleted, reordered).
                 self.roles.custom = roles;
+                // v1.3: the chat paints `@role` chips and offers mentionable roles in the `@`
+                // list from the same list.
+                self.sync_chat_roles();
             }
             ServerEvent::CategoriesChanged { categories } => {
                 // v1.1: categories changed - update the sidebar categories.
@@ -820,6 +935,8 @@ impl App {
                 self.roles.claim_busy = false;
                 self.roles.claim_msg = Some(err);
             }
+            // v1.3: the emoji form owns its errors (they sit under the fields that caused them).
+            AdminCmd::UploadEmoji { .. } | AdminCmd::RenameEmoji { .. } => self.roles.emoji_msg = Some(err),
             _ if self.roles.server_open => self.roles.server_error = Some(err),
             _ => self.notice = Some(err),
         }
@@ -892,6 +1009,14 @@ impl App {
             (AdminCmd::SetChannelAccess { id, .. }, _) if self.roles.editing_access.as_ref().is_some_and(|(e, _)| *e == id) => self.roles.editing_access = None,
             (AdminCmd::RenameChannel { .. }, _) => self.roles.renaming = None,
             (AdminCmd::EditChannel { id, .. }, _) if self.roles.editing_channel == Some(id) => self.roles.editing_channel = None,
+            (AdminCmd::UploadEmoji { .. }, AdminReply::Emoji(e)) => {
+                self.roles.emoji_name.clear();
+                self.pending_emoji_file = None;
+                self.roles.emoji_msg = None;
+                self.notice = Some(format!(":{}: agora é um emoji do servidor.", e.name));
+            }
+            (AdminCmd::RenameEmoji { .. }, _) => self.roles.emoji_rename = None,
+            (AdminCmd::SetEveryonePermissions { allow }, _) => self.roles.everyone_draft = Some(allow),
             _ => {}
         }
         if self.roles.server_open && self.roles.tab == ServerTab::Audit {
@@ -1157,7 +1282,7 @@ impl App {
 
     /// Any of the server window's confirmations is up.
     fn server_confirming(&self) -> bool {
-        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.host_confirming()
+        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_delete_emoji.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.host_confirming()
     }
 
     /// "Servidor": the Discord-like settings of the server (Admin and Dono). A page list on the
@@ -1178,7 +1303,6 @@ impl App {
         let open = ui_kit::settings_window(
             ctx,
             "Servidor",
-            Vec2::new(860.0, 580.0),
             esc,
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -1186,8 +1310,8 @@ impl App {
                     ui.add_space(space::M);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(format!("{}  Servidor", ph::WRENCH)).font(theme::body(12.5)).color(theme::NEVOA));
-                        ui.add(egui::Label::new(RichText::new(&name).font(theme::display(size::TITLE)).color(theme::GIZ)).truncate().selectable(false));
+                        ui.label(RichText::new(format!("{}  Servidor", ph::WRENCH)).font(theme::body(12.5)).color(theme::NEVOA()));
+                        ui.add(egui::Label::new(RichText::new(&name).font(theme::display(size::TITLE)).color(theme::GIZ())).truncate().selectable(false));
                     });
                 });
                 ui.add_space(space::L);
@@ -1214,6 +1338,7 @@ impl App {
                 match tab {
                     ServerTab::Members => self.members_tab(ui),
                     ServerTab::Roles => self.roles_tab(ui),
+                    ServerTab::Emojis => self.emojis_tab(ui),
                     ServerTab::Channels => self.channels_tab(ui),
                     ServerTab::Invites => {
                         ui_kit::page_title(ui, "Convites", Some(crate::host::INVITE_HINT));
@@ -1236,6 +1361,7 @@ impl App {
             self.roles.reset_code = None;
             self.roles.confirm_delete = None;
             self.roles.confirm_delete_category = None;
+            self.roles.confirm_delete_emoji = None;
             self.roles.confirm_reset = None;
             self.roles.confirm_transfer = None;
             self.roles.editing_access = None;
@@ -1283,6 +1409,19 @@ impl App {
                     self.roles.editing_category = None;
                 }
                 Some(false) => self.roles.confirm_delete_category = None,
+                None => {}
+            }
+        } else if let Some(id) = self.roles.confirm_delete_emoji {
+            let name = self.server_emoji_name(id).unwrap_or_else(|| "?".into());
+            match ui_kit::confirm(ctx, "server_delete_emoji", "Apagar emoji", "Apagar emoji", Kind::Danger, true, |ui| {
+                ui_kit::body_text(ui, format!("Apagar :{name}:?"));
+                ui_kit::hint(ui, "Ele some do seletor e das reações novas. As mensagens antigas ficam com o texto :nome:.");
+            }) {
+                Some(true) => {
+                    self.admin(AdminCmd::DeleteEmoji { id });
+                    self.roles.confirm_delete_emoji = None;
+                }
+                Some(false) => self.roles.confirm_delete_emoji = None,
                 None => {}
             }
         } else if let Some(u) = self.roles.confirm_reset.clone() {
@@ -1345,7 +1484,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui_kit::body_text(ui, format!("Senha pessoal de {name} redefinida. Passe este código para a pessoa (vale até ela escolher a senha nova, por no máximo 3 dias):"));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&code.code).monospace().strong().size(18.0).color(theme::GIZ));
+                    ui.label(RichText::new(&code.code).monospace().strong().size(18.0).color(theme::GIZ()));
                     if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::COPY), "Copiar").clicked() {
                         ui.ctx().copy_text(code.code.clone());
                     }
@@ -1380,7 +1519,29 @@ impl App {
         ui_kit::group_frame().inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            for m in &members {
+            // v1.3 (Discord's `hoist`): a hoisted role gets its own heading and its members sit
+            // together under it, highest position first; everybody else stays in one plain list.
+            let customs = self.roles.custom.clone();
+            let any_hoist = customs.iter().any(|r| r.hoist);
+            let top = |u: &User| customs.iter().filter(|r| r.hoist && u.role_ids.contains(&r.id)).max_by_key(|r| (r.position, r.id)).cloned();
+            let mut rows: Vec<(Option<CustomRole>, MemberInfo)> = members.into_iter().map(|m| (top(&m.user), m)).collect();
+            rows.sort_by(|(ra, a), (rb, b)| {
+                let ka = (fixed_rank(a.user.role), ra.as_ref().map(|r| r.position).unwrap_or(i64::MIN));
+                let kb = (fixed_rank(b.user.role), rb.as_ref().map(|r| r.position).unwrap_or(i64::MIN));
+                kb.cmp(&ka).then_with(|| a.user.shown_name().to_lowercase().cmp(&b.user.shown_name().to_lowercase()))
+            });
+            let mut last: Option<Option<i64>> = None;
+            for (group, m) in &rows {
+                let key = group.as_ref().map(|r| r.id);
+                if any_hoist && last != Some(key) {
+                    let (label, color) = match group {
+                        Some(r) => (format!("{} {}", r.emoji.as_deref().unwrap_or(""), r.name).trim().to_string(), role_color_of(r)),
+                        None => ("Sem cargo".to_string(), theme::NEVOA()),
+                    };
+                    ui.add_space(space::S);
+                    ui.label(RichText::new(label).font(theme::semibold(12.0)).color(color));
+                    last = Some(key);
+                }
                 self.server_member_row(ui, m);
                 // v1.1: the badge editor open under this member, like the access editor
                 // under a channel ("Editar badges" in the row).
@@ -1390,16 +1551,16 @@ impl App {
                     let flags = m.user.flags;
                     let granted = m.granted;
                     let name = m.user.shown_name().to_owned();
-                    egui::Frame::new().fill(theme::NOITE).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                    egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.label(egui::RichText::new(format!("Badges de {name}")).font(theme::semibold(13.0)).color(theme::GIZ));
+                        ui.label(egui::RichText::new(format!("Badges de {name}")).font(theme::semibold(13.0)).color(theme::GIZ()));
                         ui_kit::hint(ui, "Concedidas por você ficam salvas; as automáticas (tempo de casa, primeiros membros, staff) vêm por cima.");
                         // The automatic ones, shown but never editable here.
                         let auto = flags & !granted;
                         if auto != 0 {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Automáticas:").font(theme::body(11.5)).color(theme::NEVOA));
+                                ui.label(egui::RichText::new("Automáticas:").font(theme::body(11.5)).color(theme::NEVOA()));
                                 self.badges.row(ui, auto, 16.0, 8);
                             });
                             ui.add_space(space::S);
@@ -1417,7 +1578,7 @@ impl App {
                                 let (ir, _) = row.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
                                 row.painter().image(tex, ir, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), if on { egui::Color32::WHITE } else { egui::Color32::WHITE.gamma_multiply(0.45) });
                             }
-                            row.label(egui::RichText::new(d.title).font(theme::body(12.5)).color(if on { theme::GIZ } else { theme::NEVOA }));
+                            row.label(egui::RichText::new(d.title).font(theme::body(12.5)).color(if on { theme::GIZ() } else { theme::NEVOA() }));
                             let mark = if on { ph::CHECK } else { "" };
                             row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(egui::RichText::new(mark).font(theme::body(13.0)).color(theme::ABAJUR));
@@ -1445,10 +1606,10 @@ impl App {
                     let mut keep = true;
                     let customs = self.roles.custom.clone();
                     let name = m.user.shown_name().to_owned();
-                    egui::Frame::new().fill(theme::NOITE).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                    egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.label(RichText::new(format!("Cargos de {name}")).font(theme::semibold(13.0)).color(theme::GIZ));
+                        ui.label(RichText::new(format!("Cargos de {name}")).font(theme::semibold(13.0)).color(theme::GIZ()));
                         if customs.is_empty() {
                             ui_kit::hint(ui, "Ainda não há cargos: crie um na aba \"Cargos\".");
                         } else {
@@ -1457,13 +1618,13 @@ impl App {
                         for r in &customs {
                             let mut on = draft.contains(&r.id);
                             ui.horizontal(|ui| {
-                                let color = Color32::from_hex(r.color.get(1..).unwrap_or("99A7B5")).unwrap_or(theme::NEVOA);
+                                let color = Color32::from_hex(r.color.get(1..).unwrap_or("99A7B5")).unwrap_or(theme::NEVOA());
                                 let (dot, dresp) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 6.0, color);
                                 dresp.on_hover_text(r.color.clone());
-                                ui.label(RichText::new(&r.name).font(theme::semibold(12.5)).color(if on { theme::GIZ } else { theme::NEVOA }));
+                                ui.label(RichText::new(format!("{} {}", r.emoji.as_deref().unwrap_or(""), r.name).trim()).font(theme::semibold(12.5)).color(if on { theme::GIZ() } else { theme::NEVOA() }));
                                 let n = Self::PERMS.iter().filter(|(b, _, _)| r.allow & b != 0).count();
-                                ui.label(RichText::new(format!("· {n} permissões")).font(theme::body(10.5)).color(theme::NEVOA));
+                                ui.label(RichText::new(format!("· {n} permissões")).font(theme::body(10.5)).color(theme::NEVOA()));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.checkbox(&mut on, "").clicked() {
                                         if on {
@@ -1502,12 +1663,13 @@ impl App {
     /// (reset the personal password, transfer the server, and the person's usual menu).
     fn server_member_row(&mut self, ui: &mut egui::Ui, m: &MemberInfo) {
         let mine = self.my_role();
+        let my_top = self.my_top_position();
         let my_id = self.my_id();
         let theirs = m.user.role;
         let me = Some(m.user.id) == my_id;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
         if resp.hovered() {
-            ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+            ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER());
         }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let ui = &mut row;
@@ -1518,7 +1680,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(role_name(user.shown_name(), theirs, Some(theme::GIZ)).font(theme::semibold(13.5)));
+                ui.label(role_name_with(user.shown_name(), &user, &self.roles.custom, Some(theme::GIZ())).font(theme::semibold(13.5)));
                 role_badge(ui, theirs);
                 if user.flags != 0 {
                     // v1.1: their badges, tiny, next to the name — at most three, so the
@@ -1532,13 +1694,13 @@ impl App {
                     }
                 }
                 if m.has_password {
-                    ui.label(RichText::new(ph::LOCK_SIMPLE).font(theme::body(13.0)).color(theme::NEVOA)).on_hover_text("Nome protegido por senha pessoal");
+                    ui.label(RichText::new(ph::LOCK_SIMPLE).font(theme::body(13.0)).color(theme::NEVOA())).on_hover_text("Nome protegido por senha pessoal");
                 }
                 if me {
-                    ui.label(RichText::new("(você)").font(theme::body(12.0)).color(theme::NEVOA));
+                    ui.label(RichText::new("(você)").font(theme::body(12.0)).color(theme::NEVOA()));
                 }
             });
-            ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(12.0)).color(theme::NEVOA));
+            ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(12.0)).color(theme::NEVOA()));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1563,8 +1725,9 @@ impl App {
                         ui.close();
                     }
                 }
-                // v1.1: this person's custom roles.
-                if self.i_allow(perm::MANAGE_ROLES) {
+                // v1.1: this person's custom roles. v1.3: only where the hierarchy can place
+                // something — with no custom role of my own there is nothing below me.
+                if self.i_allow(perm::MANAGE_ROLES) && (mine.can_admin() || my_top.is_some()) {
                     any = true;
                     if ui_kit::menu_item(ui, ph::GAVEL, "Cargos...", false, None) {
                         self.roles.cargo_draft = Some((m.user.id, m.user.role_ids.clone()));
@@ -1605,13 +1768,13 @@ impl App {
                     self.admin(AdminCmd::Mute { user: m.user.id, muted: false });
                 }
             } else if m.server_muted {
-                ui_kit::pill(ui, &format!("{} silenciada", crate::app::ICON_MUTED), theme::PERIGO_FUNDO, theme::AO_VIVO);
+                ui_kit::pill(ui, &format!("{} silenciada", crate::app::ICON_MUTED), theme::PERIGO_FUNDO(), theme::AO_VIVO_TINTA());
             }
             let editable = !me && theirs != Role::Owner && (mine == Role::Owner || theirs < mine) && mine.can_admin();
             if let Some(b) = &m.banned {
                 // v1.1: banned — the pill with the reason on hover, and the way back in.
                 let why = if b.reason.trim().is_empty() { "Banido".to_string() } else { format!("Banido: {}", b.reason.trim()) };
-                ui_kit::pill(ui, &why, theme::PERIGO_FUNDO, theme::AO_VIVO);
+                ui_kit::pill(ui, &why, theme::PERIGO_FUNDO(), theme::AO_VIVO_TINTA());
                 if self.i_allow(perm::BAN_MEMBERS) && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Remover banimento").clicked() {
                     self.admin(AdminCmd::Unban { user: m.user.id });
                 }
@@ -1629,7 +1792,7 @@ impl App {
                     self.admin(AdminCmd::SetRole { user: m.user.id, role: pick });
                 }
             } else {
-                ui_kit::pill(ui, role_label(theirs), theme::MOVEL, role_color(theirs).unwrap_or(theme::NEVOA));
+                ui_kit::pill(ui, role_label(theirs), theme::MOVEL(), role_color(theirs).unwrap_or(theme::NEVOA()));
             }
         });
     }
@@ -1651,6 +1814,9 @@ impl App {
         (perm::MOVE_MEMBERS, "Mover na voz", "Levar alguém pra outra sala."),
         (perm::STOP_STREAMS, "Encerrar Go Live", "Parar a transmissão de alguém."),
         (perm::DISCONNECT, "Desconectar da voz", "Tirar alguém da sala."),
+        (perm::CREATE_EMOJIS, "Criar emojis", "Enviar emojis novos (sem poder renomear ou apagar os dos outros)."),
+        (perm::MANAGE_EMOJIS, "Gerenciar emojis", "Renomear e apagar os emojis do servidor."),
+        (perm::MENTION_EVERYONE, "Mencionar @todos", "Avisar o servidor inteiro com @todos."),
         (perm::BAN_MEMBERS, "Banir", "E também remover banimentos."),
         (perm::MANAGE_CHANNELS, "Gerenciar canais", "Criar, renomear, reordenar, apagar."),
         (perm::MANAGE_INVITES, "Gerenciar convites", "Criar e revogar convites."),
@@ -1672,25 +1838,39 @@ impl App {
 
     fn roles_tab(&mut self, ui: &mut egui::Ui) {
         let may_edit = self.i_allow(perm::MANAGE_ROLES);
+        // Discord's hierarchy, the one the hub enforces: an Admin/Owner reaches every role;
+        // everybody else only the positions below their own highest custom role — and with no
+        // role at all there is nothing below them. Admin/Owner are off the custom scale.
+        let admin = self.my_role().can_admin();
+        let top = self.my_top_position();
+        let may_touch = |r: &CustomRole| may_touch_position(admin, top, r.position);
+        // The editor's order picker is -3..=3; a role holder with no position left in it cannot
+        // create one (the hub would refuse every choice).
+        let may_create = admin || top.is_some_and(|t| t > -3);
         ui_kit::page_title(ui, "Cargos", Some("Cargos seus, com cor, ordem e permissões — eles somam poder em cima dos cargos fixos (Membro, Moderador, Admin, Dono)."));
         ui.add_space(space::S);
+
+        // v1.3: `@everyone` — the server's base. Everything here is what a member has before any
+        // custom role; the fixed ladder (Moderador/Admin/Dono) is added on top for those people.
+        self.everyone_editor(ui, may_edit);
+        ui.add_space(space::M);
         // The editor: creating (id = 0) or editing an existing one.
         if let Some(mut role) = self.roles.role_edit.take() {
             let creating = role.id == 0;
             let mut keep = true;
-            egui::Frame::new().fill(theme::NOITE).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(RichText::new(if creating { "Novo cargo" } else { "Editando cargo" }).font(theme::semibold(13.5)).color(theme::GIZ));
+                ui.label(RichText::new(if creating { "Novo cargo" } else { "Editando cargo" }).font(theme::semibold(13.5)).color(theme::GIZ()));
                 ui.add(ui_kit::field(&mut role.name).hint_text("Nome do cargo (1 a 24)"));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Cor").font(theme::body(12.5)).color(theme::NEVOA));
+                    ui.label(RichText::new("Cor").font(theme::body(12.5)).color(theme::NEVOA()));
                     for sw in Self::ROLE_SWATCHES {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
                         ui.painter().rect_filled(r, 4, sw);
                         let mine = format!("#{:02X}{:02X}{:02X}", sw.r(), sw.g(), sw.b());
                         if role.color != mine {
-                            ui.painter().rect_stroke(r, 4, egui::Stroke::new(1.0, theme::PAREDE), egui::StrokeKind::Inside);
+                            ui.painter().rect_stroke(r, 4, egui::Stroke::new(1.0, theme::PAREDE()), egui::StrokeKind::Inside);
                         }
                         if resp.clicked() {
                             role.color = mine;
@@ -1700,11 +1880,26 @@ impl App {
                 });
                 egui::ComboBox::from_id_salt("role_position").width(120.0).selected_text(format!("Ordem: {}", role.position)).show_ui(ui, |ui| {
                     for p in -3..=3i64 {
-                        ui.selectable_value(&mut role.position, p, p.to_string());
+                        // Only what the hierarchy allows; a higher position is a 403 from the hub.
+                        if may_touch_position(admin, top, p) {
+                            ui.selectable_value(&mut role.position, p, p.to_string());
+                        }
                     }
                 });
+                // v1.3 (from Discord's own role shape): the emoji, the member-list grouping and
+                // the right to be mentioned.
+                let mut face = role.emoji.clone().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Emoji").font(theme::body(12.5)).color(theme::NEVOA()));
+                    ui.add(ui_kit::field(&mut face).hint_text("🔥").desired_width(56.0));
+                    ui.checkbox(&mut role.hoist, "Grupo na lista de membros")
+                        .on_hover_text("Discord: hoist — o cargo ganha um título próprio na lista de membros.");
+                    ui.checkbox(&mut role.mentionable, "Mencionável")
+                        .on_hover_text("Qualquer pessoa pode escrever @NomeDoCargo e avisar quem o tem.");
+                });
+                role.emoji = (!face.trim().is_empty()).then(|| face.trim().to_string());
                 ui.add_space(space::S);
-                ui.label(RichText::new("Permissões").font(theme::semibold(12.5)).color(theme::NEVOA));
+                ui.label(RichText::new("Permissões").font(theme::semibold(12.5)).color(theme::NEVOA()));
                 ui.add_space(space::XS);
                 // Discord's roles editor layout: one full-width row per permission — the
                 // name and the story on the left, a native checkbox on the right. Native
@@ -1714,8 +1909,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.set_min_width(ui.available_width() - 34.0);
-                                ui.label(RichText::new(*title).font(theme::body(13.0)).color(theme::GIZ));
-                                ui.label(RichText::new(*desc).font(theme::body(11.0)).color(theme::NEVOA));
+                                ui.label(RichText::new(*title).font(theme::body(13.0)).color(theme::GIZ()));
+                                ui.label(RichText::new(*desc).font(theme::body(11.0)).color(theme::NEVOA()));
                             });
                             let mut on = role.allow & bit != 0;
                             let resp = ui.checkbox(&mut on, "");
@@ -1732,7 +1927,7 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui_kit::button(ui, Kind::Primary, None, if creating { "Criar cargo" } else { "Salvar" }).clicked() {
                             if creating {
-                                self.admin(AdminCmd::CreateCustomRole { name: role.name.clone(), color: role.color.clone(), position: role.position, allow: role.allow });
+                                self.admin(AdminCmd::CreateCustomRole { role: role.clone() });
                             } else {
                                 self.admin(AdminCmd::UpdateCustomRole { role: role.clone() });
                             }
@@ -1755,20 +1950,37 @@ impl App {
         if self.roles.custom.is_empty() {
             ui_kit::hint(ui, "Nenhum cargo seu ainda. \"Criar cargo\" monta um com cor e permissões.");
         }
-        if may_edit && self.roles.role_edit.is_none() && ui_kit::button(ui, Kind::Secondary, Some(ph::PLUS), "Criar cargo").clicked() {
-            self.roles.role_edit = Some(CustomRole { id: 0, name: String::new(), color: "#99A7B5".into(), position: 0, allow: 0 });
+        if may_edit && may_create && self.roles.role_edit.is_none() && ui_kit::button(ui, Kind::Secondary, Some(ph::PLUS), "Criar cargo").clicked() {
+            // The new role lands under my highest one, inside the picker's range.
+            let position = if admin { 0 } else { top.map_or(-3, |t| (t - 1).min(3)) };
+            self.roles.role_edit = Some(CustomRole {
+                id: 0,
+                name: String::new(),
+                color: "#99A7B5".into(),
+                position,
+                allow: 0,
+                hoist: false,
+                mentionable: false,
+                emoji: None,
+            });
         }
         ui.add_space(space::S);
         let customs = self.roles.custom.clone();
         egui::Grid::new("custom_roles").spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
             for r in &customs {
-                let color = Color32::from_hex(r.color.get(1..).unwrap_or("99A7B5")).unwrap_or(theme::NEVOA);
+                let color = Color32::from_hex(r.color.get(1..).unwrap_or("99A7B5")).unwrap_or(theme::NEVOA());
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 6.0, color);
-                ui.label(RichText::new(&r.name).font(theme::semibold(13.0)).color(theme::GIZ));
+                ui.label(RichText::new(format!("{} {}", r.emoji.as_deref().unwrap_or(""), r.name).trim()).font(theme::semibold(13.0)).color(theme::GIZ()));
                 let n = Self::PERMS.iter().filter(|(b, _, _)| r.allow & b != 0).count();
-                ui.label(RichText::new(format!("{n} permissões")).font(theme::body(11.5)).color(theme::NEVOA));
-                if may_edit {
+                let marks = match (r.hoist, r.mentionable) {
+                    (true, true) => " · grupo · mencionável",
+                    (true, false) => " · grupo",
+                    (false, true) => " · mencionável",
+                    (false, false) => "",
+                };
+                ui.label(RichText::new(format!("{n} permissões{marks}")).font(theme::body(11.5)).color(theme::NEVOA()));
+                if may_edit && may_touch(r) {
                     if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Editar").clicked() {
                         self.roles.role_edit = Some(r.clone());
                     }
@@ -1783,23 +1995,291 @@ impl App {
         ui_kit::hint(ui, "A ordem pinta: o cargo mais alto de alguém decide a cor do nome. Dar cargos a alguém é no \"⋯\" da pessoa, em \"Membros e cargos\".");
     }
 
-    /// Whether I have a permission (my fixed role first, then what custom roles gave me).
-    pub fn i_allow(&self, bit: u64) -> bool {
-        if self.my_role().can_admin() {
-            return true;
+    /// v1.3: "Emojis" — the server's own emoji catalog: upload (a PNG/JPEG/WebP/GIF is cropped to
+    /// 128×128 PNG by the hub), rename and delete. Uploaded ones show up in the picker's
+    /// "Servidor" tab and in every `:name:` in the chat.
+    fn emojis_tab(&mut self, ui: &mut egui::Ui) {
+        // Discord separates creating an expression from managing the existing ones: uploading is
+        // `CREATE_EMOJIS` *or* `MANAGE_EMOJIS`; renaming and deleting is `MANAGE_EMOJIS` alone.
+        let may_create = self.i_allow(perm::CREATE_EMOJIS | perm::MANAGE_EMOJIS);
+        let may_manage = self.i_allow(perm::MANAGE_EMOJIS);
+        ui_kit::page_title(ui, "Emojis", Some("Os emojis do servidor. Escreva :nome: numa mensagem e o desenho aparece; no seletor eles ficam na aba \"Servidor\"."));
+        ui.add_space(space::S);
+
+        // The file dialog answers on its own thread.
+        if let Some(rx) = self.roles.emoji_picking.as_ref() {
+            match rx.try_recv() {
+                Ok(Some((name, bytes))) => {
+                    self.roles.emoji_name = name;
+                    self.roles.emoji_msg = None;
+                    self.roles.emoji_picking = None;
+                    self.pending_emoji_file = Some(bytes);
+                }
+                Ok(None) | Err(std_mpsc::TryRecvError::Disconnected) => self.roles.emoji_picking = None,
+                Err(std_mpsc::TryRecvError::Empty) => {}
+            }
         }
-        let Some(me) = &self.me else { return false };
-        me.role_ids.iter().filter_map(|id| self.roles.custom.iter().find(|r| r.id == *id)).any(|r| r.allow & bit != 0)
+        if self.roles.emoji_picking.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        if may_create {
+            // The form works on locals: a closure may borrow `self.roles` fields *or* call a
+            // `&mut self` method, never both.
+            let mut name = std::mem::take(&mut self.roles.emoji_name);
+            let has_file = self.pending_emoji_file.is_some();
+            let busy = self.roles.emoji_picking.is_some();
+            let msg = self.roles.emoji_msg.clone();
+            let mut pick = false;
+            let mut send = false;
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new("Novo emoji").font(theme::semibold(13.5)).color(theme::GIZ()));
+                ui.horizontal(|ui| {
+                    ui.add(ui_kit::field(&mut name).hint_text("nome (2 a 32: a-z, 0-9 e _)").desired_width(220.0));
+                    if ui.add_enabled_ui(!busy, |ui| ui_kit::button(ui, Kind::Secondary, Some(ph::FOLDER_OPEN), "Escolher imagem")).inner.clicked() {
+                        pick = true;
+                    }
+                    let ready = has_file && !name.trim().is_empty();
+                    if ui.add_enabled_ui(ready, |ui| ui_kit::button(ui, Kind::Primary, Some(ph::UPLOAD_SIMPLE), "Enviar")).inner.clicked() {
+                        send = true;
+                    }
+                });
+                if has_file {
+                    ui.label(RichText::new("Imagem escolhida. Dê um nome e clique em \"Enviar\".").font(theme::body(11.5)).color(theme::NEVOA()));
+                }
+                if let Some(e) = msg {
+                    ui_kit::notice_text(ui, ui_kit::Notice::Error, &e);
+                }
+            });
+            self.roles.emoji_name = name;
+            if pick {
+                self.pick_emoji_file(ui.ctx());
+            }
+            if send {
+                if let Some(file) = self.pending_emoji_file.take() {
+                    self.roles.emoji_msg = None;
+                    self.admin(AdminCmd::UploadEmoji { name: self.roles.emoji_name.trim().to_owned(), file });
+                }
+            }
+            ui.add_space(space::M);
+        }
+
+        let list = self.emoji_textures.custom().to_vec();
+        ui_kit::section(ui, &format!("Emojis do servidor — {}", list.len()));
+        ui.add_space(space::S);
+        if list.is_empty() {
+            ui_kit::hint(ui, "Nenhum emoji do servidor ainda. O Discord chama de \"emoji do servidor\" o que qualquer pessoa do servidor pode usar em qualquer canal.");
+            return;
+        }
+        // The rename editor, when open, sits above the grid.
+        if let Some((id, mut name)) = self.roles.emoji_rename.take() {
+            let mut keep = true;
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 0, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new("Renomear emoji").font(theme::semibold(13.0)).color(theme::GIZ()));
+                ui.add(ui_kit::field(&mut name).hint_text("nome novo").desired_width(220.0));
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, Kind::Primary, None, "Salvar").clicked() {
+                        self.admin(AdminCmd::RenameEmoji { id, name: name.trim().to_owned() });
+                        keep = false;
+                    }
+                    if ui_kit::button(ui, Kind::Ghost, None, "Cancelar").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if keep {
+                self.roles.emoji_rename = Some((id, name));
+            }
+            ui.add_space(space::S);
+        }
+
+        let mut rename_to: Option<(i64, String)> = None;
+        let mut delete: Option<i64> = None;
+        egui::Grid::new("server_emojis").spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+            for e in &list {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                crate::emoji::draw_custom_preview(ui, r, self.emoji_textures.custom_id(ui.ctx(), e.id));
+                resp.on_hover_text(format!(":{}:", e.name));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!(":{}:", e.name)).font(theme::semibold(13.0)).color(theme::GIZ()));
+                    let who = e
+                        .uploader
+                        .and_then(|id| self.online.iter().find(|u| u.id == id).map(|u| u.shown_name().to_owned()))
+                        .unwrap_or_else(|| "enviado por alguém que saiu".to_owned());
+                    ui.label(RichText::new(who).font(theme::body(11.0)).color(theme::NEVOA()));
+                });
+                if may_manage {
+                    if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Renomear").clicked() {
+                        rename_to = Some((e.id, e.name.clone()));
+                    }
+                    if ui_kit::button_sized(ui, Kind::Danger, Size::Small, None, "Apagar").clicked() {
+                        delete = Some(e.id);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        if let Some((id, name)) = rename_to {
+            self.roles.emoji_rename = Some((id, name));
+        }
+        if let Some(id) = delete {
+            self.roles.confirm_delete_emoji = Some(id);
+        }
+        ui.add_space(space::L);
+        ui_kit::hint(ui, "Apagar um emoji não apaga o histórico: as mensagens antigas ficam com o texto :nome:.");
+    }
+
+    /// v1.3: the native file dialog, on its own thread; the answer comes back as
+    /// `roles.emoji_picking`, already read and named after the file.
+    fn pick_emoji_file(&mut self, ctx: &egui::Context) {
+        if self.roles.emoji_picking.is_some() {
+            return;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let owner = self.video.parent;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = crate::filedlg::open(owner, "Escolher a imagem do emoji", crate::filedlg::IMAGE_FILTER, false)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|p| {
+                    let name = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let bytes = std::fs::read(&p).ok()?;
+                    Some((emoji_name_hint(&name), bytes))
+                });
+            let _ = tx.send(picked);
+            ctx.request_repaint();
+        });
+        self.roles.emoji_picking = Some(rx);
+    }
+
+    /// v1.3: the `@everyone` editor — the base mask every member starts with. The same checkbox
+    /// matrix as a custom role, saved with `AdminCmd::SetEveryonePermissions`.
+    fn everyone_editor(&mut self, ui: &mut egui::Ui, may_edit: bool) {
+        let mut mask = self.roles.everyone_draft.unwrap_or(self.roles.everyone_allow);
+        let before = mask;
+        let mut save = false;
+        let mut reset = false;
+        egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("@everyone").font(theme::semibold(13.5)).color(theme::GIZ()));
+                ui.label(RichText::new("a base do servidor").font(theme::body(11.5)).color(theme::NEVOA()));
+            });
+            ui.label(
+                RichText::new(
+                    "Todo mundo começa com isto, tenha cargo ou não. Os cargos fixos (Moderador, Admin, Dono) somam a \
+                     escada deles por cima; os cargos seus só acrescentam.",
+                )
+                .font(theme::body(11.5))
+                .color(theme::NEVOA()),
+            );
+            ui.add_space(space::XS);
+            egui::ScrollArea::vertical().id_salt("everyone_matrix").max_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
+                for (bit, title, desc) in Self::PERMS {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(ui.available_width() - 34.0);
+                            ui.label(RichText::new(*title).font(theme::body(13.0)).color(theme::GIZ()));
+                            ui.label(RichText::new(*desc).font(theme::body(11.0)).color(theme::NEVOA()));
+                        });
+                        let mut on = mask & bit != 0;
+                        let resp = ui.add_enabled(may_edit, egui::Checkbox::new(&mut on, ""));
+                        if resp.clicked() {
+                            mask = if on { mask | bit } else { mask & !bit };
+                        }
+                        resp.on_hover_text(if on { format!("{title}: concedida") } else { format!("{title}: não concedida") });
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            if may_edit {
+                ui.add_space(space::S);
+                let saved = self.roles.everyone_allow;
+                ui.horizontal(|ui| {
+                    if ui.add_enabled_ui(mask != saved, |ui| ui_kit::button(ui, Kind::Primary, None, "Salvar @everyone")).inner.clicked() {
+                        save = true;
+                    }
+                    if ui.add_enabled_ui(mask != vox_proto::perm::DEFAULT_EVERYONE, |ui| ui_kit::button(ui, Kind::Ghost, None, "Restaurar o padrão")).inner.clicked() {
+                        reset = true;
+                    }
+                });
+            } else {
+                ui.add_space(space::XS);
+                ui_kit::hint(ui, "Só quem pode gerenciar cargos edita o @everyone.");
+            }
+        });
+        if reset {
+            mask = vox_proto::perm::DEFAULT_EVERYONE;
+        }
+        if save || reset {
+            self.roles.everyone_draft = Some(mask);
+            self.admin(AdminCmd::SetEveryonePermissions { allow: mask });
+        } else if mask != before {
+            self.roles.everyone_draft = Some(mask);
+        }
+    }
+
+    /// v1.3: the name of a server emoji, if the list still has it.
+    fn server_emoji_name(&self, id: i64) -> Option<String> {
+        self.emoji_textures.custom().iter().find(|e| e.id == id).map(|e| e.name.clone())
+    }
+
+    /// Whether I have a permission — the same composition the hub does (`hub/src/perms.rs`):
+    /// the fixed ladder, the editable `@everyone` base and the custom roles, OR-ed; any
+    /// `ADMINISTRATOR` means the whole matrix.
+    pub fn i_allow(&self, bit: u64) -> bool {
+        self.my_mask() & bit != 0
+    }
+
+    /// My effective mask, as `i_allow` sees it. On a hub without roles (or before the personal
+    /// password is set) it is the old fixed Member matrix, so nothing regresses.
+    pub fn my_mask(&self) -> u64 {
+        if !self.roles.supported || self.roles.account.is_some_and(|a| a.must_set_password) {
+            return vox_proto::perm::DEFAULT_EVERYONE;
+        }
+        let custom = self
+            .me
+            .as_ref()
+            .map(|me| {
+                me.role_ids
+                    .iter()
+                    .filter_map(|id| self.roles.custom.iter().find(|r| r.id == *id))
+                    .fold(0u64, |acc, r| acc | r.allow)
+            })
+            .unwrap_or(0);
+        compose_mask(self.my_role(), self.roles.everyone_allow, custom)
+    }
+
+    /// v1.3: my highest custom-role position — the ceiling the hub applies to role management.
+    /// `None` means "only `@everyone`": nothing is below me, so no role can be created, edited
+    /// or deleted (Admin/Owner are outside the scale; the caller checks `can_admin`).
+    pub fn my_top_position(&self) -> Option<i64> {
+        self.me.as_ref().and_then(|me| {
+            me.role_ids
+                .iter()
+                .filter_map(|id| self.roles.custom.iter().find(|r| r.id == *id))
+                .map(|r| r.position)
+                .max()
+        })
     }
 
     /// Someone's custom-role colour: the paint of their highest role, if any (the fixed
     /// role colour wins over it in the UI, matching how Discord paints).
     pub fn user_custom_color(&self, user: &User) -> Option<Color32> {
-        user.role_ids
-            .iter()
-            .filter_map(|id| self.roles.custom.iter().find(|r| r.id == *id))
-            .max_by_key(|r| (r.position, r.id))
-            .and_then(|r| Color32::from_hex(r.color.get(1..).unwrap_or("99A7B5")).ok())
+        custom_color(user, &self.roles.custom)
+    }
+
+    /// v1.3: mirrors the server's roles into the chat's chip painter and `@` list (the role
+    /// emoji is drawn by the member list, not here).
+    pub(crate) fn sync_chat_roles(&mut self) {
+        let roles = self.roles.custom.iter().map(|r| (r.id, r.name.clone(), role_color_of(r))).collect();
+        self.chatx.set_roles(roles);
     }
 
     // ------------------------------------------------------------ "Canais"
@@ -1866,7 +2346,7 @@ impl App {
         let mut reorder = None;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
         if resp.hovered() {
-            ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+            ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER());
         }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         if self.channel_row_line(&mut row, c, up, down, &mut reorder) {
@@ -1876,7 +2356,7 @@ impl App {
         let mine = self.roles.editing_access.as_ref().is_some_and(|(id, _)| *id == c.id);
         if let Some((id, mut draft)) = self.roles.editing_access.take_if(|_| mine) {
             let mut keep = true;
-            egui::Frame::new().fill(theme::NOITE).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
                 access_fields(ui, &mut draft, &self.roles.members, self.roles.members_loaded, ("access", id));
@@ -1900,7 +2380,7 @@ impl App {
         if self.roles.editing_channel == Some(c.id) {
             let mut draft = std::mem::take(&mut self.roles.channel_draft);
             let mut close = false;
-            egui::Frame::new().fill(theme::NOITE).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(radius::ROW).inner_margin(egui::Margin::symmetric(14, 10)).outer_margin(egui::Margin { left: 28, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let voice = c.kind == ChannelKind::Voice;
@@ -1947,7 +2427,7 @@ impl App {
             (ChannelKind::Text, false) => ph::HASH,
             (ChannelKind::Voice, false) => ph::SPEAKER_HIGH,
         };
-        ui.label(RichText::new(icon).font(theme::body(size::ICON)).color(theme::NEVOA));
+        ui.label(RichText::new(icon).font(theme::body(size::ICON)).color(theme::NEVOA()));
         let renaming = matches!(&self.roles.renaming, Some((id, _)) if *id == c.id);
         if renaming {
             if let Some((id, name)) = self.roles.renaming.as_mut() {
@@ -1963,7 +2443,7 @@ impl App {
             }
             return true;
         }
-        ui.add(egui::Label::new(RichText::new(&c.name).color(theme::GIZ)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(&c.name).color(theme::GIZ())).truncate().selectable(false));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let hover = if c.kind == ChannelKind::Text { "Apagar canal (e todas as mensagens dele)" } else { "Apagar sala (quem estiver nela sai da voz)" };
@@ -2020,7 +2500,7 @@ impl App {
                 *reorder = up.clone();
             }
             if c.private.is_some() {
-                ui_kit::pill(ui, "privado", theme::MOVEL, theme::NEVOA);
+                ui_kit::pill(ui, "privado", theme::MOVEL(), theme::NEVOA());
             }
         });
         false
@@ -2039,7 +2519,7 @@ impl App {
                 ui_kit::hint(ui, "Nenhuma categoria ainda: os canais ficam soltos, no topo da barra lateral.");
             }
             for cat in self.categories.clone() {
-                let color = egui::Color32::from_hex(cat.color.get(1..).unwrap_or("5865F2")).unwrap_or(theme::NEVOA);
+                let color = egui::Color32::from_hex(cat.color.get(1..).unwrap_or("5865F2")).unwrap_or(theme::NEVOA());
                 // v1.2: this one is being edited (the context menu's "Editar categoria") — the
                 // name and the colour become fields, with "Salvar".
                 let editing = matches!(&self.roles.editing_category, Some((id, _)) if *id == cat.id);
@@ -2070,10 +2550,10 @@ impl App {
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 4.0, color);
-                    ui.label(egui::RichText::new(&cat.name).color(theme::GIZ));
+                    ui.label(egui::RichText::new(&cat.name).color(theme::GIZ()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(egui::RichText::new(format!("ordem {}", cat.position)).small().color(theme::NEVOA));
+                        ui.label(egui::RichText::new(format!("ordem {}", cat.position)).small().color(theme::NEVOA()));
                         if ui_kit::icon_button(ui, ph::TRASH, "Apagar categoria (os canais dela ficam soltos)", IconState::Normal).clicked() {
                             self.roles.confirm_delete_category = Some(cat.id);
                         }
@@ -2206,20 +2686,20 @@ impl App {
             for e in &self.roles.audit {
                 ui.horizontal_top(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 18.0), Sense::hover());
-                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::app::format_time(e.at_ms, now, offset), theme::body(12.0), theme::NEVOA);
+                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::app::format_time(e.at_ms, now, offset), theme::body(12.0), theme::NEVOA());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         match &e.actor {
-                            Some(a) => ui.label(role_name(&a.username, a.role, Some(theme::GIZ)).font(theme::semibold(13.5))),
-                            None => ui.label(RichText::new("Host (linha de comando)").font(theme::semibold(13.5)).color(theme::GIZ)),
+                            Some(a) => ui.label(role_name_with(&a.username, a, &self.roles.custom, Some(theme::GIZ())).font(theme::semibold(13.5))),
+                            None => ui.label(RichText::new("Host (linha de comando)").font(theme::semibold(13.5)).color(theme::GIZ())),
                         };
-                        ui.label(RichText::new(audit_action_pt(&e.action)).color(theme::TEXTO));
+                        ui.label(RichText::new(audit_action_pt(&e.action)).color(theme::TEXTO()));
                         if let Some(t) = &e.target {
-                            ui.label(role_name(&t.username, t.role, Some(theme::GIZ)).font(theme::semibold(13.5)));
+                            ui.label(role_name_with(&t.username, t, &self.roles.custom, Some(theme::GIZ())).font(theme::semibold(13.5)));
                         }
                         let d = audit_detail_pt(&e.action, &e.detail);
                         if !d.is_empty() {
-                            ui.label(RichText::new(d).color(theme::NEVOA));
+                            ui.label(RichText::new(d).color(theme::NEVOA()));
                         }
                     });
                 });
@@ -2245,15 +2725,15 @@ impl App {
         ui.add_space(space::S);
         ui_kit::group_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui_kit::info_row(ui, label_w, "Nome", |ui| ui.label(RichText::new(&self.server_name).color(theme::GIZ)));
-            let address = crate::host::url_host_port(&self.session_url).map(|(h, p)| p.map_or(h.clone(), |p| format!("{h}:{p}"))).unwrap_or_default();
-            ui_kit::info_row(ui, label_w, "Endereço", |ui| ui.label(RichText::new(address).monospace().color(theme::GIZ)));
-            ui_kit::info_row(ui, label_w, "Seu cargo", |ui| ui_kit::pill(ui, role_label(mine), theme::MOVEL, role_color(mine).unwrap_or(theme::GIZ)));
+            ui_kit::info_row(ui, label_w, "Nome", |ui| ui.label(RichText::new(&self.server_name).color(theme::GIZ())));
+            let address = crate::brand::show_address(&self.session_url, true);
+            ui_kit::info_row(ui, label_w, "Endereço", |ui| ui.label(RichText::new(address).monospace().color(theme::GIZ())));
+            ui_kit::info_row(ui, label_w, "Seu cargo", |ui| ui_kit::pill(ui, role_label(mine), theme::MOVEL(), role_color(mine).unwrap_or(theme::GIZ())));
             if self.roles.members_loaded {
                 let n = self.roles.members.len();
-                ui_kit::info_row(ui, label_w, "Membros", |ui| ui.label(RichText::new(n.to_string()).color(theme::GIZ)));
+                ui_kit::info_row(ui, label_w, "Membros", |ui| ui.label(RichText::new(n.to_string()).color(theme::GIZ())));
             }
-            ui_kit::info_row(ui, label_w, "Online agora", |ui| ui.label(RichText::new(self.online.len().to_string()).color(theme::GIZ)));
+            ui_kit::info_row(ui, label_w, "Online agora", |ui| ui.label(RichText::new(self.online.len().to_string()).color(theme::GIZ())));
         });
         if self.host.runner.is_some() {
             ui.add_space(space::S);
@@ -2293,7 +2773,7 @@ impl App {
                             ui.selectable_value(&mut self.roles.transfer_pick, Some(m.user.id), format!("{} ({})", m.user.shown_name(), role_label(m.user.role)));
                         }
                         if candidates.is_empty() {
-                            ui.label(RichText::new("Ninguém com senha pessoal ainda.").color(theme::NEVOA));
+                            ui.label(RichText::new("Ninguém com senha pessoal ainda.").color(theme::NEVOA()));
                         }
                     });
                     let pick = self.roles.transfer_pick.and_then(|id| candidates.iter().find(|m| m.user.id == id)).map(|m| m.user.clone());
@@ -2325,9 +2805,30 @@ impl App {
 }
 
 /// The pages of the server window, in order: (tab, icon, name).
-const SERVER_PAGES: [(ServerTab, &str, &str); 6] = [
+/// v1.3: the emoji name suggested by the picked file — lowercased, `a-z 0-9 _` only, 2 to 32
+/// chars (the hub refuses anything else). A stem with nothing usable comes back empty, which the
+/// form shows as "type a name".
+fn emoji_name_hint(stem: &str) -> String {
+    let mut out = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if c.is_ascii_uppercase() {
+            out.push(c.to_ascii_lowercase());
+        } else if c == '_' || c == '-' || c == ' ' || c == '.' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+    }
+    let out = out.trim_matches('_').to_owned();
+    out.chars().take(32).collect::<String>()
+}
+
+const SERVER_PAGES: [(ServerTab, &str, &str); 7] = [
     (ServerTab::Members, ph::USERS, "Membros e cargos"),
     (ServerTab::Roles, ph::GAVEL, "Cargos"),
+    (ServerTab::Emojis, ph::SMILEY, "Emojis"),
     (ServerTab::Channels, ph::HASH, "Canais"),
     (ServerTab::Invites, ph::ENVELOPE_SIMPLE, "Convites"),
     (ServerTab::Audit, ph::CLIPBOARD_TEXT, "Registro de moderação"),
@@ -2425,6 +2926,52 @@ mod tests {
         assert_eq!(role_label(Role::Moderator), "Moderador");
     }
 
+    /// v1.3: the name takes the colour of the member's highest custom role — biggest `position`,
+    /// ties by id, the same ordering the hub uses. A role they do not hold never paints.
+    /// v1.3: the app gates its own UI with the same math the hub enforces. If these two ever
+    /// drift, the app either hides a button the hub would allow or offers one it will refuse.
+    #[test]
+    fn the_app_mask_is_the_hub_composition() {
+        use vox_proto::perm;
+        assert_eq!(compose_mask(Role::Member, perm::DEFAULT_EVERYONE, 0), perm::DEFAULT_EVERYONE);
+        assert_eq!(compose_mask(Role::Member, 0, perm::SEND_MESSAGES), perm::SEND_MESSAGES);
+        assert_eq!(compose_mask(Role::Member, 0, perm::ADMINISTRATOR), perm::GRANTABLE);
+        assert_eq!(compose_mask(Role::Owner, 0, 0), perm::GRANTABLE);
+        assert_eq!(compose_mask(Role::Moderator, 0, 0), perm::MODERATOR_BASE);
+        // Bits outside GRANTABLE never leak into the UI mask, even from a malicious hub.
+        assert_eq!(compose_mask(Role::Member, u64::MAX, u64::MAX), perm::GRANTABLE);
+    }
+
+    /// v1.3: the editor's hierarchy must be the hub's (`admin.rs::hierarchy_ceiling`): strict
+    /// inequality, and no custom role means nothing below.
+    #[test]
+    fn the_hierarchy_is_the_hub_ceiling() {
+        assert!(may_touch_position(true, None, 3), "Admin/Owner are off the scale");
+        assert!(may_touch_position(false, Some(2), 1));
+        assert!(!may_touch_position(false, Some(2), 2), "equal is not below");
+        assert!(!may_touch_position(false, Some(2), 3));
+        assert!(!may_touch_position(false, None, -3), "no custom role: nothing below");
+    }
+
+    #[test]
+    fn the_highest_custom_role_paints_the_name() {
+        let role = |id: i64, position: i64, color: &str| CustomRole { id, name: format!("r{id}"), color: color.into(), position, allow: 0, hoist: false, mentionable: false, emoji: None };
+        let roles = vec![role(1, 2, "#112233"), role(2, 2, "#445566"), role(3, 9, "#778899")];
+        let mut ana = User::new(UserId(1), "ana");
+        ana.role_ids = vec![1, 2];
+        assert_eq!(custom_color(&ana, &roles), Color32::from_hex("#445566").ok());
+        ana.role_ids = vec![1];
+        assert_eq!(custom_color(&ana, &roles), Color32::from_hex("#112233").ok());
+        // The higher role exists, but it is not hers.
+        ana.role_ids = vec![3];
+        assert_eq!(custom_color(&ana, &roles), Color32::from_hex("#778899").ok());
+        ana.role_ids.clear();
+        assert_eq!(custom_color(&ana, &roles), None, "no role: the caller's fallback paints");
+        // A broken colour never paints the wrong name.
+        ana.role_ids = vec![4];
+        assert_eq!(custom_color(&ana, &[role(4, 0, "not-a-colour")]), None);
+    }
+
     /// Every permission bit has a row in the editor matrix — a bit the proto learns can
     /// never be invisible in the UI.
     #[test]
@@ -2436,7 +2983,7 @@ mod tests {
             covered |= bit;
         }
         assert_eq!(covered, perm::GRANTABLE, "o editor cobre exatamente as permissões concedíveis");
-        assert_eq!(App::PERMS.len(), 21);
+        assert_eq!(App::PERMS.len(), 24);
     }
 
     // ------------------------------------------------------------ the channel's extras editor

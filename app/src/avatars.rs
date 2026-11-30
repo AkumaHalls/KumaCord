@@ -1366,7 +1366,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::M;
                 if let Some(f) = &self.avatars.profile.picked {
-                    ui.label(egui::RichText::new(format!("{} · prévia do recorte", f.name)).size(theme::size::SMALL + 0.5).color(theme::NEVOA));
+                    ui.label(egui::RichText::new(format!("{} · prévia do recorte", f.name)).size(theme::size::SMALL + 0.5).color(theme::NEVOA()));
                     ui.horizontal(|ui| {
                         save = ui.add_enabled_ui(!busy, |ui| ui_kit::button_sized(ui, UiKind::Primary, Size::Small, None, if busy { "Salvando..." } else { "Salvar foto" })).inner.clicked();
                         cancel = ui.add_enabled_ui(!busy, |ui| ui_kit::button_sized(ui, UiKind::Ghost, Size::Small, None, "Cancelar")).inner.clicked();
@@ -1426,7 +1426,7 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(W, H), Sense::hover());
             let painter = ui.painter_at(rect.expand(1.0));
             let radius = egui::CornerRadius::same(crate::theme::radius::POPUP);
-            painter.rect_filled(rect, radius, crate::theme::PAREDE);
+            painter.rect_filled(rect, radius, crate::theme::PAREDE());
             match &self.avatars.banners.ui.picked {
                 Some(f) => {
                     let uv = cover_uv(rect, f.preview.size());
@@ -1448,7 +1448,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::M;
                 if let Some(f) = &self.avatars.banners.ui.picked {
-                    ui.label(egui::RichText::new(format!("{} · prévia do recorte", f.name)).size(theme::size::SMALL + 0.5).color(theme::NEVOA));
+                    ui.label(egui::RichText::new(format!("{} · prévia do recorte", f.name)).size(theme::size::SMALL + 0.5).color(theme::NEVOA()));
                     ui.horizontal(|ui| {
                         save = ui.add_enabled_ui(!busy, |ui| ui_kit::button_sized(ui, UiKind::Primary, Size::Small, None, if busy { "Salvando..." } else { "Salvar banner" })).inner.clicked();
                         cancel = ui.add_enabled_ui(!busy, |ui| ui_kit::button_sized(ui, UiKind::Ghost, Size::Small, None, "Cancelar")).inner.clicked();

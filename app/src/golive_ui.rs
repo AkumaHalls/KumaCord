@@ -36,7 +36,7 @@ fn screen_permission_note(ui: &mut egui::Ui) -> bool {
             ph::WARNING
         ),
         false,
-        theme::AVISO,
+        theme::AVISO(),
     );
     if ui_kit::button(ui, Kind::Secondary, Some(ph::GEAR_SIX), "Abrir Ajustes do Sistema").clicked() {
         // The first time this shows macOS's own prompt; afterwards the app is listed, switched off.
@@ -91,7 +91,7 @@ impl App {
                 } else {
                     "Uma janela ou uma tela inteira, com o som do app."
                 };
-                ui.label(egui::RichText::new(hint).color(theme::NEVOA).size(12.5));
+                ui.label(egui::RichText::new(hint).color(theme::NEVOA()).size(12.5));
             });
             if mode != self.golive.mode {
                 self.golive.mode = mode;
@@ -176,7 +176,7 @@ impl App {
                     ui,
                     format!("{} Mudar o tipo (tela ou só áudio) ou a qualidade do áudio reinicia a transmissão por um instante. Quem assiste continua na sala.", ph::WARNING),
                     false,
-                    theme::AVISO,
+                    theme::AVISO(),
                 );
             }
             forms::footer(ui, |ui| {

@@ -24,112 +24,239 @@
 //! egui's own fonts stay as fallbacks after ours: Ubuntu-Light (symbols such as ✓ ▶ ●), the two
 //! emoji fonts (reactions, messages, the soundboard) and Hack (monospace).
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, RwLock};
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle};
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------- colours
 
-// The Discord dark palette (v1.1.1, "the mirror"; surfaces re-derived from the installed
-// client's bundle on 2026-11-11): every value below is the official client's. The three
-// surfaces are DISTINCT in Discord and were collapsed into two here — the sidebar came out
-// LIGHTER than the chat, the exact inverse of the original. Chat #313338 (PRIMARY_600),
-// sidebar and member list #2B2D31 (PRIMARY_630), rail #1E1F22 (PRIMARY_700), text
-// #DBDEE1/#949BA4, interactive #4E5058, and the brand blurple #5865F2 (hover #4752C4,
-// pressed #3C45A5), next to the green #23A559 and the red #F23F43. The old night-lamp
-// navy/gold lives in git history.
+// v1.5: the palette is a runtime value, not a set of compile-time constants — "Aparência" can
+// switch between the dark room and Discord's light theme without a restart. Only the tokens that
+// differ between the two themes are functions (`theme::GIZ()`); the accents that are the same in
+// both (`ABAJUR`, `AO_VIVO`, `ONLINE`, ...) stay constants, so the many places that keep a colour
+// in a `const` item (presence colours, role badges, the live tag) keep working unchanged.
+//
+// Dark (the v1.1.1 "mirror" of the installed client): rail #1E1F22, panel #2B2D31, chat #313338,
+// raised #4E5058, strong text #F2F3F5, body #DBDEE1, muted #949BA4, divider #3F4147.
+//
+// Light (Discord's own light theme): rail #E3E5E8, panel #F2F3F5, chat/raised dialogs #FFFFFF,
+// interactive #E3E5E8, strong text #060607, body #313338, muted #5C5E66, divider #D4D7DC. The
+// accents keep their hue; only the "ink" tokens used as text move (the brighter green/red are
+// still there for dots, and the *_TINTA tokens are the darker text versions for light pills).
+//
+// Every text combination the app draws is pinned by `the_colours_that_carry_text_are_readable_
+// in_both_themes` at WCAG AA (4.5:1); the graphical ones (dots, knobs) at 3:1.
 
-/// The darkest surface: the server rail, the call stage (Discord's PRIMARY_700).
-pub const NOITE: Color32 = Color32::from_rgb(0x1E, 0x1F, 0x22);
-/// Raised surfaces that sit ON the chat: dialog windows, the profile popout, the incoming-call
-/// modal, a reaction pill floating over the lines (Discord's PRIMARY_600, its "chat" grey).
-pub const PAREDE: Color32 = Color32::from_rgb(0x31, 0x33, 0x38);
-/// The chat itself: the centre of the screen, its headers and the dock beside the cards
-/// (Discord's PRIMARY_600 — the same grey as a dialog, and the reason the two are one token
-/// apart: [`PAINEL`] is the darker one that frames it).
-pub const CHAT: Color32 = Color32::from_rgb(0x31, 0x33, 0x38);
-/// The channel sidebar, the member list and the notice bar (Discord's PRIMARY_630). Was
-/// [`PAREDE`] here, which put the sidebar a shade LIGHTER than the chat — the inverse of
-/// Discord, where the panels around the chat are the darker grey.
-pub const PAINEL: Color32 = Color32::from_rgb(0x2B, 0x2D, 0x31);
-/// Raised things: buttons, fields, the selected row, video cards, menus (Discord's
-/// interactive normal).
-pub const MOVEL: Color32 = Color32::from_rgb(0x4E, 0x50, 0x58);
-/// Dividers and outlines.
-pub const RISCO: Color32 = Color32::from_rgb(0x3F, 0x41, 0x47);
-/// Strong text (Discord's header-primary).
-pub const GIZ: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF5);
-/// Secondary text, idle icons, section headers (Discord's text-muted).
-pub const NEVOA: Color32 = Color32::from_rgb(0x94, 0x9B, 0xA4);
+/// Which palette `theme::*` returns. Stored in `settings.json` as `"dark"` / `"light"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// The tokens that change with the theme. The names are the public token names (the generated
+/// functions below read the active table), so a table reads like the UI it paints.
+#[derive(Clone, Copy)]
+#[allow(non_snake_case)]
+struct Palette {
+    NOITE: Color32,
+    PAREDE: Color32,
+    CHAT: Color32,
+    PAINEL: Color32,
+    MOVEL: Color32,
+    RISCO: Color32,
+    GIZ: Color32,
+    NEVOA: Color32,
+    NEVOA_CLARA: Color32,
+    NAV_SELECIONADO: Color32,
+    NAV_HOVER: Color32,
+    TEXTO: Color32,
+    MOVEL_HOVER: Color32,
+    MOVEL_PRESSED: Color32,
+    ROW_HOVER: Color32,
+    ROW_SELECTED: Color32,
+    PERIGO_FUNDO: Color32,
+    MENU: Color32,
+    CAIXA: Color32,
+    CAIXA_HOVER: Color32,
+    TRILHO: Color32,
+    FUNDO: Color32,
+    DESLIGADO: Color32,
+    LINK: Color32,
+    SELECAO: Color32,
+    AVISO: Color32,
+    CHIP_BG: Color32,
+    CHIP_ME_BG: Color32,
+    CHIP_ME_TEXT: Color32,
+    ABAJUR_FUNDO: Color32,
+    MENTION_BG: Color32,
+    ONLINE_FUNDO: Color32,
+    ONLINE_TINTA: Color32,
+    AO_VIVO_TINTA: Color32,
+    AUSENTE_TEXTO: Color32,
+    CARGO_DONO: Color32,
+    CARGO_ADMIN: Color32,
+    CARGO_MOD: Color32,
+}
+
+/// The historical dark room. Every value is the one the app shipped with before light existed.
+static DARK: Palette = Palette {
+    NOITE: Color32::from_rgb(0x1E, 0x1F, 0x22),
+    PAREDE: Color32::from_rgb(0x31, 0x33, 0x38),
+    CHAT: Color32::from_rgb(0x31, 0x33, 0x38),
+    PAINEL: Color32::from_rgb(0x2B, 0x2D, 0x31),
+    MOVEL: Color32::from_rgb(0x4E, 0x50, 0x58),
+    RISCO: Color32::from_rgb(0x3F, 0x41, 0x47),
+    GIZ: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    NEVOA: Color32::from_rgb(0x94, 0x9B, 0xA4),
+    NEVOA_CLARA: Color32::from_rgb(0xB5, 0xBA, 0xC1),
+    NAV_SELECIONADO: Color32::from_rgb(0x40, 0x42, 0x49),
+    NAV_HOVER: Color32::from_rgb(0x35, 0x37, 0x3C),
+    TEXTO: Color32::from_rgb(0xDB, 0xDE, 0xE1),
+    MOVEL_HOVER: Color32::from_rgb(0x6D, 0x6F, 0x78),
+    MOVEL_PRESSED: Color32::from_rgb(0x3F, 0x41, 0x47),
+    ROW_HOVER: Color32::from_rgb(0x35, 0x37, 0x3C),
+    ROW_SELECTED: Color32::from_rgb(0x37, 0x39, 0x3F),
+    PERIGO_FUNDO: Color32::from_rgb(0x47, 0x2B, 0x2F),
+    MENU: Color32::from_rgb(0x11, 0x12, 0x14),
+    CAIXA: Color32::from_rgb(0x34, 0x47, 0x5B),
+    CAIXA_HOVER: Color32::from_rgb(0x3D, 0x52, 0x68),
+    TRILHO: Color32::from_rgb(0x4E, 0x50, 0x58),
+    FUNDO: Color32::from_rgb(0x0E, 0x15, 0x1D),
+    DESLIGADO: Color32::from_rgb(0x7A, 0x82, 0x90),
+    LINK: Color32::from_rgb(0x7F, 0xB4, 0xE6),
+    SELECAO: Color32::from_rgba_premultiplied(62, 71, 78, 115),
+    AVISO: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    CHIP_BG: Color32::from_rgb(0x22, 0x33, 0x48),
+    CHIP_ME_BG: Color32::from_rgb(0x3A, 0x42, 0x76),
+    CHIP_ME_TEXT: Color32::from_rgb(0xC6, 0xCF, 0xFF),
+    ABAJUR_FUNDO: Color32::from_rgb(0x3A, 0x42, 0x76),
+    MENTION_BG: Color32::from_rgb(0x2A, 0x2A, 0x22),
+    ONLINE_FUNDO: Color32::from_rgb(0x1E, 0x3A, 0x2E),
+    ONLINE_TINTA: Color32::from_rgb(0x3D, 0xDC, 0x84),
+    AO_VIVO_TINTA: Color32::from_rgb(0xFF, 0x8A, 0x8D),
+    AUSENTE_TEXTO: Color32::from_rgb(0xFA, 0xA8, 0x1A),
+    CARGO_DONO: Color32::from_rgb(0xC3, 0xA6, 0xF5),
+    CARGO_ADMIN: Color32::from_rgb(0xE9, 0x9A, 0xC0),
+    CARGO_MOD: Color32::from_rgb(0x62, 0xC6, 0xD0),
+};
+
+/// Discord's light theme, read from its own palette (background-primary #FFFFFF,
+/// background-secondary #F2F3F5, background-tertiary #E3E5E8, text #313338/#5C5E66).
+static LIGHT: Palette = Palette {
+    NOITE: Color32::from_rgb(0xE3, 0xE5, 0xE8),
+    PAREDE: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    CHAT: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    PAINEL: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    MOVEL: Color32::from_rgb(0xE3, 0xE5, 0xE8),
+    RISCO: Color32::from_rgb(0xD4, 0xD7, 0xDC),
+    GIZ: Color32::from_rgb(0x06, 0x06, 0x07),
+    NEVOA: Color32::from_rgb(0x5C, 0x5E, 0x66),
+    NEVOA_CLARA: Color32::from_rgb(0x4E, 0x50, 0x58),
+    NAV_SELECIONADO: Color32::from_rgb(0xD7, 0xD9, 0xDC),
+    NAV_HOVER: Color32::from_rgb(0xDD, 0xE0, 0xE4),
+    TEXTO: Color32::from_rgb(0x31, 0x33, 0x38),
+    MOVEL_HOVER: Color32::from_rgb(0xD7, 0xD9, 0xDC),
+    MOVEL_PRESSED: Color32::from_rgb(0xD0, 0xD3, 0xD6),
+    ROW_HOVER: Color32::from_rgb(0xEA, 0xEC, 0xEF),
+    ROW_SELECTED: Color32::from_rgb(0xE3, 0xE5, 0xE8),
+    PERIGO_FUNDO: Color32::from_rgb(0xFD, 0xE8, 0xE9),
+    MENU: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    CAIXA: Color32::from_rgb(0xE3, 0xE5, 0xE8),
+    CAIXA_HOVER: Color32::from_rgb(0xD7, 0xD9, 0xDC),
+    TRILHO: Color32::from_rgb(0xD4, 0xD7, 0xDC),
+    FUNDO: Color32::from_rgb(0xE3, 0xE5, 0xE8),
+    DESLIGADO: Color32::from_rgb(0x74, 0x77, 0x7F),
+    LINK: Color32::from_rgb(0x00, 0x57, 0xB8),
+    SELECAO: Color32::from_rgba_premultiplied(54, 60, 77, 77),
+    AVISO: Color32::from_rgb(0x06, 0x06, 0x07),
+    CHIP_BG: Color32::from_rgb(0xEA, 0xEC, 0xF5),
+    CHIP_ME_BG: Color32::from_rgb(0xDE, 0xE4, 0xFA),
+    CHIP_ME_TEXT: Color32::from_rgb(0x3C, 0x45, 0xA5),
+    ABAJUR_FUNDO: Color32::from_rgb(0xE3, 0xE7, 0xFA),
+    MENTION_BG: Color32::from_rgb(0xFD, 0xF7, 0xE7),
+    ONLINE_FUNDO: Color32::from_rgb(0xE6, 0xF4, 0xEA),
+    ONLINE_TINTA: Color32::from_rgb(0x16, 0x7A, 0x41),
+    AO_VIVO_TINTA: Color32::from_rgb(0xC0, 0x35, 0x3A),
+    AUSENTE_TEXTO: Color32::from_rgb(0x8A, 0x53, 0x00),
+    CARGO_DONO: Color32::from_rgb(0x6B, 0x4F, 0xA8),
+    CARGO_ADMIN: Color32::from_rgb(0xA9, 0x3B, 0x67),
+    CARGO_MOD: Color32::from_rgb(0x1D, 0x6B, 0x75),
+};
+
+/// The active table. A `RwLock<&'static Palette>` reads as a pointer copy; only a theme change
+/// takes the write lock, so the per-frame reads stay cheap and lock-free in practice.
+static PALETTE: RwLock<&'static Palette> = RwLock::new(&DARK);
+static MODE: AtomicU8 = AtomicU8::new(Mode::Dark as u8);
+
+fn palette() -> &'static Palette {
+    *PALETTE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Switch the palette. The caller rebuilds egui's style (`install`) so its own widgets follow.
+pub fn set_mode(mode: Mode) {
+    let p: &'static Palette = match mode {
+        Mode::Dark => &DARK,
+        Mode::Light => &LIGHT,
+    };
+    *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = p;
+    MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// The active palette.
+pub fn mode() -> Mode {
+    if MODE.load(Ordering::Relaxed) == Mode::Light as u8 { Mode::Light } else { Mode::Dark }
+}
+
+macro_rules! tokens {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            /// The active palette's value for this token.
+            #[allow(non_snake_case)]
+            #[inline]
+            pub fn $name() -> Color32 { palette().$name }
+        )+
+    };
+}
+
+tokens!(
+    NOITE, PAREDE, CHAT, PAINEL, MOVEL, RISCO, GIZ, NEVOA, NEVOA_CLARA,
+    NAV_SELECIONADO, NAV_HOVER, TEXTO, MOVEL_HOVER, MOVEL_PRESSED, ROW_HOVER,
+    ROW_SELECTED, PERIGO_FUNDO, MENU, CAIXA, CAIXA_HOVER, TRILHO, FUNDO,
+    DESLIGADO, LINK, SELECAO, AVISO, CHIP_BG, CHIP_ME_BG, CHIP_ME_TEXT,
+    ABAJUR_FUNDO, MENTION_BG, ONLINE_FUNDO, ONLINE_TINTA, AO_VIVO_TINTA,
+    AUSENTE_TEXTO, CARGO_DONO, CARGO_ADMIN, CARGO_MOD,
+);
+
+// Tokens that are the same in both themes.
+
 /// The blurple: whoever is speaking, the main action and mentions. Nothing else.
 pub const ABAJUR: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
-/// The blurple's light on a surface (a mention's background).
-pub const ABAJUR_FUNDO: Color32 = Color32::from_rgb(0x3A, 0x42, 0x76);
-/// Live, and destructive actions (Discord's red).
-pub const AO_VIVO: Color32 = Color32::from_rgb(0xF2, 0x3F, 0x43);
-/// Online / connected (Discord's green).
-pub const ONLINE: Color32 = Color32::from_rgb(0x23, 0xA5, 0x59);
-
-// Derived states, chosen to sit between the tokens above.
-
-/// Body text: Discord's text-normal, a little softer than [`GIZ`] for long reading.
-pub const TEXTO: Color32 = Color32::from_rgb(0xDB, 0xDE, 0xE1);
-/// [`MOVEL`] under the pointer (Discord's interactive hover).
-pub const MOVEL_HOVER: Color32 = Color32::from_rgb(0x6D, 0x6F, 0x78);
-/// [`MOVEL`] while pressed.
-pub const MOVEL_PRESSED: Color32 = Color32::from_rgb(0x3F, 0x41, 0x47);
-/// A list row under the pointer (quieter than the selected one).
-pub const ROW_HOVER: Color32 = Color32::from_rgb(0x35, 0x37, 0x3C);
-/// The selected / open row. Was [`MOVEL`] (`#4E5058`) — the *button* grey, 1.97× heavier than
-/// Discord's selected row and carrying less text contrast than Discord's (GIZ over it: 7.24:1,
-/// over Discord's: 10.4:1). This is Discord's row fill.
-pub const ROW_SELECTED: Color32 = Color32::from_rgb(0x37, 0x39, 0x3F);
 /// [`ABAJUR`] under the pointer / pressed (Discord's blurple steps).
 pub const ABAJUR_HOVER: Color32 = Color32::from_rgb(0x47, 0x52, 0xC4);
 pub const ABAJUR_PRESSED: Color32 = Color32::from_rgb(0x3C, 0x45, 0xA5);
 /// Text on an [`ABAJUR`] fill: white on blurple.
 pub const ABAJUR_TINTA: Color32 = Color32::WHITE;
+/// Live, and destructive actions (Discord's red). The text version on a quiet fill in light mode
+/// is [`AO_VIVO_TINTA`].
+pub const AO_VIVO: Color32 = Color32::from_rgb(0xF2, 0x3F, 0x43);
 /// [`AO_VIVO`] under the pointer / pressed.
 pub const AO_VIVO_HOVER: Color32 = Color32::from_rgb(0xE1, 0x3C, 0x40);
 pub const AO_VIVO_PRESSED: Color32 = Color32::from_rgb(0xC1, 0x30, 0x34);
-/// A quiet danger surface (an error notice, a destructive menu row under the pointer).
-pub const PERIGO_FUNDO: Color32 = Color32::from_rgb(0x47, 0x2B, 0x2F);
-/// The context menus and popups of the official client: near-black, so they sit
-/// *inside* the dark instead of a gray slab on top of it (v1.1.1 — the menus were
-/// the "square" look; they are the one surface Discord paints darker than the chat).
-pub const MENU: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
-/// The box of a checkbox or a radio button and a slider's rail (a step above [`MOVEL`]), and
-/// under the pointer.
-pub const CAIXA: Color32 = Color32::from_rgb(0x34, 0x47, 0x5B);
-pub const CAIXA_HOVER: Color32 = Color32::from_rgb(0x3D, 0x52, 0x68);
-/// Below [`NOITE`]: progress tracks, the area behind scroll bars.
-pub const FUNDO: Color32 = Color32::from_rgb(0x0E, 0x15, 0x1D);
-/// The translucent strip behind a name on a video card.
+/// Online / connected (Discord's green).
+pub const ONLINE: Color32 = Color32::from_rgb(0x23, 0xA5, 0x59);
+/// The ink on a coloured avatar / hub badge. The fills are light in both themes (the user's own
+/// colour), so this one does not follow the palette like `NOITE` does.
+pub const AVATAR_TINTA: Color32 = Color32::from_rgb(0x1E, 0x1F, 0x22);
+/// The translucent strip behind a name on a video card (always over video, never over the UI).
 pub const ETIQUETA: Color32 = Color32::from_rgba_premultiplied(11, 17, 23, 204);
-/// Offline / switched-off dot. Was `#4A5B6B`, which measured 1.81:1 over `PAREDE` — it failed
-/// even the 3:1 a graphical component needs, so a switched-off mic or an offline presence was
-/// nearly invisible. This one is 3.26:1 over `PAREDE` and 4.26:1 over `NOITE`.
-pub const DESLIGADO: Color32 = Color32::from_rgb(0x7A, 0x82, 0x90);
-/// Links in the chat.
-pub const LINK: Color32 = Color32::from_rgb(0x7F, 0xB4, 0xE6);
-
-/// The selection highlight and the filled part of a slider: mist at about half strength (v1.0
-/// phase 4: no longer the lamp, which stays for speakers, the main action and mentions).
-pub const SELECAO: Color32 = Color32::from_rgba_premultiplied(62, 71, 78, 115);
-/// Warnings and "working on it" states (a notice's icon and outline, a hint that needs
-/// attention): chalk, never the lamp. Danger keeps [`AO_VIVO`].
-pub const AVISO: Color32 = GIZ;
-
-/// A mention chip's background: of somebody else quiet, of me in the lamp's colours.
-pub const CHIP_BG: Color32 = Color32::from_rgb(0x22, 0x33, 0x48);
-pub const CHIP_ME_BG: Color32 = ABAJUR_FUNDO;
-/// The text of a mention of ME. Was `ABAJUR` (`#5865F2`) on `CHIP_ME_BG` — **2.05:1**, the worst
-/// contrast in the app, on the chip that matters most to read. Discord writes `#DCDDFC`.
-pub const CHIP_ME_TEXT: Color32 = Color32::from_rgb(0xC6, 0xCF, 0xFF);
-/// The idle fill of a destructive button. Discord's own red: white on it is 4.55:1, where white on
-/// the plain `AO_VIVO` lamp was 3.77:1 — a fail for text.
+/// The idle fill of a destructive button. Discord's own red: white on it is 4.55:1.
 pub const DANGER_IDLE: Color32 = Color32::from_rgb(0xDA, 0x37, 0x3C);
-
 // ---------------------------------------------------------------- spacing, radii, strokes
 
 /// Spacing scale (points).
@@ -150,7 +277,8 @@ pub mod space {
 pub mod radius {
     pub const CARD: u8 = 10;
     pub const POPUP: u8 = 10;
-    pub const BUTTON: u8 = 8;
+    /// Discord's `sm`: buttons, inputs and the square icon buttons.
+    pub const BUTTON: u8 = 4;
     /// A list row (a channel, a member, a DM) and a category header: Discord's `md`.
     pub const ROW: u8 = 12;
     pub const TAG: u8 = 4;
@@ -240,6 +368,9 @@ egui_phosphor::subset! {
             PENCIL_SIMPLE, PHONE, PHONE_X, PLAY, PLUS, PLUS_CIRCLE, PROHIBIT, PUSH_PIN, RECORD, SCREENCAST, SHIELD,
             SMILEY, SPARKLE, SPEAKER_HIGH, SPEAKER_LOW, SPEAKER_SIMPLE_HIGH, SPEAKER_SLASH, SQUARE_SPLIT_HORIZONTAL,
             SQUARES_FOUR, STOP, TRASH, USER, USERS, USERS_THREE, VIDEO_CAMERA, VIDEO_CAMERA_SLASH, WARNING, WRENCH, X,
+            // (v1.4: the settings navigation: appearance, accessibility, language, devices and the
+            // two account actions.)
+            DEVICES, KEY, PAINT_BRUSH, PERSON_ARMS_SPREAD, SIGN_OUT, TRANSLATE,
         };
     }
 }
@@ -295,45 +426,45 @@ fn widget(fill: Color32, stroke: Stroke, fg: Color32, r: u8) -> egui::style::Wid
     }
 }
 
-/// The dark visuals of the night room.
+/// The visuals of the active palette (dark room or Discord light).
 pub fn visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::dark();
-    let hair = Stroke::new(stroke::HAIRLINE, RISCO);
-    v.widgets.noninteractive = widget(PAREDE, hair, TEXTO, radius::BUTTON);
+    let mut v = if mode() == Mode::Light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let hair = Stroke::new(stroke::HAIRLINE, RISCO());
+    v.widgets.noninteractive = widget(PAREDE(), hair, TEXTO(), radius::BUTTON);
     // egui's own buttons, checkboxes and combo boxes: 8, not the row's 12 — Discord's
     // `CONTROL_CHECKBOX_BORDER_RADIUS` is 8, and a 16-point checkbox with 12-point corners
     // stops being a checkbox and becomes a circle.
-    v.widgets.inactive = widget(MOVEL, Stroke::NONE, GIZ, radius::BUTTON);
-    v.widgets.hovered = widget(MOVEL_HOVER, Stroke::new(stroke::HAIRLINE, Color32::from_rgb(0x3B, 0x50, 0x66)), GIZ, radius::BUTTON);
-    v.widgets.active = widget(MOVEL_PRESSED, hair, GIZ, radius::BUTTON);
-    v.widgets.open = widget(PAREDE, hair, GIZ, radius::BUTTON);
-    v.widgets.open.weak_bg_fill = MOVEL;
+    v.widgets.inactive = widget(MOVEL(), Stroke::NONE, GIZ(), radius::BUTTON);
+    v.widgets.hovered = widget(MOVEL_HOVER(), Stroke::new(stroke::HAIRLINE, CAIXA_HOVER()), GIZ(), radius::BUTTON);
+    v.widgets.active = widget(MOVEL_PRESSED(), hair, GIZ(), radius::BUTTON);
+    v.widgets.open = widget(PAREDE(), hair, GIZ(), radius::BUTTON);
+    v.widgets.open.weak_bg_fill = MOVEL();
     // A checkbox's or radio's box and a slider's rail use `bg_fill` (buttons and combo boxes use
     // `weak_bg_fill`): a step lighter than the raised colour, so an empty box still reads on the
     // wall-coloured settings pages (MOVEL on PAREDE was about 1.2:1).
-    v.widgets.inactive.bg_fill = CAIXA;
-    v.widgets.hovered.bg_fill = CAIXA_HOVER;
-    v.weak_text_color = Some(NEVOA);
+    v.widgets.inactive.bg_fill = CAIXA();
+    v.widgets.hovered.bg_fill = CAIXA_HOVER();
+    v.weak_text_color = Some(NEVOA());
     // Mist at half strength behind selected text, selected buttons and a slider's filled part; their
     // text (and a focused field's outline) in chalk, so the lamp stays for speakers, the main action
     // and mentions.
-    v.selection = egui::style::Selection { bg_fill: SELECAO, stroke: Stroke::new(stroke::HAIRLINE, GIZ) };
-    v.hyperlink_color = LINK;
-    v.faint_bg_color = Color32::from_rgb(0x18, 0x23, 0x2E);
-    v.extreme_bg_color = FUNDO;
-    v.text_edit_bg_color = Some(MOVEL);
-    v.code_bg_color = MOVEL;
-    v.warn_fg_color = AVISO;
+    v.selection = egui::style::Selection { bg_fill: SELECAO(), stroke: Stroke::new(stroke::HAIRLINE, GIZ()) };
+    v.hyperlink_color = LINK();
+    v.faint_bg_color = FUNDO();
+    v.extreme_bg_color = FUNDO();
+    v.text_edit_bg_color = Some(MOVEL());
+    v.code_bg_color = MOVEL();
+    v.warn_fg_color = AVISO();
     v.error_fg_color = AO_VIVO;
     v.window_corner_radius = CornerRadius::same(radius::POPUP);
     v.menu_corner_radius = CornerRadius::same(radius::POPUP);
     // Shadows only on menus and popups.
     v.window_shadow = Shadow::NONE;
     v.popup_shadow = Shadow { offset: [0, 8], blur: 22, spread: 0, color: Color32::from_black_alpha(120) };
-    v.window_fill = PAREDE;
+    v.window_fill = PAREDE();
     v.window_stroke = hair;
-    v.panel_fill = CHAT;
-    v.text_cursor.stroke = Stroke::new(2.0, GIZ);
+    v.panel_fill = CHAT();
+    v.text_cursor.stroke = Stroke::new(2.0, GIZ());
     // No repaint timer while a text box has focus (an idle app draws nothing).
     v.text_cursor.blink = false;
     v.striped = false;
@@ -380,11 +511,18 @@ pub fn style() -> egui::Style {
     s
 }
 
-/// Install the theme and the fonts (once, at startup). Dark only in 1.0, whatever Windows uses.
+/// Install the fonts and the style of the active palette (once, at startup).
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style());
+    install(ctx);
+}
+
+/// Rebuild egui's own style for the active palette. Called at startup and after [`set_mode`], so
+/// egui's widgets (combo boxes, scroll bars, text edits, tooltips) follow the app's tokens.
+pub fn install(ctx: &egui::Context) {
+    let theme = if mode() == Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
+    ctx.set_theme(theme);
+    ctx.set_style_of(theme, style());
 }
 
 #[cfg(test)]
@@ -450,32 +588,64 @@ mod tests {
     }
 
     /// The tokens that were carrying unreadable text or an invisible component, pinned so they
-    /// cannot drift back. Each line is a combination the app actually draws.
+    /// cannot drift back. Each line is a combination the app actually draws, in both palettes.
     #[test]
-    fn the_colours_that_carry_text_are_readable() {
-        // A mention of ME was 2.05:1 — the worst in the app, on the chip that matters most.
-        assert!(ratio(CHIP_ME_TEXT, CHIP_ME_BG) >= 4.5, "mention-of-me chip: {}", ratio(CHIP_ME_TEXT, CHIP_ME_BG));
-        // Body and secondary text on every surface they are drawn on.
-        for bg in [NOITE, PAREDE, RISCO, MOVEL, ROW_HOVER, ROW_SELECTED, MENU, FUNDO] {
-            assert!(ratio(TEXTO, bg) >= 4.5, "TEXTO on {bg:?}: {}", ratio(TEXTO, bg));
-            assert!(ratio(GIZ, bg) >= 4.5, "GIZ on {bg:?}: {}", ratio(GIZ, bg));
+    fn the_colours_that_carry_text_are_readable_in_both_themes() {
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            // A mention of ME was 2.05:1 — the worst in the app, on the chip that matters most.
+            assert!(ratio(p.CHIP_ME_TEXT, p.CHIP_ME_BG) >= 4.5, "{name} mention-of-me chip: {}", ratio(p.CHIP_ME_TEXT, p.CHIP_ME_BG));
+            // A mention of somebody else: the chip text is LINK over CHIP_BG.
+            assert!(ratio(p.LINK, p.CHIP_BG) >= 4.5, "{name} mention chip: {}", ratio(p.LINK, p.CHIP_BG));
+            // Body and secondary text on every surface they are drawn on.
+            for bg in [p.NOITE, p.PAREDE, p.RISCO, p.MOVEL, p.ROW_HOVER, p.ROW_SELECTED, p.MENU, p.FUNDO] {
+                assert!(ratio(p.TEXTO, bg) >= 4.5, "{name} TEXTO on {bg:?}: {}", ratio(p.TEXTO, bg));
+                assert!(ratio(p.GIZ, bg) >= 4.5, "{name} GIZ on {bg:?}: {}", ratio(p.GIZ, bg));
+            }
+            assert!(ratio(p.NEVOA, p.NOITE) >= 4.5, "{name} NEVOA on NOITE: {}", ratio(p.NEVOA, p.NOITE));
+            assert!(ratio(p.NEVOA, p.PAREDE) >= 4.5, "{name} NEVOA on PAREDE: {}", ratio(p.NEVOA, p.PAREDE));
+            // The quiet pill texts: each one is drawn over its own quiet fill.
+            assert!(ratio(p.ONLINE_TINTA, p.ONLINE_FUNDO) >= 4.5, "{name} online pill: {}", ratio(p.ONLINE_TINTA, p.ONLINE_FUNDO));
+            assert!(ratio(p.AO_VIVO_TINTA, p.PERIGO_FUNDO) >= 4.5, "{name} absent pill: {}", ratio(p.AO_VIVO_TINTA, p.PERIGO_FUNDO));
+            // The "text" versions of the accents are drawn on the plain surfaces: a connected voice
+            // line, an error label and the away status; the staff names on the channel's surface.
+            for bg in [p.PAREDE, p.PAINEL] {
+                for (name_ink, ink) in [("ONLINE_TINTA", p.ONLINE_TINTA), ("AO_VIVO_TINTA", p.AO_VIVO_TINTA), ("AUSENTE_TEXTO", p.AUSENTE_TEXTO)] {
+                    assert!(ratio(ink, bg) >= 4.5, "{name} {name_ink} on {bg:?}: {}", ratio(ink, bg));
+                }
+            }
+            assert!(ratio(p.AUSENTE_TEXTO, p.NOITE) >= 4.5, "{name} AUSENTE_TEXTO on NOITE: {}", ratio(p.AUSENTE_TEXTO, p.NOITE));
+            for (name_ink, ink) in [("CARGO_DONO", p.CARGO_DONO), ("CARGO_ADMIN", p.CARGO_ADMIN), ("CARGO_MOD", p.CARGO_MOD)] {
+                assert!(ratio(ink, p.PAREDE) >= 4.5, "{name} {name_ink} on PAREDE: {}", ratio(ink, p.PAREDE));
+                assert!(ratio(ink, p.NOITE) >= 4.5, "{name} {name_ink} on NOITE: {}", ratio(ink, p.NOITE));
+            }
         }
-        assert!(ratio(NEVOA, NOITE) >= 4.5, "NEVOA on NOITE: {}", ratio(NEVOA, NOITE));
-        assert!(ratio(NEVOA, PAREDE) >= 4.5, "NEVOA on PAREDE: {}", ratio(NEVOA, PAREDE));
-        // The chat field's placeholder is NEVOA over MOVEL: the one combination that cannot be
-        // fixed by moving the token (the field's own fill), so it is stated as known, not passed.
-        println!("placeholder (NEVOA over MOVEL): {:.2} — below 4.5, as in Discord", ratio(NEVOA, MOVEL));
     }
 
     /// A graphical component (a dot, an icon, a focus ring) needs 3:1, not 4.5:1 — but it does need
     /// 3:1. The offline dot used to be 1.81:1 and was effectively invisible.
     /// (The presence colours live in `profile.rs`, next to the dots that use them.)
     #[test]
-    fn the_graphical_components_are_visible() {
-        assert!(ratio(DESLIGADO, PAREDE) >= 3.0, "offline dot on PAREDE: {}", ratio(DESLIGADO, PAREDE));
-        assert!(ratio(DESLIGADO, NOITE) >= 3.0, "offline dot on NOITE: {}", ratio(DESLIGADO, NOITE));
+    fn the_graphical_components_are_visible_in_both_themes() {
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            for bg in [p.PAREDE, p.NOITE, p.PAINEL] {
+                assert!(ratio(p.DESLIGADO, bg) >= 3.0, "{name} offline dot on {bg:?}: {}", ratio(p.DESLIGADO, bg));
+            }
+            // The custom slider's knob is GIZ on TRILHO.
+            assert!(ratio(p.GIZ, p.TRILHO) >= 3.0, "{name} slider knob: {}", ratio(p.GIZ, p.TRILHO));
+        }
         assert!(ratio(Color32::WHITE, ABAJUR) >= 4.5, "primary button: {}", ratio(Color32::WHITE, ABAJUR));
         assert!(ratio(Color32::WHITE, DANGER_IDLE) >= 4.5, "danger button: {}", ratio(Color32::WHITE, DANGER_IDLE));
+    }
+
+    /// The tokens really follow the mode (the app reads them per frame, not once at startup).
+    #[test]
+    fn the_tokens_follow_the_mode() {
+        set_mode(Mode::Light);
+        assert_eq!(CHAT(), LIGHT.CHAT);
+        assert_eq!(GIZ(), LIGHT.GIZ);
+        set_mode(Mode::Dark);
+        assert_eq!(CHAT(), DARK.CHAT);
+        assert_eq!(GIZ(), DARK.GIZ);
     }
 
     #[test]

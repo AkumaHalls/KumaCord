@@ -15,14 +15,13 @@ const DOCK_H: f32 = 64.0;
 const BAR_SPEED: f32 = 3.2;
 
 const PING_GOOD: Color32 = Color32::from_rgb(0x23, 0xA5, 0x59);
-const PING_FAIR: Color32 = Color32::from_rgb(0xF0, 0xB2, 0x32);
 const PING_BAD: Color32 = Color32::from_rgb(0xED, 0x42, 0x45);
 
 pub fn ping_colour(ms: Option<u32>) -> Color32 {
     match ms {
-        None => theme::NEVOA,
+        None => theme::NEVOA(),
         Some(m) if m < 80 => PING_GOOD,
-        Some(m) if m < 200 => PING_FAIR,
+        Some(m) if m < 200 => theme::AUSENTE_TEXTO(),
         _ => PING_BAD,
     }
 }
@@ -76,9 +75,9 @@ pub fn region_code(ep: &str) -> String {
 fn row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::space::S;
-        ui.label(egui::RichText::new(label).color(theme::NEVOA));
+        ui.label(egui::RichText::new(label).color(theme::NEVOA()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(value).color(theme::GIZ));
+            ui.label(egui::RichText::new(value).color(theme::GIZ()));
         });
     });
 }
@@ -86,7 +85,7 @@ fn row(ui: &mut egui::Ui, label: &str, value: &str) {
 fn stat_line(ui: &mut egui::Ui, label: &str, value: &str, colour: Color32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::space::S;
-        ui.label(egui::RichText::new(label).color(theme::NEVOA));
+        ui.label(egui::RichText::new(label).color(theme::NEVOA()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(value).color(colour).strong());
         });
@@ -200,7 +199,7 @@ impl App {
                 Vec2::new(w, bh),
             );
             let fill = if self.voice.conn_bars[i] < 0.1 {
-                theme::RISCO
+                theme::RISCO()
             } else {
                 colour
             };
@@ -211,7 +210,7 @@ impl App {
     fn conn_graph_widget(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(248.0, 34.0), egui::Sense::hover());
         ui.painter()
-            .rect_filled(rect, 2.0, egui::Color32::from_rgb(0x0B, 0x0C, 0x0E));
+            .rect_filled(rect, 2.0, theme::FUNDO());
         let pts: Vec<u32> = if self.voice.conn_graph.len() >= GRAPH_BINS {
             self.voice.conn_graph[self.voice.conn_graph.len() - GRAPH_BINS..].to_vec()
         } else {
@@ -244,7 +243,7 @@ impl App {
         ui.painter()
             .add(egui::Shape::line(points.clone(), egui::Stroke::new(1.6, colour)));
         if let Some(last) = points.last() {
-            ui.painter().circle_filled(*last, 2.6, egui::Color32::WHITE);
+            ui.painter().circle_filled(*last, 2.6, theme::GIZ());
         }
     }
 
@@ -280,8 +279,8 @@ impl App {
             .interactable(true);
         let resp = area.show(ctx, |ui| {
             let frame = egui::Frame::new()
-                .fill(theme::MENU)
-                .stroke(egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO))
+                .fill(theme::MENU())
+                .stroke(egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO()))
                 .corner_radius(CornerRadius::same(theme::radius::POPUP))
                 .inner_margin(Margin::symmetric(16, 14))
                 .shadow(egui::epaint::Shadow {
@@ -297,7 +296,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Conexão de voz")
-                            .color(theme::GIZ)
+                            .color(theme::GIZ())
                             .strong(),
                     );
                     ui.with_layout(
@@ -324,7 +323,7 @@ impl App {
                     self.paint_signal(ui, bars);
                     ui.label(
                         egui::RichText::new(&region_code(&ep))
-                            .color(theme::GIZ)
+                            .color(theme::GIZ())
                             .strong(),
                     );
                 });
@@ -360,7 +359,7 @@ impl App {
                     ui,
                     "Taxa de perda de pacotes enviados",
                     &loss_txt,
-                    theme::GIZ,
+                    theme::GIZ(),
                 );
                 ui.add_space(theme::space::S);
                 ui.label(
@@ -369,7 +368,7 @@ impl App {
                          Se seu ping está acima, tente cabos Ethernet ou conecte-se a \
                          um servidor mais próximo.",
                     )
-                    .color(theme::NEVOA)
+                    .color(theme::NEVOA())
                     .small(),
                 );
                 ui.add_space(theme::space::S);

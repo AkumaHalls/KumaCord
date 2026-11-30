@@ -13,6 +13,8 @@ pub mod config;
 pub mod db;
 pub mod diag;
 pub mod dms;
+pub mod e2ee;
+pub mod emoji;
 pub mod host;
 pub mod ids;
 pub mod invites;
@@ -25,6 +27,7 @@ pub mod livekit_admin;
 pub mod linkpreview;
 pub mod livekit_token;
 pub mod owner;
+pub mod perms;
 pub mod profile;
 pub mod serve;
 pub mod sounds;
@@ -222,6 +225,13 @@ pub async fn start_tuned(opts: Options, previews: linkpreview::PreviewConfig, tu
     // v1.1: channel categories ride every `Ready` too.
     if let Ok(cats) = state.db.call(|c| db::list_categories(c)).await {
         state.set_categories(cats);
+    }
+    // v1.2: the editable `@everyone` base and the custom emojis ride `Ready` as well.
+    if let Ok(bits) = state.db.call(|c| Ok::<_, rusqlite::Error>(db::everyone_allow(c))).await {
+        state.set_everyone_allow(bits);
+    }
+    if let Ok(emojis) = state.db.call(|c| db::list_emojis(c)).await {
+        state.set_emojis(emojis);
     }
     owner::init(&state).await?;
     // Private channels: everybody's effective role, before anybody connects.

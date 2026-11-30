@@ -57,13 +57,7 @@ const SEEK_PAGES: u32 = 10;
 /// The chip-layout cache is dropped when it grows past this (it refills from what is on screen).
 const SPAN_CACHE_MAX: usize = 3000;
 /// Background of a message that mentions me (the lamp's light on the wall), and its left bar.
-const MENTION_BG: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x22);
 const MENTION_BAR: Color32 = crate::theme::ABAJUR;
-/// A chip's colours: a mention of me in the lamp's colours, of somebody else quiet.
-const CHIP_BG: Color32 = crate::theme::CHIP_BG;
-const CHIP_TEXT: Color32 = crate::theme::LINK;
-const CHIP_ME_BG: Color32 = crate::theme::CHIP_ME_BG;
-const CHIP_ME_TEXT: Color32 = crate::theme::CHIP_ME_TEXT;
 
 // ---------------------------------------------------------------- pure rules (unit tested)
 
@@ -72,6 +66,8 @@ const CHIP_ME_TEXT: Color32 = crate::theme::CHIP_ME_TEXT;
 pub enum Chip {
     User(UserId),
     Everyone,
+    /// A custom role's `@name` (v1.3): painted in the role's colour, like Discord.
+    Role(i64),
 }
 
 /// A mention chip inside a message's text (byte range of `@name`).
@@ -81,14 +77,17 @@ pub struct Span {
     pub chip: Chip,
 }
 
-/// Where the chips of a text are: every `@name` of `people` (id, username, display name) and, with
-/// `everyone`, `@todos`. Overlaps keep the longer one.
-pub fn mention_spans(text: &str, people: &[(UserId, &str, Option<&str>)], everyone: bool) -> Vec<Span> {
+/// Where the chips of a text are: every `@name` of `people` (id, username, display name), every
+/// `@name` of `roles` (id, name) and, with `everyone`, `@todos`. Overlaps keep the longer one.
+pub fn mention_spans(text: &str, people: &[(UserId, &str, Option<&str>)], roles: &[(i64, &str)], everyone: bool) -> Vec<Span> {
     let mut all: Vec<Span> = Vec::new();
     for &(id, username, display) in people {
         for name in [Some(username), display].into_iter().flatten() {
             all.extend(find_mention(text, name).into_iter().map(|range| Span { range, chip: Chip::User(id) }));
         }
+    }
+    for &(id, name) in roles {
+        all.extend(find_mention(text, name).into_iter().map(|range| Span { range, chip: Chip::Role(id) }));
     }
     if everyone {
         all.extend(find_mention(text, MENTION_EVERYONE).into_iter().map(|range| Span { range, chip: Chip::Everyone }));
@@ -117,17 +116,20 @@ pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
 /// One entry of the mention list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// `None` = `@todos`.
+    /// `None` = `@todos` or a role.
     pub id: Option<UserId>,
     /// What gets inserted after the `@`.
     pub name: String,
     /// The username, shown beside a display name.
     pub username: String,
+    /// v1.3: set when the entry is a custom role (the hub expands the mention on send).
+    pub role: Option<i64>,
 }
 
 /// The mention list for `query`: people whose display name or username starts with it first,
-/// then those containing it; `@todos` first when allowed and it fits.
-pub fn candidates(people: &[User], me: Option<UserId>, query: &str, can_everyone: bool) -> Vec<Candidate> {
+/// then those containing it; mentionable roles next (Discord's `@name` of a role) and `@todos`
+/// first when allowed and it fits.
+pub fn candidates(people: &[User], roles: &[(i64, &str)], me: Option<UserId>, query: &str, can_everyone: bool) -> Vec<Candidate> {
     let q = query.to_lowercase();
     let mut starts: Vec<&User> = Vec::new();
     let mut contains: Vec<&User> = Vec::new();
@@ -144,13 +146,19 @@ pub fn candidates(people: &[User], me: Option<UserId>, query: &str, can_everyone
     contains.sort_by(by_name);
     let mut out = Vec::new();
     if can_everyone && MENTION_EVERYONE.starts_with(&q) {
-        out.push(Candidate { id: None, name: MENTION_EVERYONE.to_string(), username: String::new() });
+        out.push(Candidate { id: None, name: MENTION_EVERYONE.to_string(), username: String::new(), role: None });
+    }
+    // Discord lists the roles above the members; a non-matching role is not offered.
+    for &(id, name) in roles {
+        if name.to_lowercase().contains(&q) && out.len() < LIST_MAX {
+            out.push(Candidate { id: None, name: name.to_string(), username: String::new(), role: Some(id) });
+        }
     }
     for u in starts.into_iter().chain(contains) {
         if out.len() >= LIST_MAX {
             break;
         }
-        out.push(Candidate { id: Some(u.id), name: u.shown_name().to_string(), username: u.username.clone() });
+        out.push(Candidate { id: Some(u.id), name: u.shown_name().to_string(), username: u.username.clone(), role: None });
     }
     out
 }
@@ -305,6 +313,8 @@ pub struct SendExtras {
     pub mentions: Vec<UserId>,
     pub reply_to: Option<i64>,
     pub reply_mention: bool,
+    /// v1.9: the sealed text carries `@todos`; the hub cannot read it to find out.
+    pub mention_everyone: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -337,6 +347,9 @@ pub struct ChatUi {
     pub people: HashMap<UserId, User>,
     /// The mention list's order (sorted by name), rebuilt when `people` changes.
     people_sorted: Vec<User>,
+    /// v1.3: the server's custom roles as the chat draws them — (id, name, colour). Set from
+    /// `CustomRolesChanged`/`Ready`; used for `@role` chips and for the mention list.
+    pub roles: Vec<(i64, String, Color32)>,
     people_asked: Option<Instant>,
     /// Bumped when somebody's name changes: cached chip layouts are dropped.
     names_gen: u64,
@@ -405,6 +418,15 @@ impl ChatUi {
         self.people_sorted = v;
     }
 
+    /// v1.3: the roles the chat knows (name changes and colours repaint the chips). Cached chip
+    /// layouts are dropped because a role's name is part of a mention.
+    pub fn set_roles(&mut self, roles: Vec<(i64, String, Color32)>) {
+        if self.roles != roles {
+            self.roles = roles;
+            self.spans.clear();
+        }
+    }
+
     /// The chip layout of a message, computed once (and cached; checked against the text, so a
     /// reused id never gets another message's chips).
     pub fn chips(&mut self, target: Target, id: i64, text: &str, ids: &[UserId], everyone: bool) -> Arc<[Span]> {
@@ -416,7 +438,12 @@ impl ChatUi {
         }
         let people: Vec<(UserId, &str, Option<&str>)> =
             ids.iter().filter_map(|i| self.people.get(i)).map(|u| (u.id, u.username.as_str(), u.display_name.as_deref().map(str::trim).filter(|d| !d.is_empty()))).collect();
-        let spans: Arc<[Span]> = mention_spans(text, &people, everyone).into();
+        // Roles only exist in channels; a DM's `@name` is never a role mention.
+        let roles: Vec<(i64, &str)> = match target {
+            Target::Channel(_) => self.roles.iter().map(|(id, name, _)| (*id, name.as_str())).collect(),
+            Target::Dm(_) => Vec::new(),
+        };
+        let spans: Arc<[Span]> = mention_spans(text, &people, &roles, everyone).into();
         if self.spans.len() >= SPAN_CACHE_MAX {
             self.spans.clear();
         }
@@ -546,12 +573,12 @@ pub fn paint_row_bg(ui: &egui::Ui, slot: egui::layers::ShapeIdx, row: egui::Rect
     let mut shape = egui::Shape::Noop;
     if mentioned {
         let bar = egui::Rect::from_min_size(row.min, egui::vec2(3.0, row.height()));
-        shape = egui::Shape::Vec(vec![egui::Shape::rect_filled(row, 0.0, MENTION_BG), egui::Shape::rect_filled(bar, 0.0, MENTION_BAR)]);
+        shape = egui::Shape::Vec(vec![egui::Shape::rect_filled(row, 0.0, crate::theme::MENTION_BG()), egui::Shape::rect_filled(bar, 0.0, MENTION_BAR)]);
     } else if hovered {
-        shape = egui::Shape::rect_filled(row, 0.0, crate::theme::ROW_HOVER.gamma_multiply(0.6));
+        shape = egui::Shape::rect_filled(row, 0.0, crate::theme::ROW_HOVER().gamma_multiply(0.6));
     }
     if flash > 0.0 {
-        shape = egui::Shape::Vec(vec![shape, egui::Shape::rect_filled(row, 0.0, crate::theme::GIZ.gamma_multiply(0.12 * flash))]);
+        shape = egui::Shape::Vec(vec![shape, egui::Shape::rect_filled(row, 0.0, crate::theme::GIZ().gamma_multiply(0.12 * flash))]);
     }
     ui.painter().set(slot, shape);
 }
@@ -561,7 +588,7 @@ pub fn quote_line(ui: &mut egui::Ui, r: &ReplyRef) -> bool {
     let (who, body) = quote_parts(r);
     let mut job = egui::text::LayoutJob::default();
     let small = crate::theme::body(12.0);
-    let weak = crate::theme::NEVOA;
+    let weak = crate::theme::NEVOA();
     job.append(&format!("{}  ", ph::ARROW_BEND_UP_LEFT), 0.0, egui::TextFormat::simple(small.clone(), weak));
     match who {
         Some(name) => {
@@ -579,7 +606,8 @@ pub fn quote_line(ui: &mut egui::Ui, r: &ReplyRef) -> bool {
 /// The text of a message with its mention chips (plain emoji-aware text when it has none).
 #[allow(clippy::too_many_arguments)]
 pub fn message_text(ui: &mut egui::Ui, chat: &mut ChatUi, textures: &mut crate::emoji::Textures, target: Target, id: i64, caption: &str, ids: &[UserId], everyone: bool, me: Option<UserId>) {
-    let spans = if (ids.is_empty() && !everyone) || !caption.contains('@') {
+    let roles_here = matches!(target, Target::Channel(_)) && !chat.roles.is_empty();
+    let spans = if (ids.is_empty() && !everyone && !roles_here) || !caption.contains('@') {
         Arc::from(Vec::new())
     } else {
         chat.chips(target, id, caption, ids, everyone)
@@ -601,10 +629,19 @@ pub fn message_text(ui: &mut egui::Ui, chat: &mut ChatUi, textures: &mut crate::
             for s in spans.iter().filter(|s| s.range.start >= start && s.range.end <= end) {
                 text_part(ui, textures, &caption[pos..s.range.start]);
                 let label = &caption[s.range.clone()];
+                // v1.3: a role mention paints in the role's own colour (Discord's pill).
+                let role_color = match s.chip {
+                    Chip::Role(id) => chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, _, c)| *c),
+                    _ => None,
+                };
                 let (bg, fg) = match s.chip {
-                    Chip::User(u) if Some(u) == me => (CHIP_ME_BG, CHIP_ME_TEXT),
-                    Chip::Everyone => (CHIP_ME_BG, CHIP_ME_TEXT),
-                    Chip::User(_) => (CHIP_BG, CHIP_TEXT),
+                    Chip::User(u) if Some(u) == me => (crate::theme::CHIP_ME_BG(), crate::theme::CHIP_ME_TEXT()),
+                    Chip::Everyone => (crate::theme::CHIP_ME_BG(), crate::theme::CHIP_ME_TEXT()),
+                    Chip::User(_) => (crate::theme::CHIP_BG(), crate::theme::LINK()),
+                    Chip::Role(_) => {
+                        let c = role_color.unwrap_or(theme::NEVOA());
+                        (c.gamma_multiply(0.22), c)
+                    }
                 };
                 let chip = ui.label(RichText::new(label).font(crate::theme::semibold(14.0)).color(fg).background_color(bg));
                 // (The username is only looked up under the pointer.)
@@ -612,6 +649,10 @@ pub fn message_text(ui: &mut egui::Ui, chat: &mut ChatUi, textures: &mut crate::
                     ui.label(match s.chip {
                         Chip::User(u) => format!("@{}", chat.people.get(&u).map(|p| p.username.as_str()).unwrap_or("")),
                         Chip::Everyone => "Menciona todo mundo".to_string(),
+                        Chip::Role(id) => {
+                            let name = chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, n, _)| n.as_str()).unwrap_or("cargo");
+                            format!("Cargo @{name}: avisa todo mundo que o tem")
+                        }
                     });
                 });
                 pos = s.range.end;
@@ -664,30 +705,30 @@ pub fn reaction_chips(ui: &mut egui::Ui, chat: &ChatUi, textures: &mut crate::em
 /// only for speakers, the main action and mentions). The emoji is drawn from its colour art when
 /// the catalogue has it — the font's glyph is only the fallback, never the default.
 pub fn reaction_pill(ui: &mut egui::Ui, textures: &mut crate::emoji::Textures, emoji: &str, count: usize, mine: bool) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(count.to_string(), theme::body(13.0), theme::GIZ);
+    let g = ui.painter().layout_no_wrap(count.to_string(), theme::body(13.0), theme::GIZ());
     let icon = 14.0_f32;
     let size = egui::vec2(10.0 + icon + 4.0 + g.size().x + 10.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, line) = match (mine, resp.hovered()) {
-            (true, _) => (theme::MOVEL_HOVER, theme::NEVOA),
-            (false, true) => (theme::MOVEL_HOVER, theme::RISCO),
-            (false, false) => (theme::MOVEL, theme::RISCO),
+            (true, _) => (theme::MOVEL_HOVER(), theme::NEVOA()),
+            (false, true) => (theme::MOVEL_HOVER(), theme::RISCO()),
+            (false, false) => (theme::MOVEL(), theme::RISCO()),
         };
         let p = ui.painter();
         p.rect(rect, theme::radius::PILL, fill, egui::Stroke::new(theme::stroke::HAIRLINE, line), egui::StrokeKind::Inside);
         let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0 + icon / 2.0, rect.center().y), egui::vec2(icon, icon));
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-        match crate::emoji::def(emoji).and_then(|d| textures.get(ui.ctx(), d.ch)) {
+        match crate::emoji::def(emoji).and_then(|d| textures.get(ui.ctx(), d.ch)).or_else(|| textures.custom_named(ui.ctx(), emoji)) {
             Some(tex) => {
                 p.image(tex, icon_rect, uv, egui::Color32::WHITE);
             }
             None => {
-                let gi = p.layout_no_wrap(emoji.to_string(), theme::body(13.0), theme::GIZ);
-                p.galley(icon_rect.center() - gi.size() / 2.0, gi, theme::GIZ);
+                let gi = p.layout_no_wrap(emoji.to_string(), theme::body(13.0), theme::GIZ());
+                p.galley(icon_rect.center() - gi.size() / 2.0, gi, theme::GIZ());
             }
         }
-        p.galley(egui::pos2(icon_rect.right() + 4.0, rect.center().y - g.size().y / 2.0), g, theme::GIZ);
+        p.galley(egui::pos2(icon_rect.right() + 4.0, rect.center().y - g.size().y / 2.0), g, theme::GIZ());
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -705,8 +746,8 @@ pub fn hover_bar(ui: &mut egui::Ui, row: egui::Rect, a: MsgActions, id: i64, act
     let rect = egui::Rect::from_min_size(egui::pos2(row.right() - w - 14.0, row.top() - 16.0), egui::vec2(w, 38.0));
     let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let frame = egui::Frame::new()
-        .fill(crate::theme::PAREDE)
-        .stroke(egui::Stroke::new(crate::theme::stroke::HAIRLINE, crate::theme::RISCO))
+        .fill(crate::theme::PAREDE())
+        .stroke(egui::Stroke::new(crate::theme::stroke::HAIRLINE, crate::theme::RISCO()))
         .corner_radius(crate::theme::radius::BUTTON)
         .inner_margin(egui::Margin::same(3));
     frame.show(&mut bar, |ui| {
@@ -737,8 +778,9 @@ fn delete_hover(own: bool) -> &'static str {
     if own { "Apagar mensagem (Shift+clique: sem confirmar)" } else { "Apagar mensagem (moderação; Shift+clique: sem confirmar)" }
 }
 
-/// A message's right-click menu: Responder, Adicionar reação, Apagar mensagem (as allowed).
-pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, acts: &mut Vec<Act>) {
+/// A message's right-click menu: Responder, Adicionar reação, Copiar texto, Apagar mensagem (as
+/// allowed).
+pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, content: &str, acts: &mut Vec<Act>) {
     use crate::ui_kit::menu_row;
     if a.social && a.features.replies && menu_row(ui, ph::ARROW_BEND_UP_LEFT, "Responder", false).clicked() {
         acts.push(Act::Reply(id));
@@ -749,10 +791,16 @@ pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, acts: &mut Vec<Act>
         acts.push(Act::Picker { id, pos });
         ui.close();
     }
+    if a.social && (a.features.replies || a.features.reactions) {
+        crate::ui_kit::menu_separator(ui);
+    }
+    // Discord's "Copiar texto": the line as it was written, with no formatting.
+    if menu_row(ui, ph::COPY, "Copiar texto", false).clicked() {
+        ui.ctx().copy_text(content.to_owned());
+        ui.close();
+    }
     if a.delete {
-        if a.social && (a.features.replies || a.features.reactions) {
-            crate::ui_kit::menu_separator(ui);
-        }
+        crate::ui_kit::menu_separator(ui);
         let label = if a.own { "Apagar mensagem" } else { "Apagar mensagem (moderação)" };
         let b = menu_row(ui, ph::TRASH, label, true).on_hover_text("Shift+clique: apaga sem confirmar");
         if b.clicked() {
@@ -765,7 +813,7 @@ pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, acts: &mut Vec<Act>
 /// The right-click menu of a message: opens on a right click anywhere on its row (text, images,
 /// link cards, reactions, the header's empty space), except where the row has a menu of its own
 /// (the author's name and picture: `person_menu`).
-pub fn message_menu(ui: &mut egui::Ui, row: egui::Rect, menu_id: egui::Id, a: MsgActions, id: i64, person_menu: bool, acts: &mut Vec<Act>) {
+pub fn message_menu(ui: &mut egui::Ui, row: egui::Rect, menu_id: egui::Id, a: MsgActions, id: i64, content: &str, person_menu: bool, acts: &mut Vec<Act>) {
     if !a.any() {
         return;
     }
@@ -773,7 +821,7 @@ pub fn message_menu(ui: &mut egui::Ui, row: egui::Rect, menu_id: egui::Id, a: Ms
     let right_click = !person_menu && ui.rect_contains_pointer(row) && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
     egui::Popup::menu(&area).open_memory(right_click.then_some(egui::SetOpenCommand::Bool(true))).at_pointer_fixed().frame(crate::ui_kit::popup_frame(ui.style())).style(crate::ui_kit::menu_style).show(|ui| {
         ui.set_min_width(200.0);
-        menu_items(ui, a, id, acts);
+        menu_items(ui, a, id, content, acts);
     });
 }
 
@@ -793,26 +841,28 @@ pub fn jump_flash(ui: &egui::Ui, chat: &mut ChatUi, target: Target, id: i64, row
 }
 
 /// One entry of the `@` list: the name, then the username quiet (`@todos` says who it reaches);
-/// the selected one raised.
-fn mention_row(ui: &mut egui::Ui, c: &Candidate, selected: bool) -> egui::Response {
+/// the selected one raised. A role's name takes the role's own colour (v1.3).
+fn mention_row(ui: &mut egui::Ui, c: &Candidate, selected: bool, role_color: Option<egui::Color32>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(240.0), 28.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if selected || resp.hovered() {
-            p.rect_filled(rect, theme::radius::ROW, if selected { theme::MOVEL_HOVER } else { theme::ROW_HOVER });
+            p.rect_filled(rect, theme::radius::ROW, if selected { theme::MOVEL_HOVER() } else { theme::ROW_HOVER() });
         }
         let y = rect.center().y;
         let x = rect.left() + 8.0;
-        let (name, sub) = match c.id {
-            None => (format!("@{}", c.name), "todo mundo".to_string()),
-            Some(_) if !c.username.is_empty() && c.username != c.name => (c.name.clone(), format!("@{}", c.username)),
-            Some(_) => (c.name.clone(), String::new()),
+        let (name, sub) = match (c.id, c.role) {
+            (None, None) => (format!("@{}", c.name), "todo mundo".to_string()),
+            (None, Some(_)) => (format!("@{}", c.name), "cargo".to_string()),
+            (Some(_), _) if !c.username.is_empty() && c.username != c.name => (c.name.clone(), format!("@{}", c.username)),
+            (Some(_), _) => (c.name.clone(), String::new()),
         };
-        let g = p.layout_no_wrap(name, theme::semibold(13.5), theme::GIZ);
+        let color = role_color.unwrap_or(theme::GIZ());
+        let g = p.layout_no_wrap(name, theme::semibold(13.5), color);
         let w = g.size().x;
-        p.galley(egui::pos2(x, y - g.size().y / 2.0), g, theme::GIZ);
+        p.galley(egui::pos2(x, y - g.size().y / 2.0), g, color);
         if !sub.is_empty() {
-            p.text(egui::pos2(x + w + 8.0, y), egui::Align2::LEFT_CENTER, sub, theme::body(12.0), theme::NEVOA);
+            p.text(egui::pos2(x + w + 8.0, y), egui::Align2::LEFT_CENTER, sub, theme::body(12.0), theme::NEVOA());
         }
     }
     resp
@@ -953,11 +1003,11 @@ impl App {
         // The kit's dialog: the message quoted, the action on the right.
         let answer = crate::ui_kit::confirm(ctx, "delete_message", "Apagar mensagem", "Apagar", crate::ui_kit::Kind::Danger, true, |ui| {
             crate::ui_kit::body_text(ui, "Apagar esta mensagem?");
-            egui::Frame::new().fill(theme::NOITE).corner_radius(theme::radius::ROW).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+            egui::Frame::new().fill(theme::NOITE()).corner_radius(theme::radius::ROW).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(&c.author).font(theme::semibold(13.5)).color(theme::GIZ));
-                ui.add(egui::Label::new(RichText::new(&c.excerpt).color(theme::TEXTO)).truncate());
+                ui.label(RichText::new(&c.author).font(theme::semibold(13.5)).color(theme::GIZ()));
+                ui.add(egui::Label::new(RichText::new(&c.excerpt).color(theme::TEXTO())).truncate());
             });
             crate::ui_kit::hint(ui, "Ela some para todo mundo, com as imagens. Isso não pode ser desfeito.");
             crate::ui_kit::hint(ui, "Dica: Shift+clique em Apagar mensagem apaga sem perguntar.");
@@ -1008,12 +1058,18 @@ impl App {
             mentions,
             reply_to: reply.as_ref().map(|r| r.id),
             reply_mention: matches!(target, Target::Channel(_)) && reply.as_ref().is_some_and(|r| r.ping),
+            mention_everyone: matches!(target, Target::Channel(_)) && self.chatx.features.mentions && vox_proto::has_everyone_mention(text),
         }
     }
 
     /// Put my `emoji` on a message (or take it off).
     pub fn react(&mut self, target: Target, id: i64, emoji: &str, add: bool) {
         if !self.chatx.features.reactions || !self.hub_up {
+            return;
+        }
+        // v1.3: channels follow the role matrix (DMs do not, like Discord).
+        if matches!(target, Target::Channel(_)) && !self.i_allow(vox_proto::perm::REACT) {
+            self.notice = Some(format!("{} Seu cargo não permite reagir.", crate::app::ICON_WARN));
             return;
         }
         if add {
@@ -1147,7 +1203,7 @@ impl App {
                 // v1.1: the full colorful picker — search, categories and the frecency
                 // "Recentes" — the same one the chat's 🙂 opens.
                 if let Some(e) = self.emoji.content(ui, &mut self.emoji_textures, &mut self.settings.recent_emoji, crate::app::now_ms() as u64) {
-                    chosen = Some(e.to_string());
+                    chosen = Some(e);
                 }
             });
         });
@@ -1170,7 +1226,7 @@ impl App {
         let mut cancel = false;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("{}  Respondendo a", ph::ARROW_BEND_UP_LEFT)).font(crate::theme::body(12.5)).color(crate::theme::NEVOA));
+            ui.label(RichText::new(format!("{}  Respondendo a", ph::ARROW_BEND_UP_LEFT)).font(crate::theme::body(12.5)).color(crate::theme::NEVOA()));
             ui.label(RichText::new(r.author.shown_name()).font(crate::theme::semibold(12.5)).color(super::name_color(r.author.id)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::ui_kit::icon_button(ui, ph::X, "Cancelar a resposta (Esc)", crate::ui_kit::IconState::Normal).clicked() {
@@ -1203,12 +1259,17 @@ impl App {
             Target::Channel(ch) => self.channels.iter().find(|c| c.id == ch).and_then(|c| c.private.clone()),
             Target::Dm(_) => None,
         };
+        // v1.3: the roles whose `@name` may be written. Discord shows a role here when it is
+        // mentionable, and every role to somebody with MANAGE_ROLES.
+        let any_role = self.i_allow(vox_proto::perm::MANAGE_ROLES);
+        let roles: Vec<(i64, &str)> =
+            self.roles.custom.iter().filter(|r| any_role || r.mentionable).map(|r| (r.id, r.name.as_str())).collect();
         let list = match &private {
             Some(p) => {
                 let allowed: Vec<User> = self.chatx.people_sorted.iter().filter(|u| p.allows(u.id, u.role)).cloned().collect();
-                candidates(&allowed, self.my_id(), query, self.my_role().can_moderate())
+                candidates(&allowed, &roles, self.my_id(), query, self.i_allow(vox_proto::perm::MENTION_EVERYONE))
             }
-            None => candidates(&self.chatx.people_sorted, self.my_id(), query, self.my_role().can_moderate()),
+            None => candidates(&self.chatx.people_sorted, &roles, self.my_id(), query, self.i_allow(vox_proto::perm::MENTION_EVERYONE)),
         };
         (!list.is_empty()).then_some((at, list))
     }
@@ -1275,21 +1336,41 @@ impl App {
                 self.chatx.ac_closed = Some((target, *at));
             }
             let mut choice = picked;
+            // v1.3: roles are listed apart from people, and a role's name carries its colour,
+            // as in Discord's own `@` popup.
+            let role_colors: Vec<Option<egui::Color32>> = entries
+                .iter()
+                .map(|c| c.role.and_then(|id| self.chatx.roles.iter().find(|(r, _, _)| *r == id).map(|(_, _, color)| *color)))
+                .collect();
             if !esc {
                 let sel = self.chatx.ac_selected;
                 let area = egui::Area::new(egui::Id::new("mention_list")).order(egui::Order::Foreground).fixed_pos(resp.rect.left_top()).pivot(egui::Align2::LEFT_BOTTOM);
                 area.show(ui.ctx(), |ui| {
                     crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                         ui.set_min_width(260.0);
-                        crate::ui_kit::section(ui, "Membros");
-                        ui.add_space(2.0);
+                        let mut section: Option<bool> = None;
                         for (i, c) in entries.iter().enumerate() {
-                            if mention_row(ui, c, i == sel).clicked() {
+                            let want = match (c.role.is_some(), c.id.is_none()) {
+                                (true, _) => Some(true),
+                                (false, false) => Some(false),
+                                (false, true) => None,
+                            };
+                            if let Some(is_role) = want {
+                                if section != Some(is_role) {
+                                    if section.is_some() {
+                                        ui.add_space(4.0);
+                                    }
+                                    crate::ui_kit::section(ui, if is_role { "Cargos" } else { "Membros" });
+                                    ui.add_space(2.0);
+                                    section = Some(is_role);
+                                }
+                            }
+                            if mention_row(ui, c, i == sel, role_colors[i]).clicked() {
                                 choice = Some(i);
                             }
                         }
                         ui.add_space(2.0);
-                        ui.label(RichText::new("Setas: escolher · Tab ou Enter: inserir · Esc: fechar").font(crate::theme::body(11.5)).color(crate::theme::NEVOA));
+                        ui.label(RichText::new("Setas: escolher · Tab ou Enter: inserir · Esc: fechar").font(crate::theme::body(11.5)).color(crate::theme::NEVOA()));
                     });
                 });
             }
@@ -1393,17 +1474,23 @@ mod tests {
     #[test]
     fn candidates_prefix_first_never_me_and_todos_for_staff() {
         let p = people();
+        let roles = [(7i64, "Staff")];
         let names = |v: Vec<Candidate>| v.into_iter().map(|c| c.name).collect::<Vec<_>>();
-        assert_eq!(names(candidates(&p, Some(UserId(1)), "jo", false)), ["Joana", "joao"]);
-        assert_eq!(names(candidates(&p, Some(UserId(1)), "silva", false)), ["Tati Silva"], "contains, in the display name");
-        assert_eq!(names(candidates(&p, Some(UserId(1)), "tati s", false)), ["Tati Silva"]);
-        assert!(candidates(&p, Some(UserId(1)), "do", false).is_empty(), "not me");
-        assert!(candidates(&p, Some(UserId(1)), "x y", false).is_empty());
-        assert_eq!(names(candidates(&p, Some(UserId(3)), "to", true)), ["todos"]);
-        assert!(candidates(&p, Some(UserId(3)), "to", false).is_empty(), "a member is not offered @todos");
-        assert_eq!(candidates(&p, Some(UserId(1)), "", true).len(), 4, "@todos and the three others");
-        let c = &candidates(&p, Some(UserId(1)), "tat", false)[0];
+        assert_eq!(names(candidates(&p, &[], Some(UserId(1)), "jo", false)), ["Joana", "joao"]);
+        assert_eq!(names(candidates(&p, &[], Some(UserId(1)), "silva", false)), ["Tati Silva"], "contains, in the display name");
+        assert_eq!(names(candidates(&p, &[], Some(UserId(1)), "tati s", false)), ["Tati Silva"]);
+        assert!(candidates(&p, &[], Some(UserId(1)), "do", false).is_empty(), "not me");
+        assert!(candidates(&p, &[], Some(UserId(1)), "x y", false).is_empty());
+        assert_eq!(names(candidates(&p, &[], Some(UserId(3)), "to", true)), ["todos"]);
+        assert!(candidates(&p, &[], Some(UserId(3)), "to", false).is_empty(), "a member is not offered @todos");
+        assert_eq!(candidates(&p, &[], Some(UserId(1)), "", true).len(), 4, "@todos and the three others");
+        let c = &candidates(&p, &[], Some(UserId(1)), "tat", false)[0];
         assert_eq!((c.id, c.username.as_str()), (Some(UserId(2)), "tati"));
+        // v1.3: a role the caller may mention is offered, and carries its id (no user pick).
+        let c = &candidates(&p, &roles, Some(UserId(1)), "sta", false);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].role, c[0].id, c[0].name.as_str()), (Some(7), None, "Staff"));
+        assert!(candidates(&p, &roles, Some(UserId(1)), "nao", false).is_empty());
     }
 
     #[test]
@@ -1427,14 +1514,18 @@ mod tests {
     fn chips_cover_names_and_todos_without_overlaps() {
         let t = "@Tati Silva e @tati e @todos e @Joana";
         let people = [(UserId(2), "tati", Some("Tati Silva")), (UserId(4), "Joana", None)];
-        let s = mention_spans(t, &people, true);
+        let s = mention_spans(t, &people, &[], true);
         let shown: Vec<(&str, Chip)> = s.iter().map(|s| (&t[s.range.clone()], s.chip)).collect();
         assert_eq!(shown, [("@Tati Silva", Chip::User(UserId(2))), ("@tati", Chip::User(UserId(2))), ("@todos", Chip::Everyone), ("@Joana", Chip::User(UserId(4)))]);
-        assert!(mention_spans(t, &people, false).iter().all(|s| s.chip != Chip::Everyone), "a member's @todos is plain text");
+        assert!(mention_spans(t, &people, &[], false).iter().all(|s| s.chip != Chip::Everyone), "a member's @todos is plain text");
         // "@Tati" inside "@Tati Silva" is not a second chip.
-        let s = mention_spans("@Tati Silva", &[(UserId(2), "Tati", Some("Tati Silva"))], false);
+        let s = mention_spans("@Tati Silva", &[(UserId(2), "Tati", Some("Tati Silva"))], &[], false);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].range, 0..11);
+        // v1.3: a role mention is its own chip; the longest name still wins.
+        let s = mention_spans("@Staff e @StaffOps", &[], &[(7, "Staff"), (8, "StaffOps")], false);
+        let shown: Vec<(&str, Chip)> = s.iter().map(|s| (&"@Staff e @StaffOps"[s.range.clone()], s.chip)).collect();
+        assert_eq!(shown, [("@Staff", Chip::Role(7)), ("@StaffOps", Chip::Role(8))]);
     }
 
     #[test]

@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::{debug, info, warn};
 use url::Url;
 use vox_proto::{
-    ApiError, AuditEntry, AvatarResponse, Channel, ChannelAccessRequest, ChannelCategory, ChannelCreateRequest, ChannelId, ChannelKind, ChannelRenameRequest, ChannelReorderRequest, CategoryReorderRequest, ClaimOwnerRequest, EditChannelRequest, SetActivityRequest, SetChannelCategoryRequest, StructureReorderRequest,
-    ClaimOwnerResponse, ClientEvent, HealthResponse, LinkPreview, LoginRequest, LoginResponse, MemberInfo, Message as ChatMessage, MessageId, ModMoveRequest, ModMuteRequest,
-    OkResponse, PrivateAccess, BanInfo, BanRequest, CustomRole, CustomRoleRequest, ResetPasswordResponse, Role, ServerEvent, SetBadgesRequest, SetPasswordRequest, SetPasswordResponse, SetRoleRequest, SetUserCustomRolesRequest, TransferOwnerRequest, UserId,
+    ApiError, AuditEntry, AvatarResponse, Channel, ChannelAccessRequest, ChannelCategory, ChannelCreateRequest, ChannelId, ChannelKind, ChannelRenameRequest, ChannelReorderRequest, CategoryReorderRequest, ClaimOwnerRequest, CustomEmoji, EditChannelRequest, EmojiRenameRequest, EveryonePermissionsRequest, SetActivityRequest, SetChannelCategoryRequest, StructureReorderRequest,
+    ClaimOwnerResponse, ClientEvent, E2eeKey, E2eeKeys, E2eePending, E2eeShare, E2eeStatus, E2eeUserKey, E2eeWrapped, HealthResponse, LinkPreview, LoginRequest, LoginResponse, MemberInfo, Message as ChatMessage, MessageId, ModMoveRequest, ModMuteRequest,
+    OkResponse, PrivateAccess, BanRequest, CustomRole, CustomRoleRequest, ResetPasswordResponse, Role, ServerEvent, SetBadgesRequest, SetPasswordRequest, SetPasswordResponse, SetRoleRequest, SetUserCustomRolesRequest, TransferOwnerRequest, UserId,
     VoiceJoinResponse, PROTOCOL_VERSION,
 };
 
@@ -56,6 +56,20 @@ pub enum AvatarReply {
     Image(Vec<u8>),
     /// `404`: no such picture (an older hub, a removed picture, or a stale version). Not an
     /// error: the client keeps the coloured initial.
+    NotFound,
+    Failed(String),
+}
+
+/// A custom emoji is a 128x128 PNG; anything much bigger is not from a hub that follows the
+/// contract, and is not loaded.
+pub const MAX_EMOJI_IMAGE_BYTES: usize = 512 * 1024;
+
+/// How the hub answered a custom-emoji image download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmojiReply {
+    /// The PNG bytes.
+    Image(Vec<u8>),
+    /// `404`: the emoji was deleted (messages keep the `:name:` text).
     NotFound,
     Failed(String),
 }
@@ -163,6 +177,73 @@ impl HubClient {
         Self::parse(what, resp).await
     }
 
+    /// Like [`Self::parse`], but a `404` is an answer (`None`) instead of an error: it is how an
+    /// older hub says it has no such route, and how the key directory says "nothing stored".
+    async fn parse_opt<T: DeserializeOwned>(what: &str, resp: reqwest::Response) -> Result<Option<T>> {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Self::parse(what, resp).await.map(Some)
+    }
+
+    async fn get_opt<T: DeserializeOwned>(&self, what: &str, path: &str) -> Result<Option<T>> {
+        let resp = self.auth(self.http.get(self.url(path)?))?.send().await.with_context(|| format!("{what} request"))?;
+        Self::parse_opt(what, resp).await
+    }
+
+    async fn put_opt<B: Serialize, T: DeserializeOwned>(&self, what: &str, path: &str, body: &B) -> Result<Option<T>> {
+        let resp = self.auth(self.http.put(self.url(path)?))?.json(body).send().await.with_context(|| format!("{what} request"))?;
+        Self::parse_opt(what, resp).await
+    }
+
+    // ---- v1.9: end-to-end encryption key directory (see `vox_proto::e2ee`)
+
+    /// `GET /api/e2ee` (`None` on an older hub).
+    pub async fn e2ee_status(&self) -> Result<Option<E2eeStatus>> {
+        self.get_opt("e2ee status", "api/e2ee").await
+    }
+
+    /// `PUT /api/e2ee/me`
+    pub async fn e2ee_put_key(&self, key: &str) -> Result<Option<E2eeStatus>> {
+        self.put_opt("e2ee key", "api/e2ee/me", &E2eeKey { key: key.to_string() }).await
+    }
+
+    /// `GET /api/e2ee/users/{id}` (`None`: that person never uploaded a key, or an older hub).
+    pub async fn e2ee_user_key(&self, user: UserId) -> Result<Option<E2eeUserKey>> {
+        self.get_opt("e2ee user key", &format!("api/e2ee/users/{}", user.0)).await
+    }
+
+    /// `GET /api/e2ee/share` (`None`: no wrap for us yet).
+    pub async fn e2ee_share(&self) -> Result<Option<E2eeShare>> {
+        self.get_opt("e2ee share", "api/e2ee/share").await
+    }
+
+    /// `PUT /api/e2ee/enable`
+    pub async fn e2ee_enable(&self, wrapped: &str) -> Result<Option<E2eeStatus>> {
+        self.put_opt("e2ee enable", "api/e2ee/enable", &E2eeWrapped { wrapped: wrapped.to_string() }).await
+    }
+
+    /// `PUT /api/e2ee/share/{id}`
+    pub async fn e2ee_put_share(&self, user: UserId, wrapped: &str) -> Result<Option<E2eeStatus>> {
+        self.put_opt("e2ee share", &format!("api/e2ee/share/{}", user.0), &E2eeWrapped { wrapped: wrapped.to_string() }).await
+    }
+
+    /// `GET /api/e2ee/pending` (`None` without permission or on an older hub).
+    pub async fn e2ee_pending(&self) -> Result<Option<E2eePending>> {
+        self.get_opt("e2ee pending", "api/e2ee/pending").await
+    }
+
+    /// `GET /api/e2ee/keys` (`None` on an older hub).
+    pub async fn e2ee_keys(&self) -> Result<Option<E2eeKeys>> {
+        self.get_opt("e2ee keys", "api/e2ee/keys").await
+    }
+
+    /// `DELETE /api/e2ee/share`: drop the wrap of this account (`None` on an older hub).
+    pub async fn e2ee_forget_share(&self) -> Result<Option<E2eeStatus>> {
+        let resp = self.auth(self.http.delete(self.url("api/e2ee/share")?))?.send().await.context("e2ee forget request")?;
+        Self::parse_opt("e2ee forget", resp).await
+    }
+
     // ---- item 12: my account, moderation, administration (see `vox_proto` for the rules)
 
     /// `POST /api/account/password`
@@ -227,13 +308,13 @@ impl HubClient {
     }
 
     /// `POST /api/admin/custom-roles` (v1.1): create, returns it with the id.
-    pub async fn create_custom_role(&self, name: &str, color: &str, position: i64, allow: u64) -> Result<CustomRole> {
-        self.post("create custom role", "api/admin/custom-roles", &CustomRoleRequest { name: name.to_owned(), color: color.to_owned(), position, allow }).await
+    pub async fn create_custom_role(&self, req: &CustomRoleRequest) -> Result<CustomRole> {
+        self.post("create custom role", "api/admin/custom-roles", req).await
     }
 
     /// `POST /api/admin/custom-roles/{id}` (v1.1): edit everything about one role.
-    pub async fn update_custom_role(&self, role: &CustomRole) -> Result<()> {
-        self.post::<_, OkResponse>("update custom role", &format!("api/admin/custom-roles/{}", role.id), &CustomRoleRequest { name: role.name.clone(), color: role.color.clone(), position: role.position, allow: role.allow }).await.map(|_| ())
+    pub async fn update_custom_role(&self, id: i64, req: &CustomRoleRequest) -> Result<()> {
+        self.post::<_, OkResponse>("update custom role", &format!("api/admin/custom-roles/{id}"), req).await.map(|_| ())
     }
 
     /// `DELETE /api/admin/custom-roles/{id}` (v1.1).
@@ -245,6 +326,68 @@ impl HubClient {
     /// `POST /api/admin/users/{id}/custom-roles` (v1.1): the member's whole set at once.
     pub async fn set_custom_roles(&self, user: UserId, role_ids: &[i64]) -> Result<()> {
         self.post::<_, OkResponse>("set custom roles", &format!("api/admin/users/{user}/custom-roles"), &SetUserCustomRolesRequest { role_ids: role_ids.to_vec() }).await.map(|_| ())
+    }
+
+    // ---- custom emojis and the `@everyone` base (v1.2)
+
+    /// `GET /api/emojis`: the server's emoji list.
+    pub async fn list_emojis(&self) -> Result<Vec<CustomEmoji>> {
+        self.get("emojis", self.url("api/emojis")?).await
+    }
+
+    /// `POST /api/emojis?name=...`: the image file as it is. The hub crops to 128x128 PNG.
+    pub async fn upload_emoji(&self, name: &str, file: Vec<u8>) -> Result<CustomEmoji> {
+        let mut url = self.url("api/emojis")?;
+        url.query_pairs_mut().append_pair("name", name);
+        let req = self.auth(self.http.post(url))?.timeout(Duration::from_secs(60)).body(file);
+        let resp = req.send().await.context("emoji upload request")?;
+        Self::parse("upload emoji", resp).await
+    }
+
+    /// `POST /api/emojis/{id}/rename`.
+    pub async fn rename_emoji(&self, id: i64, name: &str) -> Result<()> {
+        self.post::<_, OkResponse>("rename emoji", &format!("api/emojis/{id}/rename"), &EmojiRenameRequest { name: name.to_owned() }).await.map(|_| ())
+    }
+
+    /// `DELETE /api/emojis/{id}`.
+    pub async fn delete_emoji(&self, id: i64) -> Result<()> {
+        let resp = self.auth(self.http.delete(self.url(&format!("api/emojis/{id}"))?))?.send().await.context("delete emoji request")?;
+        Self::parse("delete emoji", resp).await.map(|_: OkResponse| ())
+    }
+
+    /// `GET /api/emojis/{id}`: the stored PNG.
+    pub async fn emoji_image(&self, id: i64) -> EmojiReply {
+        let url = match self.url(&format!("api/emojis/{id}")) {
+            Ok(u) => u,
+            Err(e) => return EmojiReply::Failed(format!("{e:#}")),
+        };
+        let req = match self.auth(self.http.get(url)) {
+            Ok(r) => r,
+            Err(e) => return EmojiReply::Failed(format!("{e:#}")),
+        };
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return EmojiReply::Failed(format!("emoji request: {e}")),
+        };
+        match resp.status().as_u16() {
+            404 => EmojiReply::NotFound,
+            s if (200..300).contains(&s) => {
+                if resp.content_length().is_some_and(|n| n > MAX_EMOJI_IMAGE_BYTES as u64) {
+                    return EmojiReply::Failed("emoji too large".into());
+                }
+                match resp.bytes().await {
+                    Ok(b) if b.len() <= MAX_EMOJI_IMAGE_BYTES => EmojiReply::Image(b.to_vec()),
+                    Ok(_) => EmojiReply::Failed("emoji too large".into()),
+                    Err(e) => EmojiReply::Failed(format!("emoji body: {e}")),
+                }
+            }
+            s => EmojiReply::Failed(format!("emoji: HTTP {s}")),
+        }
+    }
+
+    /// `POST /api/admin/everyone-permissions`: the new `@everyone` base mask.
+    pub async fn set_everyone_permissions(&self, allow: u64) -> Result<()> {
+        self.post::<_, OkResponse>("everyone permissions", "api/admin/everyone-permissions", &EveryonePermissionsRequest { allow }).await.map(|_| ())
     }
 
     /// `POST /api/admin/users/{id}/reset-password` (owner only)

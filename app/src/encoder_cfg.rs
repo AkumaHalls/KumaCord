@@ -43,14 +43,11 @@ impl App {
         let mut changed = false;
         forms::group(ui, "Codificação de vídeo (transmissão e câmera)");
         forms::row(ui, "Aceleração de hardware", |ui| {
-            changed |= ui
-                .checkbox(&mut self.settings.hw_accel, "Usar a placa de vídeo")
-                .on_hover_text(
-                    "Ligado: a placa de vídeo codifica a transmissão e a câmera (quase não usa o processador). \
-                     Desligado: o processador faz isso (mais pesado, mas funciona em qualquer PC). \
-                     Vale na próxima vez que você transmitir ou ligar a câmera.",
-                )
-                .changed();
+            changed |= ui_kit::switch(ui, &mut self.settings.hw_accel, "").on_hover_text(
+                "Ligado: a placa de vídeo codifica a transmissão e a câmera (quase não usa o processador). \
+                 Desligado: o processador faz isso (mais pesado, mas funciona em qualquer PC). \
+                 Vale na próxima vez que você transmitir ou ligar a câmera.",
+            ).changed();
         });
         ui.add_enabled_ui(self.settings.hw_accel, |ui| {
             forms::row(ui, "Codificador", |ui| {
@@ -78,7 +75,7 @@ impl App {
             forms::indented(ui, |ui| {
                 if snap.testing {
                     ui.spinner();
-                    ui.label(RichText::new("Testando os codificadores…").color(theme::NEVOA));
+                    ui.label(RichText::new("Testando os codificadores…").color(theme::NEVOA()));
                     ui.ctx().request_repaint_after(Duration::from_millis(300));
                 } else {
                     if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::ARROWS_CLOCKWISE), "Testar de novo")
@@ -88,7 +85,7 @@ impl App {
                         encoders::retest();
                         ui.ctx().request_repaint_after(Duration::from_millis(100));
                     }
-                    ui.label(RichText::new(format!("Automático usa: {}", crate::app::shown_encoder_label(&snap.auto_label))).size(theme::size::SMALL + 0.5).color(theme::NEVOA));
+                    ui.label(RichText::new(format!("Automático usa: {}", crate::app::shown_encoder_label(&snap.auto_label))).size(theme::size::SMALL + 0.5).color(theme::NEVOA()));
                 }
             });
         });

@@ -383,8 +383,8 @@ impl App {
             .show(ctx, |ui| {
                 // A popup (the shadow), on the wall colour so the sound tiles stand out in theirs.
                 egui::Frame::new()
-                    .fill(theme::PAREDE)
-                    .stroke(Stroke::new(theme::stroke::HAIRLINE, theme::RISCO))
+                    .fill(theme::PAREDE())
+                    .stroke(Stroke::new(theme::stroke::HAIRLINE, theme::RISCO()))
                     .corner_radius(radius::POPUP)
                     .inner_margin(Margin::same(12))
                     .shadow(style.visuals.popup_shadow)
@@ -393,8 +393,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     // Header: the title, how many sounds, the ✕.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Sons").font(theme::display(size::TITLE)).color(theme::GIZ));
-                        ui.label(RichText::new(format!("{}/{SOUND_MAX_COUNT}", self.sb.sounds.len())).font(theme::body(size::SMALL)).color(theme::NEVOA));
+                        ui.label(RichText::new("Sons").font(theme::display(size::TITLE)).color(theme::GIZ()));
+                        ui.label(RichText::new(format!("{}/{SOUND_MAX_COUNT}", self.sb.sounds.len())).font(theme::body(size::SMALL)).color(theme::NEVOA()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui_kit::icon_button(ui, ph::X, "Fechar", IconState::Normal).clicked() {
                                 close = true;
@@ -412,7 +412,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 RichText::new("Nenhum som ainda. Adicione o primeiro: um arquivo WAV, MP3, OGG, OPUS, M4A, WEBM ou FLAC (até 10 minutos); você escolhe o trecho de até 5 segundos.")
-                                    .color(theme::NEVOA),
+                                    .color(theme::NEVOA()),
                             )
                             .wrap(),
                         );
@@ -420,7 +420,7 @@ impl App {
                     let query = self.sb.search.trim().to_lowercase();
                     let shown: Vec<usize> = (0..self.sb.sounds.len()).filter(|&i| query.is_empty() || self.sb.sounds[i].name.to_lowercase().contains(&query)).collect();
                     if shown.is_empty() && !self.sb.sounds.is_empty() {
-                        ui.label(RichText::new("Nenhum som com esse nome.").color(theme::NEVOA));
+                        ui.label(RichText::new("Nenhum som com esse nome.").color(theme::NEVOA()));
                     }
                     egui::ScrollArea::vertical().id_salt("soundboard_grid").auto_shrink([false, true]).max_height((screen.height() - 260.0).clamp(120.0, 330.0)).show(ui, |ui| {
                         let ctx = ui.ctx().clone();
@@ -448,7 +448,7 @@ impl App {
                                     }
                                     tile.context_menu(|ui| {
                                         ui.set_min_width(220.0);
-                                        ui.label(RichText::new(&s.name).font(theme::semibold(size::BUTTON)).color(theme::GIZ));
+                                        ui.label(RichText::new(&s.name).font(theme::semibold(size::BUTTON)).color(theme::GIZ()));
                                         if ui_kit::menu_row(ui, ph::HEADPHONES, "Ouvir só aqui", false).clicked() {
                                             preview = Some(s.id.clone());
                                             ui.close();
@@ -476,7 +476,7 @@ impl App {
                     });
                     // Footer: my volume for everybody's sounds, and "Adicionar".
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(theme::stroke::HAIRLINE, theme::RISCO));
+                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(theme::stroke::HAIRLINE, theme::RISCO()));
                     ui.horizontal(|ui| {
                         let muted = self.settings.soundboard.muted;
                         let (icon, hover, state) = if muted {
@@ -587,7 +587,7 @@ impl App {
                 if ed.loading() {
                     soundtrim::loading_ui(ui, ed);
                 } else if let Some(e) = ed.error.clone() {
-                    forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AO_VIVO);
+                    forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AO_VIVO_TINTA());
                 } else if ed.ready() && ed.ui(ui, !busy) {
                     preview = true;
                 }
@@ -601,7 +601,7 @@ impl App {
             });
             forms::indented(ui, |ui| emoji_row(ui, &mut form.emoji, busy));
             if let Some(e) = &form.error {
-                forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AO_VIVO);
+                forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AO_VIVO_TINTA());
             }
             forms::footer(ui, |ui| {
                 let ready = form.trim.as_ref().is_some_and(|t| t.ready()) && !form.name.trim().is_empty();
@@ -614,7 +614,7 @@ impl App {
                 }
                 if busy {
                     ui.spinner();
-                    ui.label(RichText::new("Processando e enviando...").color(theme::NEVOA));
+                    ui.label(RichText::new("Processando e enviando...").color(theme::NEVOA()));
                 }
             });
         });
@@ -664,7 +664,7 @@ impl App {
             });
             forms::indented(ui, |ui| emoji_row(ui, &mut form.emoji, false));
             if clean_sound_name(&form.name).is_none() {
-                forms::note_colored(ui, format!("O nome precisa ter de 1 a {SOUND_NAME_MAX} letras."), true, theme::AVISO);
+                forms::note_colored(ui, format!("O nome precisa ter de 1 a {SOUND_NAME_MAX} letras."), true, theme::AVISO());
             }
             forms::footer(ui, |ui| {
                 let ok = clean_sound_name(&form.name).is_some() && clean_sound_emoji(&form.emoji).is_some() && !busy;
@@ -689,7 +689,7 @@ impl App {
         let Some((id, name)) = self.sb.confirm_delete.clone() else { return };
         let mut done = false;
         let open = forms::Dialog::new("sound_delete", "Apagar som").icon(ph::TRASH).width(400.0).show(ctx, |ui| {
-            ui.add(egui::Label::new(RichText::new(format!("Apagar o som \"{name}\" para todo mundo? Não dá para desfazer.")).color(theme::TEXTO)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("Apagar o som \"{name}\" para todo mundo? Não dá para desfazer.")).color(theme::TEXTO())).wrap());
             forms::footer(ui, |ui| {
                 if ui_kit::button(ui, Kind::Danger, Some(ph::TRASH), "Apagar").clicked() {
                     self.sb.busy = true;
@@ -722,19 +722,24 @@ impl App {
             ui.add_space(space::M);
         }
         forms::row(ui, "Ouvir", |ui| {
-            changed |= ui.checkbox(&mut self.settings.soundboard.muted, "Silenciar soundboard").on_hover_text("Você deixa de ouvir os sons que os outros tocam").changed();
+            changed |= ui_kit::switch(ui, &mut self.settings.soundboard.muted, "").on_hover_text("Você deixa de ouvir os sons que os outros tocam").changed();
         });
         ui.add_enabled_ui(!self.settings.soundboard.muted, |ui| {
             forms::row(ui, "Volume do soundboard", |ui| {
-                changed |= ui.add(egui::Slider::new(&mut self.settings.soundboard.volume_pct, 0..=100).suffix("%")).changed();
+                let text = format!("{}%", self.settings.soundboard.volume_pct);
+                let mut v = self.settings.soundboard.volume_pct as f64;
+                if forms::slider(ui, text, &mut v, 0.0..=100.0, 1.0).changed() {
+                    self.settings.soundboard.volume_pct = v.round() as u32;
+                    changed = true;
+                }
             });
         });
-        forms::note(ui, "Só para você: os outros ouvem no volume deles.", true);
+        forms::note(ui, "Só para você: os outros ouvem no volume deles.", false);
         let key = self.sound_server_key();
         let n = self.settings.soundboard.muted_sounds.get(&key).map_or(0, Vec::len);
         if n > 0 {
             forms::row(ui, "Sons silenciados", |ui| {
-                ui.label(RichText::new(format!("{n} som(ns) silenciado(s) só para você")).color(theme::TEXTO));
+                ui.label(RichText::new(format!("{n} som(ns) silenciado(s) só para você")).color(theme::TEXTO()));
                 if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::SPEAKER_HIGH), "Reativar todos").clicked() {
                     self.settings.soundboard.muted_sounds.remove(&key);
                     changed = true;
@@ -756,7 +761,7 @@ impl App {
         }
         let fade = 1.0 - age / FLASH_SECS;
         let alpha = (255.0 * fade.powf(0.7)) as u8;
-        let accent = theme::GIZ.gamma_multiply(alpha as f32 / 255.0);
+        let accent = theme::GIZ().gamma_multiply(alpha as f32 / 255.0);
         painter.rect_stroke(rect.shrink(1.0), 8.0, Stroke::new(4.0, accent), egui::StrokeKind::Inside);
         let size = (rect.height() * 0.22).clamp(14.0, 40.0);
         let white = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
@@ -813,11 +818,11 @@ fn emoji_row(ui: &mut egui::Ui, emoji: &mut String, disabled: bool) {
                 if ui.is_rect_visible(rect) {
                     let chosen = emoji.as_str() == *e;
                     if chosen {
-                        ui.painter().rect_filled(rect, radius::ROW, theme::MOVEL);
+                        ui.painter().rect_filled(rect, radius::ROW, theme::MOVEL());
                     } else if r.hovered() && ui.is_enabled() {
-                        ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+                        ui.painter().rect_filled(rect, radius::ROW, theme::ROW_HOVER());
                     }
-                    let fg = if ui.is_enabled() { theme::GIZ } else { theme::NEVOA };
+                    let fg = if ui.is_enabled() { theme::GIZ() } else { theme::NEVOA() };
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, *e, FontId::proportional(16.0), fg);
                 }
                 if r.clicked() {
@@ -839,15 +844,15 @@ fn sound_tile(ui: &mut egui::Ui, w: f32, emoji: &str, name: &str, muted: bool) -
     if ui.is_rect_visible(rect) {
         let pressed = resp.is_pointer_button_down_on();
         let fill = if pressed {
-            theme::MOVEL_PRESSED
+            theme::MOVEL_PRESSED()
         } else if hovered {
-            theme::MOVEL_HOVER
+            theme::MOVEL_HOVER()
         } else {
-            theme::MOVEL
+            theme::MOVEL()
         };
         let p = ui.painter();
         p.rect_filled(rect, radius::BUTTON, fill);
-        let fg = if muted { theme::NEVOA } else { theme::GIZ };
+        let fg = if muted { theme::NEVOA() } else { theme::GIZ() };
         p.text(Pos2::new(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, emoji, FontId::proportional(17.0), fg);
         let name_x = rect.left() + 38.0;
         let right = if hovered { listen_rect.left() - 4.0 } else { rect.right() - 8.0 };
@@ -861,16 +866,16 @@ fn sound_tile(ui: &mut egui::Ui, w: f32, emoji: &str, name: &str, muted: bool) -
         let gw = g.size().x;
         p.galley(Pos2::new(name_x, gy), g, fg);
         if muted {
-            p.hline(name_x..=name_x + gw, rect.center().y, Stroke::new(1.0, theme::NEVOA));
+            p.hline(name_x..=name_x + gw, rect.center().y, Stroke::new(1.0, theme::NEVOA()));
         }
     }
     if hovered {
         // A child over the tile (it does not move the row's cursor); added last, it takes the click.
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("sound_listen", name)).max_rect(listen_rect));
         let (r, b) = c.allocate_exact_size(listen_rect.size(), Sense::click());
-        let fill = if b.hovered() { theme::MOVEL_PRESSED } else { Color32::TRANSPARENT };
+        let fill = if b.hovered() { theme::MOVEL_PRESSED() } else { Color32::TRANSPARENT };
         c.painter().rect_filled(r, radius::ROW, fill);
-        c.painter().text(r.center(), Align2::CENTER_CENTER, ph::HEADPHONES, theme::body(15.0), if b.hovered() { theme::GIZ } else { theme::NEVOA });
+        c.painter().text(r.center(), Align2::CENTER_CENTER, ph::HEADPHONES, theme::body(15.0), if b.hovered() { theme::GIZ() } else { theme::NEVOA() });
         listen = b.on_hover_text("Ouvir só aqui (a sala não ouve)").clicked();
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));

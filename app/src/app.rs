@@ -436,6 +436,8 @@ pub struct App {
     /// v1.1: the emoji picker (its search and last category) and its textures.
     pub emoji: crate::emoji::Picker,
     pub emoji_textures: crate::emoji::Textures,
+    /// v1.3: the image bytes of an emoji picked for upload, waiting for the name / "Enviar".
+    pub pending_emoji_file: Option<Vec<u8>>,
     /// v1.6: the game tile next to "Jogando X" (the cache of the Steam art fetched so far).
     pub game_icons: crate::game_icons::Store,
     /// v1.1: the tenure tier this session already saw per user — the "Membro desde" glows
@@ -483,6 +485,14 @@ pub struct App {
     pub notify: notify::NotifyUi,
     /// Mentions, replies and reactions (`chat_extras.rs`).
     pub chatx: chat_extras::ChatUi,
+    /// v1.9: the end-to-end encryption state of this session (lock badges, settings page).
+    pub e2ee: crate::e2ee::E2eeInfo,
+    /// v1.9: the `kc1s.` code to hand out (fetched on demand by the settings page).
+    pub e2ee_code: Option<String>,
+    /// v1.9: the code field of Configurações → Criptografia ("tenho um código do dono").
+    pub e2ee_import: String,
+    /// v1.9: the "remover a chave deste computador" confirmation is up.
+    pub e2ee_confirm_forget: bool,
     /// "Criar / abrir servidor": the server I host in this app, and the invite tools (`host.rs`).
     pub host: crate::host::HostUi,
     /// "Seus servidores salvos" on the home screen (`servers.rs`, v0.9.1).
@@ -523,6 +533,14 @@ pub struct App {
     pub sidebar_drop: Option<sidebar::SidebarDrop>,
     /// The launcher's music was asked of the backend and has not been stopped yet.
     intro_music_started: bool,
+    /// v1.4: the interface scale last handed to egui (the settings value is the source of truth;
+    /// this only avoids calling `set_zoom_factor` every frame, and leaves a Ctrl+zoom alone).
+    ui_zoom: f32,
+    /// v1.4: the "Reduzir animações" value last applied.
+    motion_set: Option<bool>,
+    /// v1.5: the palette last installed ("Aparência" → "Tema"), so a switch rebuilds egui's style
+    /// once and the many `theme::*()` reads follow on the next frame.
+    theme_set: Option<crate::theme::Mode>,
 }
 
 impl App {
@@ -597,6 +615,7 @@ impl App {
             badges: Default::default(),
             emoji: Default::default(),
             emoji_textures: Default::default(),
+            pending_emoji_file: None,
             game_icons: Default::default(),
             tenure_seen: Default::default(),
             voice: VoiceUi::default(),
@@ -630,6 +649,10 @@ impl App {
             notify: notify::NotifyUi::new(persist),
             host: crate::host::HostUi::new(),
             chatx: Default::default(),
+            e2ee: Default::default(),
+            e2ee_code: None,
+            e2ee_import: String::new(),
+            e2ee_confirm_forget: false,
             servers,
             session_url: String::new(),
             session_server_id: None,
@@ -643,6 +666,9 @@ impl App {
             intro,
             password_hint: None,
             intro_music_started: false,
+            ui_zoom: 1.0,
+            motion_set: None,
+            theme_set: None,
         };
         app.center_mode = app.settings.layout.center_mode;
         app.apply_gate_config();
@@ -932,6 +958,12 @@ impl App {
         if self.voice.channel == Some(channel) || self.voice.joining == Some(channel) {
             return;
         }
+        // v1.3: joining is `CONNECT`; without `SPEAK` the session starts muted (the hub's token
+        // does not allow the microphone at all, so this is also what makes the UI tell the truth).
+        if !self.i_allow(vox_proto::perm::CONNECT) {
+            self.voice.error = Some("Seu cargo não permite entrar nos canais de voz.".into());
+            return;
+        }
         self.dm_before_voice_channel();
         self.voice.joining = Some(channel);
         self.voice.joining_since = Some(std::time::Instant::now());
@@ -943,12 +975,17 @@ impl App {
             output_device: self.settings.output_device.clone(),
             volume_pct: self.settings.volume_pct,
             ptt: self.ptt_active(),
+            mute_on_join: !self.i_allow(vox_proto::perm::SPEAK),
             user_audio: self.saved_audio_for_known_users(),
             others_muted: self.voice.others_muted,
             gate: self.gate_voice.clone(),
             noise: self.noise.clone(),
         };
         self.backend.send(Cmd::JoinVoice { channel, opts });
+        // v1.3: a role without `SPEAK` joins with the mic closed; say so in the voice bar.
+        if !self.i_allow(vox_proto::perm::SPEAK) {
+            self.voice.muted = true;
+        }
     }
 
     pub fn leave_voice(&mut self) {
@@ -964,10 +1001,12 @@ impl App {
 
     /// Play an alert for something the user did (or that happened to their own voice session).
     /// `standalone`: the voice session is going away, so use the output device directly.
-    /// Not debounced: it is direct feedback.
+    /// Not debounced: it is direct feedback. "Não perturbe" does not silence it — DND mutes
+    /// notifications, not the chimes of your own actions (entering/leaving voice, mute, deafen),
+    /// exactly like Discord.
     fn own_alert(&mut self, kind: AlertKind, standalone: bool) {
         if self.settings.alerts.allows(kind) {
-            self.send_alert(kind, standalone);
+            self.emit_alert(kind, standalone);
         }
     }
 
@@ -985,11 +1024,17 @@ impl App {
         true
     }
 
+    /// An alert that is a notification: "Não perturbe" silences it.
     fn send_alert(&self, kind: AlertKind, standalone: bool) {
         if self.notifications_muted() {
             tracing::debug!(alert = kind.name(), "alert sound skipped (Não perturbe)");
             return;
         }
+        self.emit_alert(kind, standalone);
+    }
+
+    /// Queue the sound, the settings and the DND policy already applied by the caller.
+    fn emit_alert(&self, kind: AlertKind, standalone: bool) {
         tracing::debug!(alert = kind.name(), "alert sound requested");
         self.backend.send(Cmd::PlayAlert {
             kind,
@@ -1254,6 +1299,11 @@ impl App {
         if self.voice.channel.is_none() {
             return;
         }
+        // v1.3: the camera is `VIDEO`; the hub's token refuses the track anyway.
+        if !self.i_allow(vox_proto::perm::VIDEO) {
+            self.notice = Some(format!("{ICON_WARN} Seu cargo não permite ligar a câmera."));
+            return;
+        }
         self.voice.camera = CameraUi::Starting;
         self.settings_ui.camera_preview = CameraPreviewUi::Off;
         self.settings_ui.cam.low_light_noticed = false;
@@ -1512,6 +1562,35 @@ impl App {
         }
     }
 
+    /// v1.9: the encryption state changed. The first time the key arrives, what was loaded as
+    /// [`crate::e2ee::LOCKED_TEXT`] is fetched again (the seals open now).
+    fn on_e2ee(&mut self, info: crate::e2ee::E2eeInfo) {
+        let key_changed = info.has_key != self.e2ee.has_key;
+        if info != self.e2ee {
+            tracing::info!(?info, "encryption state updated");
+        }
+        self.e2ee = info;
+        if !key_changed {
+            return;
+        }
+        if let Some(ch) = self.selected {
+            if let Some(log) = self.logs.get_mut(&ch) {
+                log.msgs.clear();
+                log.loading_older = false;
+                log.no_more = false;
+            }
+            self.backend.send(Cmd::LoadHistory { channel: ch, before: None });
+        }
+        if let Some(dm) = self.dms.selected {
+            if let Some(log) = self.dms.logs.get_mut(&dm) {
+                log.msgs.clear();
+                log.loading_older = false;
+                log.no_more = false;
+            }
+            self.backend.send(Cmd::Dm(crate::app::dms::DmCmd::History { dm, before: None }));
+        }
+    }
+
     fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::ConnectFailed(msg) => {
@@ -1548,6 +1627,11 @@ impl App {
             }
             Ev::Admin { cmd, result } => self.on_admin_reply(cmd, result),
             Ev::Invite(ev) => self.on_invite_event(ev),
+            Ev::E2ee(info) => self.on_e2ee(info),
+            Ev::E2eeCode(result) => match result {
+                Ok(code) => self.e2ee_code = Some(code),
+                Err(msg) => self.notice = Some(msg),
+            },
             Ev::LoggedIn {
                 server_name,
                 user,
@@ -1619,6 +1703,11 @@ impl App {
                 self.chat_on_history(target);
             }
             Ev::Avatar(ev) => self.on_avatar_event(ev),
+            Ev::EmojiImages(images) => {
+                for (id, bytes) in images {
+                    self.emoji_textures.insert_custom(id, &bytes);
+                }
+            }
             Ev::Profile(ev) => self.on_profile_event(ev),
             Ev::Dm(ev) => self.on_dm_event(ev),
             Ev::Image(ev) => {
@@ -1804,6 +1893,20 @@ impl App {
         }
     }
 
+    /// v1.2: asks the backend for the images of the custom emojis not yet downloaded.
+    fn request_emoji_images(&mut self) {
+        let missing: Vec<i64> = self
+            .emoji_textures
+            .custom()
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| !self.emoji_textures.has_custom_png(*id))
+            .collect();
+        if !missing.is_empty() {
+            self.backend.send(crate::backend::Cmd::EmojiImages { ids: missing });
+        }
+    }
+
     fn on_hub(&mut self, ev: HubEvent) {
         match ev {
             HubEvent::Connected => {
@@ -1826,6 +1929,8 @@ impl App {
                     custom_roles,
                     categories,
                     features,
+                    everyone_allow,
+                    emojis,
                     ..
                 } => {
                     channels.sort_by_key(|c| (c.position, c.id));
@@ -1834,6 +1939,12 @@ impl App {
                     self.me = Some(user);
                     self.on_roles_ready(account);
                     self.roles.custom = custom_roles.unwrap_or_default();
+                    self.sync_chat_roles();
+                    // v1.2: the editable `@everyone` base (an older hub sends none) and the
+                    // server's emojis, whose images are fetched right after this.
+                    self.roles.everyone_allow = everyone_allow.unwrap_or(vox_proto::perm::DEFAULT_EVERYONE);
+                    self.emoji_textures.set_custom(emojis.unwrap_or_default());
+                    self.request_emoji_images();
                     self.categories = categories.unwrap_or_default();
                     self.profile_on_ready();
                     self.dm_on_ready();
@@ -1947,6 +2058,17 @@ impl App {
                 | ServerEvent::UserUpdated { .. }
                 | ServerEvent::CustomRolesChanged { .. }
                 | ServerEvent::Moderated { .. }) => self.on_roles_event(ev),
+                ServerEvent::EveryonePermissionsChanged { everyone_allow } => {
+                    // v1.2: the base mask moved; every gate in the UI recomputes on the next
+                    // frame (`i_allow` reads this field). The hub already enforces it.
+                    self.roles.everyone_allow = everyone_allow;
+                    self.roles.everyone_draft = None;
+                }
+                ServerEvent::EmojisChanged { emojis } => {
+                    // v1.2: upload, rename or delete — replace the list and fetch what is new.
+                    self.emoji_textures.set_custom(emojis);
+                    self.request_emoji_images();
+                }
                 ServerEvent::CategoriesChanged { categories } => {
                     // v1.1: categories changed (created, edited, deleted, reordered).
                     self.categories = categories;
@@ -2207,6 +2329,32 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         static STATS: vox_log::RateLimiter = vox_log::RateLimiter::new();
         self.frames += 1;
+        // v1.4: "Aparência"/"Acessibilidade" — the interface scale and the reduced motion. The
+        // settings value is the source of truth, so the change lands on the frame after the click.
+        // While the pointer is down the zoom is held: changing `pixels_per_point` re-lays the
+        // settings window and moves the slider rail under the pointer, so applying it mid-drag
+        // fed the drag back on itself and the value jumped between the ends.
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if self.ui_zoom != self.settings.ui_scale && !dragging {
+            self.ui_zoom = self.settings.ui_scale;
+            ctx.set_zoom_factor(self.ui_zoom);
+        }
+        if self.motion_set != Some(self.settings.reduce_motion) {
+            self.motion_set = Some(self.settings.reduce_motion);
+            let t = if self.settings.reduce_motion { 0.0 } else { 0.12 };
+            ctx.all_styles_mut(|s| s.animation_time = t);
+        }
+        // v1.5: "Aparência" → "Tema". The tokens are read per frame, so flipping the palette and
+        // rebuilding egui's own style is the whole switch (nothing is cached in the old colours).
+        if self.theme_set != Some(self.settings.theme) {
+            self.theme_set = Some(self.settings.theme);
+            crate::theme::set_mode(self.settings.theme);
+            crate::theme::install(ctx);
+            // The fresh style comes with the default animation time; keep "Reduzir animações".
+            let t = if self.settings.reduce_motion { 0.0 } else { 0.12 };
+            ctx.all_styles_mut(|s| s.animation_time = t);
+            ctx.request_repaint();
+        }
         if STATS.ready(vox_log::STATS_INTERVAL) {
             tracing::info!(frames = self.frames, "ui stats (frames since last line)");
             self.frames = 0;

@@ -1,8 +1,9 @@
 //! Mentions, replies and reactions (v0.8), end to end on a real hub (no LiveKit): what the hub
-//! keeps of a mention (real people named in the text, `@todos` only from a Moderador or above),
-//! replies (same channel / DM only, quotes in history, "mensagem apagada" once the original is
-//! gone, the reply mention), reactions (one emoji, the per-message cap, live events, DM privacy,
-//! blocking, deletion, rate limit), and that an app of the v0.7.0 shape keeps working.
+//! keeps of a mention (real people named in the text, `@todos` gated by MENTION_EVERYONE — part of
+//! the `@everyone` base by default, as in Discord), replies (same channel / DM only, quotes in
+//! history, "mensagem apagada" once the original is gone, the reply mention), reactions (one
+//! emoji, the per-message cap, live events, DM privacy, blocking, deletion, rate limit), and that
+//! an app of the v0.7.0 shape keeps working.
 
 use std::time::{Duration, Instant};
 
@@ -51,7 +52,18 @@ impl Env {
     }
 
     async fn who(&self, name: &str) -> Who {
-        let req = LoginRequest { username: name.into(), server_password: PASSWORD.into(), protocol_version: PROTOCOL_VERSION, ..Default::default() };
+        self.who_pw(name, None).await
+    }
+
+    /// A name that already has a personal password.
+    async fn who_pw(&self, name: &str, password: Option<&str>) -> Who {
+        let req = LoginRequest {
+            username: name.into(),
+            server_password: PASSWORD.into(),
+            protocol_version: PROTOCOL_VERSION,
+            password: password.map(Into::into),
+            ..Default::default()
+        };
         let r = self.http.post(self.url("/api/login")).json(&req).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::OK, "login {name}");
         let l: LoginResponse = r.json().await.unwrap();
@@ -178,9 +190,10 @@ async fn mentions_are_checked_by_the_hub() {
     assert!(m.mentions.is_empty());
     assert!(!m.mentions_me(bia.user.id));
 
-    // A member's @todos is plain text, a moderator's mentions everybody (over the WebSocket too).
+    // `@todos` follows MENTION_EVERYONE, which Discord puts in the `@everyone` base: a plain
+    // member mentions everybody until the owner takes the bit away (over the WebSocket too).
     let m = env.say(&ana, ch, json!({"content": "@todos reunião"})).await;
-    assert!(!m.mention_everyone);
+    assert!(m.mention_everyone, "MENTION_EVERYONE is part of the base");
     let moder = env.moderator("Mod").await;
     let m = env.say(&moder, ch, json!({"content": "@todos reunião agora"})).await;
     assert!(m.mention_everyone && m.mentions_me(ana.user.id));
@@ -189,11 +202,20 @@ async fn mentions_are_checked_by_the_hub() {
     let ev = w.wait_for("message", |e| created(e, "aviso @TODOS").is_some()).await;
     assert!(created(&ev, "aviso @TODOS").unwrap().mention_everyone, "an old app's @todos works too");
 
+    // The owner (password set by `moderator`) clears the bit from the base: the same member's
+    // `@todos` is plain text again.
+    let dono = env.who_pw("Dono", Some("dono-senha")).await;
+    let r = env.post(&dono, "/api/admin/everyone-permissions", json!({"allow": perm::DEFAULT_EVERYONE & !perm::MENTION_EVERYONE})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let m = env.say(&ana, ch, json!({"content": "@todos sem o bit"})).await;
+    assert!(!m.mention_everyone, "without the bit it is plain text");
+
     // History carries them.
     let h = env.history(&ana, ch).await;
     assert_eq!(h.iter().find(|m| m.content == "oi @bia e @Caio").unwrap().mentions, vec![bia.user.id, caio.user.id]);
-    assert!(h.iter().find(|m| m.content == "@todos reunião agora").unwrap().mention_everyone);
-    assert!(!h.iter().find(|m| m.content == "@todos reunião").unwrap().mention_everyone);
+    assert!(h.iter().find(|m| m.content == "@todos reunião").unwrap().mention_everyone);
+    assert!(h.iter().find(|m| m.content == "@todos reunião agora").unwrap().mention_everyone, "the flag is stored at send time");
+    assert!(!h.iter().find(|m| m.content == "@todos sem o bit").unwrap().mention_everyone);
 }
 
 /// v1.0.1 (audit `voxhub:hub:mention-id-list-unbounded-db-work`): a mention list longer than

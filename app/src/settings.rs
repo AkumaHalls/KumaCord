@@ -221,6 +221,14 @@ pub struct Settings {
     /// kept — a category nobody ever touched is open, and the list stays short. Older files
     /// read empty and start with everything open.
     pub collapsed_categories: Vec<vox_proto::ChannelId>,
+    /// v1.4: interface scale ("Aparência" / "Acessibilidade"), 0.8..=1.5. Applied through
+    /// `egui::Context::set_zoom_factor`; older files get 1.0.
+    pub ui_scale: f32,
+    /// v1.4: "Reduzir animações" — sets egui's animation time to zero.
+    pub reduce_motion: bool,
+    /// v1.5: "Tema" — the dark room (the default) or Discord's light theme. The palette is read
+    /// from `theme` on every frame, so the switch applies without a restart.
+    pub theme: crate::theme::Mode,
     /// v1.0.3: quando esta versao de atualizacao foi oferecida pela primeira vez
     /// (version, unix ms). Depois do prazo de carencia (grace_hours do feed, padrao 72h) a
     /// atualizacao vira obrigatoria. Older files get None.
@@ -277,6 +285,9 @@ impl Default for Settings {
             layout: Default::default(),
             detect_game: true,
             collapsed_categories: Vec::new(),
+            ui_scale: 1.0,
+            reduce_motion: false,
+            theme: crate::theme::Mode::Dark,
             update_first_seen: None,
             servers: Default::default(),
         }
@@ -378,7 +389,53 @@ impl Settings {
         if s.merge_legacy_server(crate::app::now_ms()) {
             info!(entries = s.servers.servers.len(), "server list: the saved server of an older version joined the list");
         }
+        if s.migrate_home_address() {
+            info!("settings: the home server moved from its address to its name");
+        }
         s
+    }
+
+    /// v1.9: the home server used to be saved as an address. The last server, the saved entries
+    /// and the keys of remembered devices move to the brand's name, so neither settings.json nor
+    /// anything the interface shows carries the machine's address. Returns true when it changed.
+    fn migrate_home_address(&mut self) -> bool {
+        use crate::brand;
+        let mut changed = false;
+        if brand::is_legacy_home(&self.server) {
+            self.server = brand::HOME_URL.to_string();
+            changed = true;
+        }
+        for s in &mut self.servers.servers {
+            if let Some(home) = brand::canonical_url(&s.url) {
+                if s.url != home {
+                    s.url = home.to_string();
+                    changed = true;
+                }
+            }
+            for a in &mut s.alt_addrs {
+                if let crate::servers::AltAddr::Public { ip } = a {
+                    if ip.to_string() == brand::LEGACY_HOME {
+                        *a = crate::servers::AltAddr::Host { name: brand::HOME_HOST.to_string() };
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for map in [&mut self.device_tokens, &mut self.device_token_servers] {
+            if !map.keys().any(|k| k.split_once('|').is_some_and(|(url, _)| brand::is_legacy_home(url))) {
+                continue;
+            }
+            let old = std::mem::take(map);
+            for (key, value) in old {
+                let key = match key.split_once('|') {
+                    Some((url, user)) if brand::is_legacy_home(url) => format!("{}|{user}", brand::HOME_URL),
+                    _ => key,
+                };
+                map.insert(key, value);
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub fn save(&self) {
@@ -775,6 +832,21 @@ mod tests {
         let off = Settings { show_self_preview: false, ..Default::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.show_self_preview);
+    }
+
+    #[test]
+    fn the_theme_defaults_to_dark_and_the_light_choice_survives_the_file() {
+        // A file written before "Aparência" had the theme chips.
+        let old: Settings = serde_json::from_str(r#"{"server":"h","username":"ana"}"#).unwrap();
+        assert_eq!(old.theme, crate::theme::Mode::Dark);
+        // A dark file reads back as dark, and the light choice survives a round trip.
+        let dark: Settings = serde_json::from_str(&serde_json::to_string(&Settings::default()).unwrap()).unwrap();
+        assert_eq!(dark.theme, crate::theme::Mode::Dark);
+        let light = Settings { theme: crate::theme::Mode::Light, ..Default::default() };
+        let json = serde_json::to_string(&light).unwrap();
+        assert!(json.contains(r#""theme":"light""#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.theme, crate::theme::Mode::Light);
     }
 
     /// macOS: the real Keychain item functions (its own account, removed at the end), and a saved

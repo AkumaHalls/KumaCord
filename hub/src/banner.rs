@@ -372,6 +372,9 @@ pub async fn delete_banner(State(s): State<AppState>, me: Authed) -> ApiResult<B
 
 /// `POST /api/mod/users/{id}/remove-banner` (Moderador and up, for people below their role).
 pub async fn remove_banner(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>) -> ApiResult<OkResponse> {
+    if !crate::perms::may(&s, &me.user, me.role, vox_proto::perm::MUTE_MEMBERS).await {
+        return Err(crate::admin::forbidden());
+    }
     let target: UserRow = crate::admin::moderation_target(&s, &me, id).await?;
     let Some(version) = s.db.call(move |c| clear(c, id)).await? else {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no banner"));

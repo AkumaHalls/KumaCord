@@ -20,6 +20,76 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 pub const MAX_FILES: usize = 5;
 pub const STATS_INTERVAL: Duration = Duration::from_secs(30);
 pub const ENV_VAR: &str = "VOX_LOG";
+/// What an address becomes in a log line (v1.9: no log ever carries an IP — the home server's
+/// address used to show up in connection errors, and the file is what gets pasted into a bug
+/// report).
+pub const IP_MASK: &str = "[ip]";
+
+/// Replace every IPv4 / IPv6 literal in `text` with [`IP_MASK`] (`ip:port` included).
+///
+/// Addresses are the only tokens touched: a host name, a version (`1.6.2`), a timestamp
+/// (`12:34:56`) and a Rust path (`vox::log`) all stay readable.
+pub fn scrub_ips(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_hexdigit() || ch == '.' || ch == ':' {
+            token.push(ch);
+        } else {
+            push_scrubbed(&mut out, &token);
+            token.clear();
+            out.push(ch);
+        }
+    }
+    push_scrubbed(&mut out, &token);
+    // A bracketed IPv6 (`[2001:db8::1]:443`): the brackets are literal, the mask brings its own.
+    out.replace("[[ip]]", IP_MASK)
+}
+
+fn push_scrubbed(out: &mut String, token: &str) {
+    if token.len() < 3 {
+        out.push_str(token);
+    } else if is_ipv6(token) {
+        out.push_str(IP_MASK);
+    } else if let Some((host, port)) = token.split_once(':') {
+        // `203.0.113.5:7890` (the port is not an address on its own).
+        match (host.parse::<std::net::Ipv4Addr>(), port.parse::<u16>()) {
+            (Ok(_), Ok(_)) => out.push_str(IP_MASK),
+            _ => out.push_str(token),
+        }
+    } else if token.parse::<std::net::Ipv4Addr>().is_ok() {
+        out.push_str(IP_MASK);
+    } else {
+        out.push_str(token);
+    }
+}
+
+/// An IPv6 literal, told apart from a Rust path: `core::audio` leaves the token `e::a`, which is
+/// itself a valid compressed IPv6. A real address brings a digit (`fe80::1`) or a full group
+/// (`dead::beef`).
+fn is_ipv6(token: &str) -> bool {
+    token.parse::<std::net::Ipv6Addr>().is_ok()
+        && (token.bytes().any(|b| b.is_ascii_digit()) || token.split(':').any(|group| group.len() >= 4))
+}
+
+/// A writer that scrubs addresses out of every chunk before it reaches the file (or the console).
+struct ScrubWriter<W>(W);
+
+impl<W: std::io::Write> std::io::Write for ScrubWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // A chunk that is not whole UTF-8 (a multi-byte character split across writes) goes
+        // through untouched: no address can be hiding inside it.
+        match std::str::from_utf8(buf) {
+            Ok(text) => self.0.write_all(scrub_ips(text).as_bytes())?,
+            Err(_) => self.0.write_all(buf)?,
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 /// SDK `log` records are bridged into tracing (the `tracing-log` feature), so the LiveKit SDK's
 /// own warnings and errors reach the file too.
 ///
@@ -91,7 +161,10 @@ pub fn init(app: &str, log_dir: Option<&Path>, console: bool) -> LogGuard {
     let filter = || EnvFilter::try_from_env(ENV_VAR).unwrap_or_else(|_| EnvFilter::new("info"));
 
     let file_layer = fmt::layer()
-        .with_writer(file_writer)
+        .with_writer({
+            let w = file_writer;
+            move || ScrubWriter(w.clone())
+        })
         .with_ansi(false)
         .with_target(true)
         .with_thread_names(true)
@@ -100,7 +173,7 @@ pub fn init(app: &str, log_dir: Option<&Path>, console: bool) -> LogGuard {
 
     let console_layer = console.then(|| {
         fmt::layer()
-            .with_writer(std::io::stderr)
+            .with_writer(|| ScrubWriter(std::io::stderr()))
             .with_target(false)
             .compact()
             .with_filter(filter())
@@ -157,4 +230,26 @@ fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     // +1 so the first call never reads as "0 = never fired".
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_address_survives_a_log_line() {
+        assert_eq!(scrub_ips("connecting to http://203.0.113.5:7890/api"), "connecting to http://[ip]/api");
+        assert_eq!(scrub_ips("peer 10.0.0.2 joined"), "peer [ip] joined");
+        assert_eq!(scrub_ips("candidate [2001:db8::1]:443"), "candidate [ip]:443");
+        assert_eq!(scrub_ips("v6 fe80::1 link"), "v6 [ip] link");
+        assert_eq!(scrub_ips("ws://kumacord.akuma-labs.duckdns.org/ws"), "ws://kumacord.akuma-labs.duckdns.org/ws");
+    }
+
+    #[test]
+    fn versions_times_and_paths_stay_readable() {
+        assert_eq!(scrub_ips("version 1.6.2"), "version 1.6.2");
+        assert_eq!(scrub_ips("at 2026-11-22T12:34:56.789Z"), "at 2026-11-22T12:34:56.789Z");
+        assert_eq!(scrub_ips("target vox::log::init"), "target vox::log::init");
+        assert_eq!(scrub_ips("porta 7890 aberta"), "porta 7890 aberta");
+    }
 }

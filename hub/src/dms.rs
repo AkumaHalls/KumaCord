@@ -461,6 +461,9 @@ async fn react(
     let Json(req) = body?;
     let conv = conversation_of(&s, me.id, id).await?;
     let emoji = crate::chat::check_request(&s, me.id, &req)?;
+    if !crate::emoji::exists(&s, &emoji).await? {
+        return Err(crate::emoji::unknown());
+    }
     let (a, b) = (me.id, conv.peer_of(me.id));
     if s.db.call(move |c| blocked_between(c, a, b)).await? {
         return Err(blocked_err());

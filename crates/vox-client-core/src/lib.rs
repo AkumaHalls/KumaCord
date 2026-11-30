@@ -10,6 +10,7 @@
 //! - [`token`]: local LiveKit token minting for direct (hub-less) testing.
 
 pub mod audio;
+pub mod crypto;
 pub mod golive;
 pub mod hub;
 pub mod images;
@@ -23,3 +24,12 @@ pub use golive::{ShareOptions, ShareSource};
 pub use hub::{HubClient, HubEvent, HubSender};
 pub use audio::{AlertKind, GateConfig, GateMode, MicTest, MicTestConfig, NoiseControl, NoiseLevel, UiPlayer, UserAudio, VoiceEffect, VoiceFxConfig, VoiceGate};
 pub use voice::{JoinError, JoinReport, JoinStep, VoiceConfig, VoiceEvent, VoiceSession, WatchLimit, MAX_WATCHED};
+
+/// rustls 0.23 will not choose between its two compiled-in providers by itself: LiveKit's own
+/// reqwest brings AWS-LC, while the hub, the event WebSocket and the E2EE module use ring. The
+/// stack standardizes on ring (the hub already does), so every process that speaks TLS — the app,
+/// the CLI, the hub — installs this provider once, before the first connection. Calling it twice
+/// is harmless: the second call finds a provider already installed and leaves it alone.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

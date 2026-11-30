@@ -21,7 +21,7 @@ use crate::livekit_token;
 use crate::state::AppState;
 use crate::util::{now_ms, random_hex, sha256_hex};
 use crate::voice_guard::VoiceGuard;
-use crate::{admin, avatar, banner, db, owner, profile, sounds, ws};
+use crate::{admin, avatar, banner, db, e2ee, emoji, owner, profile, sounds, ws};
 
 pub fn router(state: AppState) -> Router {
     let limits = std::sync::Arc::new(state.tuning.limits.clone());
@@ -49,6 +49,20 @@ pub fn router(state: AppState) -> Router {
 .route("/api/admin/custom-roles", get(admin::custom_roles).post(admin::create_custom_role))
 .route("/api/admin/custom-roles/{id}", post(admin::update_custom_role).delete(admin::delete_custom_role))
 .route("/api/admin/users/{id}/custom-roles", post(admin::set_user_custom_roles))
+.route("/api/admin/everyone-permissions", post(admin::set_everyone_permissions))
+// custom emojis (v1.2)
+.route("/api/emojis", get(emoji::list).post(emoji::upload).layer(DefaultBodyLimit::max(emoji::EMOJI_MAX_UPLOAD_BYTES + 4096)))
+.route("/api/emojis/{id}", get(emoji::image).delete(emoji::delete))
+.route("/api/emojis/{id}/rename", post(emoji::rename))
+// end-to-end encryption key directory (v1.9)
+.route("/api/e2ee", get(e2ee::status))
+.route("/api/e2ee/me", put(e2ee::put_key))
+.route("/api/e2ee/users/{id}", get(e2ee::user_key))
+.route("/api/e2ee/share", get(e2ee::my_share).delete(e2ee::forget_my_share))
+.route("/api/e2ee/share/{id}", put(e2ee::put_share))
+.route("/api/e2ee/enable", put(e2ee::enable))
+.route("/api/e2ee/pending", get(e2ee::pending))
+.route("/api/e2ee/keys", get(e2ee::keys))
         .route("/api/admin/users/{id}/reset-password", post(admin::reset_password))
         .route("/api/admin/audit", get(admin::audit_log))
         // "quem hospeda vira dono"
@@ -120,6 +134,7 @@ pub fn router(state: AppState) -> Router {
 
 // ---------- errors ----------
 
+#[derive(Debug)]
 pub struct ApiErr(pub StatusCode, pub String);
 
 impl ApiErr {
@@ -147,7 +162,7 @@ impl From<JsonRejection> for ApiErr {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiErr>;
+pub type ApiResult<T> = Result<Json<T>, ApiErr>;
 
 async fn log_request(req: Request, next: Next) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_owned());
@@ -439,7 +454,7 @@ pub const MESSAGE_MAX_BODY: usize = 64 * 1024;
 /// app gets a clear answer (bad image, quota...) instead of a WebSocket error line.
 async fn post_message(
     State(s): State<AppState>,
-    AuthUser(user): AuthUser,
+    Authed { user, .. }: Authed,
     Path(id): Path<ChannelId>,
     body: Result<Json<SendMessageRequest>, JsonRejection>,
 ) -> ApiResult<Message> {
@@ -447,6 +462,15 @@ async fn post_message(
     if !matches!(s.channel_for(user.id, id), Some(c) if c.kind == ChannelKind::Text) {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "unknown text channel"));
     }
+    // v1.3: the role matrix, enforced here (it used to be UI-only).
+    let rules = s.access.rules();
+    if !rules.may(user.id, id, vox_proto::perm::SEND_MESSAGES) {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_SEND_MESSAGES));
+    }
+    if !req.attachments.is_empty() && !rules.may(user.id, id, vox_proto::perm::ATTACH) {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_ATTACH));
+    }
+    drop(rules);
     let caption = req.content.trim().to_string();
     let n = caption.chars().count();
     if (n == 0 && req.attachments.is_empty()) || n > crate::ws::MAX_CONTENT_CHARS {
@@ -460,7 +484,7 @@ async fn post_message(
     }
     let (author, owner) = (s.current_user(&user), s.owner());
     let ids = req.attachments.clone();
-    let draft = crate::chat::Draft { mentions: req.mentions, reply_to: req.reply_to, reply_mention: req.reply_mention, access: Some(s.access.rules()) };
+    let draft = crate::chat::Draft { mentions: req.mentions, reply_to: req.reply_to, reply_mention: req.reply_mention, mention_everyone: req.mention_everyone, access: Some(s.access.rules()) };
     let message = s
         .db
         .call(move |c| db::insert_message_with(c, *id, &author, &caption, &ids, &draft, &owner))
@@ -475,7 +499,7 @@ async fn post_message(
 /// `voice_guard.rs` remove a session with a token from before they lost access).
 async fn voice_join(
     State(s): State<AppState>,
-    AuthUser(user): AuthUser,
+    Authed { user, .. }: Authed,
     Path(id): Path<ChannelId>,
     headers: header::HeaderMap,
 ) -> ApiResult<VoiceJoinResponse> {
@@ -484,11 +508,18 @@ async fn voice_join(
         Some(c) if c.kind != ChannelKind::Voice => return Err(ApiErr::new(StatusCode::BAD_REQUEST, "not a voice channel")),
         _ => {}
     }
+    // v1.3: joining is `CONNECT`; what the person may publish is decided by `SPEAK`, `VIDEO` and
+    // `STREAM` and baked into the token, so LiveKit itself refuses the track.
+    let rules = s.access.rules();
+    let bits = rules.perms(user.id);
+    if bits & vox_proto::perm::CONNECT == 0 {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_CONNECT));
+    }
     let room = format!("voice-{id}");
     let lk = &s.cfg.livekit;
     // A server-muted member (item 12) gets a token that does not allow the microphone at all.
     let server_muted = s.is_server_muted(user.id);
-    let token = livekit_token::join_token_with(&lk.api_key, &lk.api_secret, &room, &user.id.to_string(), &user.username, now_ms() / 1000, server_muted);
+    let token = livekit_token::join_token_masked(&lk.api_key, &lk.api_secret, &room, &user.id.to_string(), &user.username, now_ms() / 1000, bits, server_muted);
     VoiceGuard::issued(&s, user.id).await;
     let livekit_url = livekit_url(&headers, &s.cfg);
     tracing::info!(user = %user.username, room, url = %livekit_url, server_muted, "voice join");

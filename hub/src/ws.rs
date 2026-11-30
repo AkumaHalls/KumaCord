@@ -295,7 +295,7 @@ async fn handle(s: &AppState, user: &User, ev: ClientEvent) -> Option<ServerEven
             None
         }
         ClientEvent::PlaySound { sound_id } => crate::sounds::play(s, user, sound_id).await,
-        ClientEvent::SendMessage { channel_id, content, mentions, reply_to, reply_mention } => {
+        ClientEvent::SendMessage { channel_id, content, mentions, reply_to, reply_mention, mention_everyone } => {
             let content = content.trim();
             if content.is_empty() || content.chars().count() > MAX_CONTENT_CHARS {
                 return Some(err("message must be 1-4000 characters"));
@@ -310,9 +310,13 @@ async fn handle(s: &AppState, user: &User, ev: ClientEvent) -> Option<ServerEven
             if !s.allow_message(user.id) {
                 return Some(err("rate limited: slow down"));
             }
+            // v1.3: the role matrix, enforced (it used to be UI-only).
+            if !s.access.rules().may(user.id, channel_id, vox_proto::perm::SEND_MESSAGES) {
+                return Some(err(vox_proto::ERR_NO_SEND_MESSAGES));
+            }
             // The author as everybody sees them now (a role may have changed since connecting).
             let (u, text, owner) = (s.current_user(user), content.to_string(), s.owner());
-            let draft = crate::chat::Draft { mentions, reply_to, reply_mention, access: Some(s.access.rules()) };
+            let draft = crate::chat::Draft { mentions, reply_to, reply_mention, mention_everyone, access: Some(s.access.rules()) };
             match s.db.call(move |c| db::insert_message_with(c, *channel_id, &u, &text, &[], &draft, &owner)).await {
                 Ok(Ok(message)) => {
                     s.send_channel(channel_id, &ServerEvent::MessageCreated { message });

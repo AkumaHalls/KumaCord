@@ -389,7 +389,7 @@ async fn a_member_without_access_gets_nothing_of_a_private_channel() {
     let _: OkResponse = env.ok(&owner, &format!("/api/messages/{}/reactions", m1.id), json!({ "emoji": "👍", "add": true })).await;
     let m2 = env.say(&owner, t.id, "@todos segredo dois", &[], Some(m1.id)).await;
     assert!(m2.mention_everyone);
-    wa.send(&ClientEvent::SendMessage { channel_id: t.id, content: "segredo tres".into(), mentions: vec![bia.user.id], reply_to: None, reply_mention: false }).await;
+    wa.send(&ClientEvent::SendMessage { channel_id: t.id, content: "segredo tres".into(), mentions: vec![bia.user.id], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     let ServerEvent::MessageCreated { message: m3 } = wa.wait_for("segredo tres", |e| matches!(e, ServerEvent::MessageCreated { message } if message.content == "segredo tres")).await else { unreachable!() };
     assert!(m3.mentions.is_empty(), "the WebSocket path drops her too");
     let _: OkResponse = env.ok(&ana, &format!("/api/messages/{}/delete", m3.id), json!({})).await;
@@ -410,7 +410,7 @@ async fn a_member_without_access_gets_nothing_of_a_private_channel() {
     assert_eq!(env.post(&bia, &format!("/api/messages/{}/reactions", m1.id), json!({ "emoji": "👍", "add": true })).await.status(), nf);
     assert_eq!(env.post(&bia, &format!("/api/messages/{}/delete", m1.id), json!({})).await.status(), nf);
     assert_eq!(env.voice_token(&bia, v.id).await, nf, "no LiveKit token");
-    wb.send(&ClientEvent::SendMessage { channel_id: t.id, content: "invasao".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    wb.send(&ClientEvent::SendMessage { channel_id: t.id, content: "invasao".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     wb.wait_for("refused", |e| matches!(e, ServerEvent::Error { error } if error == "unknown text channel")).await;
     wb.voice(Some(v.id)).await;
     wb.wait_for("refused", |e| matches!(e, ServerEvent::Error { error } if error == "unknown voice channel")).await;

@@ -29,7 +29,6 @@ const BANNER_H: f32 = 72.0;
 const AVATAR_R: f32 = 34.0;
 /// Default minutes of inactivity before "Ausente" (0 = never).
 pub const DEFAULT_IDLE_AWAY_MINUTES: u32 = 10;
-pub const OFFLINE_COLOR: Color32 = theme::DESLIGADO;
 
 /// The accent colours offered next to the picker.
 const SWATCHES: [[u8; 3]; 10] = [
@@ -94,7 +93,7 @@ pub fn presence_hint(p: Presence) -> &'static str {
     match p {
         Presence::Online => "As pessoas veem você online.",
         Presence::Away => "As pessoas veem que você está ausente.",
-        Presence::Dnd => "Sons de alerta e avisos de mensagens diretas ficam em silêncio neste computador.",
+        Presence::Dnd => "Notificações e sons de mensagens ficam em silêncio neste computador. Os sons das suas próprias ações na voz continuam.",
         Presence::Invisible => "As pessoas veem você offline, mas tudo continua funcionando.",
     }
 }
@@ -106,7 +105,7 @@ pub fn presence_color(p: Presence) -> Color32 {
         // of its own, not a quieter version of online. 6.43:1 over `PAREDE`.
         Presence::Away => Color32::from_rgb(0xFA, 0xA8, 0x1A),
         Presence::Dnd => RED,
-        Presence::Invisible => OFFLINE_COLOR,
+        Presence::Invisible => theme::DESLIGADO(),
     }
 }
 
@@ -897,8 +896,8 @@ impl App {
         let mut menu_at: Option<Pos2> = None;
         let mut clear = ModClearProfileRequest::default();
         let frame = egui::Frame::new()
-            .fill(theme::PAREDE)
-            .stroke(egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO))
+            .fill(theme::PAREDE())
+            .stroke(egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO()))
             .corner_radius(theme::radius::POPUP)
             .shadow(ctx.global_style().visuals.popup_shadow);
         let shown = egui::Window::new("profile_popout")
@@ -921,16 +920,16 @@ impl App {
                 if crate::avatars::draw_banner(&mut self.avatars.banners.store, &painter, ui.ctx(), banner, &user) {
                     // The card's rounded top corners, back over the picture (a square of the card's
                     // own colour with the right corner rounded: the picture keeps its square edge).
-                    let corner = |min: Pos2, which: egui::CornerRadius| painter.rect_filled(egui::Rect::from_min_size(min, Vec2::splat(r as f32)), which, theme::PAREDE);
+                    let corner = |min: Pos2, which: egui::CornerRadius| painter.rect_filled(egui::Rect::from_min_size(min, Vec2::splat(r as f32)), which, theme::PAREDE());
                     corner(banner.left_top(), egui::CornerRadius { nw: r, ne: 0, sw: 0, se: 0 });
                     corner(banner.right_top() - Vec2::new(r as f32, 0.0), egui::CornerRadius { nw: 0, ne: r, sw: 0, se: 0 });
                 }
                 let center = Pos2::new(banner.left() + 18.0 + AVATAR_R, banner.bottom());
-                ui.painter().circle_filled(center, AVATAR_R + 5.0, theme::PAREDE);
+                ui.painter().circle_filled(center, AVATAR_R + 5.0, theme::PAREDE());
                 crate::avatars::draw_avatar(&mut self.avatars.store, ui.painter(), ui.ctx(), center, AVATAR_R, &user, Surface::Popout);
                 let dot = center + Vec2::new(AVATAR_R * 0.72, AVATAR_R * 0.72);
-                let dot_color = if online { presence_color(presence) } else { OFFLINE_COLOR };
-                ui.painter().circle_filled(dot, 10.0, theme::PAREDE);
+                let dot_color = if online { presence_color(presence) } else { theme::DESLIGADO() };
+                ui.painter().circle_filled(dot, 10.0, theme::PAREDE());
                 ui.painter().circle_filled(dot, 7.0, dot_color);
                 // "⋯" on the banner: the same menu as a right click anywhere else.
                 let more_rect = egui::Rect::from_min_size(Pos2::new(banner.right() - 38.0, banner.top() + 8.0), Vec2::splat(30.0));
@@ -940,7 +939,7 @@ impl App {
                 if !more.hovered() {
                     // Readable over any banner colour.
                     ui.painter().rect_filled(more.rect, theme::radius::ROW, theme::ETIQUETA);
-                    ui.painter().text(more.rect.center(), egui::Align2::CENTER_CENTER, ph::DOTS_THREE, theme::body(18.0), theme::GIZ);
+                    ui.painter().text(more.rect.center(), egui::Align2::CENTER_CENTER, ph::DOTS_THREE, theme::body(18.0), theme::GIZ());
                 }
                 if more.clicked() {
                     menu_at = Some(more.rect.left_bottom());
@@ -951,10 +950,14 @@ impl App {
                     // Name, badge, username.
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(crate::roles::role_name(user.shown_name(), role, Some(theme::GIZ)).font(theme::display(19.0)));
+                        let name = crate::roles::role_color(role)
+                            .or_else(|| crate::roles::custom_color(&user, &self.roles.custom))
+                            .map(|c| RichText::new(user.shown_name()).color(c))
+                            .unwrap_or_else(|| crate::roles::role_name(user.shown_name(), role, Some(theme::GIZ())));
+                        ui.label(name.font(theme::display(19.0)));
                         crate::roles::role_badge(ui, role);
                     });
-                    ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(13.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(13.0)).color(theme::NEVOA()));
                     // v1.1: the badge row, Discord-style — up to ROW_MAX images plus a "+N",
                     // each with its name and story on hover. Empty rows draw nothing.
                     if user.flags != 0 {
@@ -971,13 +974,13 @@ impl App {
                             (true, true, Presence::Invisible) => "Invisível (só você sabe)".to_string(),
                             (true, _, p) => presence_label(p).to_string(),
                         };
-                        ui.label(RichText::new(text).font(theme::body(12.5)).color(theme::NEVOA));
+                        ui.label(RichText::new(text).font(theme::body(12.5)).color(theme::NEVOA()));
                     });
                     if let Some(s) = &status {
                         ui.add_space(2.0);
-                        egui::Frame::new().fill(theme::MOVEL).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                        egui::Frame::new().fill(theme::MOVEL()).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(status_line(s)).color(theme::TEXTO)).wrap());
+                            ui.add(egui::Label::new(RichText::new(status_line(s)).color(theme::TEXTO())).wrap());
                         });
                     }
                     // v1.2: "Jogando X", the game's own line under the status (Discord puts the
@@ -986,7 +989,7 @@ impl App {
                         let line = activity_line(a);
                         if !line.is_empty() {
                             ui.add_space(2.0);
-                            egui::Frame::new().fill(theme::MOVEL).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                            egui::Frame::new().fill(theme::MOVEL()).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 // v1.6: the game's own tile left of the two lines, as on Discord.
                                 ui.horizontal(|ui| {
@@ -995,10 +998,10 @@ impl App {
                                     crate::game_icons::tile(ui.ctx(), &ui.painter_at(r), &mut self.game_icons, &mut self.emoji_textures, &a.name, r);
                                     ui.vertical(|ui| {
                                         // One line, "…" when the game's name does not fit; hover shows it whole.
-                                        ui.add(egui::Label::new(RichText::new(line.clone()).color(theme::TEXTO)).truncate().selectable(false))
+                                        ui.add(egui::Label::new(RichText::new(line.clone()).color(theme::TEXTO())).truncate().selectable(false))
                                             .on_hover_text(line);
                                         if let Some(el) = activity_elapsed(a, now) {
-                                            ui.label(RichText::new(el).font(theme::body(11.5)).color(theme::NEVOA));
+                                            ui.label(RichText::new(el).font(theme::body(11.5)).color(theme::NEVOA()));
                                         }
                                     });
                                 });
@@ -1007,16 +1010,16 @@ impl App {
                     }
                     ui.add_space(space::M);
                     // The inner card: about, role, member since.
-                    egui::Frame::new().fill(theme::NOITE).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                    egui::Frame::new().fill(theme::NOITE()).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 4.0;
                         let heading = |ui: &mut egui::Ui, t: &str| {
-                            ui.label(RichText::new(t).font(theme::semibold(12.0)).color(theme::NEVOA));
+                            ui.label(RichText::new(t).font(theme::semibold(12.0)).color(theme::NEVOA()));
                         };
                         if loading {
                             ui_kit::hint(ui, "Carregando perfil...");
                         } else if failed {
-                            ui.label(RichText::new("Não foi possível carregar o perfil.").font(theme::body(12.5)).color(theme::AVISO));
+                            ui.label(RichText::new("Não foi possível carregar o perfil.").font(theme::body(12.5)).color(theme::AVISO()));
                         }
                         if let Some(p) = &cached {
                             if !p.bio.is_empty() {
@@ -1033,16 +1036,16 @@ impl App {
                             heading(ui, "Cargo");
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                let color = crate::roles::role_color(role).unwrap_or(theme::NEVOA);
+                                let color = crate::roles::role_color(role).unwrap_or(theme::NEVOA());
                                 let icon = crate::roles::role_icon(role).map(|i| format!("{i}  ")).unwrap_or_default();
-                                ui_kit::pill(ui, &format!("{icon}{}", crate::roles::role_label(role)), theme::MOVEL, color);
+                                ui_kit::pill(ui, &format!("{icon}{}", crate::roles::role_label(role)), theme::MOVEL(), color);
                                 // v1.1: os cargos criados no servidor (role_ids). Antes o perfil
                                 // só mostrava o cargo do sistema, então um membro com cargos
                                 // customizados aparecia igual a um sem nenhum.
                                 for rid in &user.role_ids {
                                     let Some(cr) = self.roles.custom.iter().find(|c| c.id == *rid) else { continue };
-                                    let colour = Color32::from_hex(cr.color.get(1..).unwrap_or("5865F2")).unwrap_or(theme::NEVOA);
-                                    ui_kit::pill(ui, &cr.name, theme::MOVEL, colour);
+                                    let colour = Color32::from_hex(&cr.color).unwrap_or(theme::NEVOA());
+                                    ui_kit::pill(ui, &cr.name, theme::MOVEL(), colour);
                                 }
                             });
                             ui.add_space(space::S);
@@ -1050,7 +1053,7 @@ impl App {
                         if let Some(p) = cached.as_ref().filter(|p| p.member_since_ms > 0) {
                             heading(ui, "Membro desde");
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format_date_pt(p.member_since_ms, offset)).font(theme::body(13.0)).color(theme::TEXTO));
+                                ui.label(RichText::new(format_date_pt(p.member_since_ms, offset)).font(theme::body(13.0)).color(theme::TEXTO()));
                                 // v1.1: the tenure tier beside the date — with a golden glow
                                 // while this session has not seen this tier on them yet.
                                 if let Some(tier) = crate::badges::tenure_tier(user.flags) {
@@ -1113,7 +1116,7 @@ impl App {
                             let (has_bio, has_status, has_name) = (!p.bio.is_empty(), status.is_some(), user.display_name.is_some());
                             if has_bio || has_status || has_name {
                                 ui.add_space(space::M);
-                                ui.label(RichText::new("Moderação").font(theme::semibold(12.0)).color(theme::NEVOA));
+                                ui.label(RichText::new("Moderação").font(theme::semibold(12.0)).color(theme::NEVOA()));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                                     let b = |ui: &mut egui::Ui, text: &str| ui_kit::button_sized(ui, Kind::Ghost, ui_kit::Size::Small, Some(ph::TRASH), text).clicked();
@@ -1178,7 +1181,7 @@ impl App {
         ui.add_space(space::S);
         let slider = ui
             .horizontal(|ui| {
-                ui.label(RichText::new(ph::SPEAKER_HIGH).font(theme::body(16.0)).color(theme::NEVOA));
+                ui.label(RichText::new(ph::SPEAKER_HIGH).font(theme::body(16.0)).color(theme::NEVOA()));
                 ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(100.0);
                 ui.add(egui::Slider::new(&mut pref.volume_pct, 0..=200).suffix("%"))
             })
@@ -1228,7 +1231,7 @@ impl App {
                             .margin(egui::Margin::symmetric(10, 7))
                             .hint_text("conte algo sobre você (links funcionam)"),
                     );
-                    ui.label(RichText::new(format!("{}/{BIO_MAX}", f.bio.chars().count())).font(theme::body(12.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(format!("{}/{BIO_MAX}", f.bio.chars().count())).font(theme::body(12.0)).color(theme::NEVOA()));
                 });
             });
             forms::row(ui, "Cor do perfil", |ui| {
@@ -1242,7 +1245,7 @@ impl App {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                         ui.painter().rect_filled(r, theme::radius::TAG, Color32::from_rgb(s[0], s[1], s[2]));
                         if f.accent == Some(s) {
-                            ui.painter().rect_stroke(r.expand(1.5), theme::radius::TAG, egui::Stroke::new(2.0, theme::GIZ), egui::StrokeKind::Outside);
+                            ui.painter().rect_stroke(r.expand(1.5), theme::radius::TAG, egui::Stroke::new(2.0, theme::GIZ()), egui::StrokeKind::Outside);
                         }
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             f.accent = Some(s);
@@ -1259,7 +1262,7 @@ impl App {
             save = ui.add_enabled_ui(dirty && !busy, |ui| ui_kit::button(ui, Kind::Primary, None, label)).inner.clicked();
             see = ui_kit::button(ui, Kind::Secondary, Some(ph::USER), "Ver meu cartão").clicked();
             if dirty && !busy {
-                ui.label(RichText::new("há mudanças não salvas").font(theme::body(12.5)).color(theme::AVISO));
+                ui.label(RichText::new("há mudanças não salvas").font(theme::body(12.5)).color(theme::AVISO()));
             }
         });
         if let Some((ok, text)) = &self.profile.form.msg {
@@ -1372,11 +1375,11 @@ fn presence_chip(ui: &mut egui::Ui, selected: bool, p: Presence) -> egui::Respon
     let (rect, resp) = ui.allocate_exact_size(s, Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, fg, line) = if selected {
-            (theme::MOVEL, theme::GIZ, theme::GIZ)
+            (theme::MOVEL(), theme::GIZ(), theme::GIZ())
         } else if resp.hovered() {
-            (theme::ROW_HOVER, theme::GIZ, theme::RISCO)
+            (theme::ROW_HOVER(), theme::GIZ(), theme::RISCO())
         } else {
-            (Color32::TRANSPARENT, theme::NEVOA, theme::RISCO)
+            (Color32::TRANSPARENT, theme::NEVOA(), theme::RISCO())
         };
         let painter = ui.painter();
         painter.rect(rect, theme::radius::PILL, fill, egui::Stroke::new(theme::stroke::HAIRLINE, line), egui::StrokeKind::Inside);
@@ -1447,15 +1450,15 @@ mod tests {
     fn every_presence_dot_is_visible_on_both_surfaces() {
         for p in [Presence::Online, Presence::Away, Presence::Dnd, Presence::Invisible] {
             let c = presence_color(p);
-            assert!(ratio(c, theme::PAREDE) >= 3.0, "{p:?} on PAREDE: {:.2}", ratio(c, theme::PAREDE));
-            assert!(ratio(c, theme::NOITE) >= 3.0, "{p:?} on NOITE: {:.2}", ratio(c, theme::NOITE));
+            assert!(ratio(c, theme::PAREDE()) >= 3.0, "{p:?} on PAREDE: {:.2}", ratio(c, theme::PAREDE()));
+            assert!(ratio(c, theme::NOITE()) >= 3.0, "{p:?} on NOITE: {:.2}", ratio(c, theme::NOITE()));
         }
     }
 
     /// "Ausente" is amber of its own, not the grey of secondary text: it has to read as a presence.
     #[test]
     fn away_is_a_colour_of_its_own() {
-        assert_ne!(presence_color(Presence::Away), theme::NEVOA, "away was indistinguishable from secondary text");
+        assert_ne!(presence_color(Presence::Away), theme::NEVOA(), "away was indistinguishable from secondary text");
         assert_ne!(presence_color(Presence::Away), presence_color(Presence::Invisible));
         assert_ne!(presence_color(Presence::Away), presence_color(Presence::Online));
         assert_eq!(presence_color(Presence::Away), Color32::from_rgb(0xFA, 0xA8, 0x1A));

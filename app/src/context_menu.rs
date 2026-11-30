@@ -656,14 +656,18 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add(egui::Label::new(crate::roles::role_name(user.shown_name(), role, Some(theme::GIZ)).font(theme::semibold(14.0))).truncate().selectable(false));
+                    let name = crate::roles::role_color(role)
+                        .or_else(|| crate::roles::custom_color(user, &self.roles.custom))
+                        .map(|c| RichText::new(user.shown_name()).color(c))
+                        .unwrap_or_else(|| crate::roles::role_name(user.shown_name(), role, Some(theme::GIZ())));
+                    ui.add(egui::Label::new(name.font(theme::semibold(14.0))).truncate().selectable(false));
                     crate::roles::role_badge(ui, role);
                     if f.me {
-                        ui.label(RichText::new("(você)").font(theme::body(12.0)).color(theme::NEVOA));
+                        ui.label(RichText::new("(você)").font(theme::body(12.0)).color(theme::NEVOA()));
                     }
                 });
                 if user.has_display_name() {
-                    ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(12.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(format!("@{}", user.username)).font(theme::body(12.0)).color(theme::NEVOA()));
                 }
             });
         });
@@ -766,7 +770,7 @@ impl App {
         ui.add_space(space::S);
         ui.horizontal(|ui| {
             ui.add_space(space::M);
-            ui.label(RichText::new(format!("{icon}  {text}")).font(theme::body(12.5)).color(theme::NEVOA));
+            ui.label(RichText::new(format!("{icon}  {text}")).font(theme::body(12.5)).color(theme::NEVOA()));
         });
         ui.horizontal(|ui| {
             ui.add_space(space::M);
@@ -1112,11 +1116,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::M;
             ui.add_space(space::S);
-            ui.add(egui::Label::new(RichText::new(icon).font(theme::body(theme::size::ICON)).color(theme::NEVOA)));
+            ui.add(egui::Label::new(RichText::new(icon).font(theme::body(theme::size::ICON)).color(theme::NEVOA())));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(egui::Label::new(RichText::new(name).font(theme::semibold(14.0)).color(theme::GIZ)).truncate().selectable(false));
-                ui.label(RichText::new(sub).font(theme::body(12.0)).color(theme::NEVOA));
+                ui.add(egui::Label::new(RichText::new(name).font(theme::semibold(14.0)).color(theme::GIZ())).truncate().selectable(false));
+                ui.label(RichText::new(sub).font(theme::body(12.0)).color(theme::NEVOA()));
             });
         });
     }

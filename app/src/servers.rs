@@ -48,7 +48,7 @@ pub const PING_EVERY: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(4);
 const LIST_W: f32 = 420.0;
 const ROW_H: f32 = 60.0;
-const OFFLINE_GRAY: Color32 = crate::theme::DESLIGADO;
+
 
 // ---------------------------------------------------------------- data
 
@@ -130,10 +130,10 @@ pub fn server_key(url: &str, username: &str) -> String {
     format!("{}|{}", normalize_url(url).to_ascii_lowercase(), username.trim().to_ascii_lowercase())
 }
 
-/// `http://203.0.113.5:7890` -> `203.0.113.5:7890`.
+/// `http://203.0.113.5:7890` -> `servidor:7890` (v1.9: a bare IP is never shown; the home server
+/// is its name). See [`crate::brand::show_address`].
 fn shown_address(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.trim_end_matches('/').to_string()
+    crate::brand::show_address(url, true)
 }
 
 impl SavedServer {
@@ -1018,14 +1018,14 @@ impl App {
         let joining_here = self.servers.joining == Some(e.id) && (self.form.busy || (e.hosted.is_some() && self.host.hosting()));
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(LIST_W, ROW_H), Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let theme_fill = if resp.hovered() || joining_here { crate::theme::MOVEL } else { Color32::TRANSPARENT };
+        let theme_fill = if resp.hovered() || joining_here { crate::theme::MOVEL() } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(rect, crate::theme::radius::BUTTON, theme_fill);
         // The badge: the name's first letter on a rounded square (hubs have no icon of their own).
         let title = e.title();
         let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0 + 20.0, rect.center().y), egui::vec2(40.0, 40.0));
         ui.painter().rect_filled(badge, crate::theme::radius::CARD, badge_color(&title));
         let initial = title.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
-        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, initial, crate::theme::display(18.0), crate::theme::NOITE);
+        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, initial, crate::theme::display(18.0), crate::theme::AVATAR_TINTA);
 
         let inner = egui::Rect::from_min_max(egui::pos2(rect.left() + 62.0, rect.top() + 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
@@ -1033,14 +1033,14 @@ impl App {
         let more = crate::ui_kit::icon_button(&mut child, crate::theme::ph::DOTS_THREE, "Mais opções (o mesmo menu do botão direito)", crate::ui_kit::IconState::Normal);
         egui::Popup::menu(&more).frame(crate::ui_kit::popup_frame(child.style())).show(|ui| Self::server_menu(ui, e, i, n, act));
         if joining_here {
-            child.label(RichText::new("Conectando...").font(crate::theme::body(12.0)).color(crate::theme::NEVOA));
+            child.label(RichText::new("Conectando...").font(crate::theme::body(12.0)).color(crate::theme::NEVOA()));
             child.spinner();
         }
         let (color, text, hover) = match self.servers.pinger.online.get(&e.id) {
             Some(true) => (GREEN, "online", "O servidor respondeu agora há pouco."),
-            Some(false) if e.hosted.is_some() => (OFFLINE_GRAY, "desligado", "Seu servidor está desligado: clique para ligá-lo e entrar."),
-            Some(false) => (OFFLINE_GRAY, "offline", "O servidor não respondeu (desligado, ou fora do alcance desta rede)."),
-            None => (OFFLINE_GRAY.gamma_multiply(0.5), "...", "Verificando..."),
+            Some(false) if e.hosted.is_some() => (crate::theme::DESLIGADO(), "desligado", "Seu servidor está desligado: clique para ligá-lo e entrar."),
+            Some(false) => (crate::theme::DESLIGADO(), "offline", "O servidor não respondeu (desligado, ou fora do alcance desta rede)."),
+            None => (crate::theme::DESLIGADO().gamma_multiply(0.5), "...", "Verificando..."),
         };
         let (dot, _) = child.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
         child.painter().circle_filled(dot.center(), 4.5, color);
@@ -1048,7 +1048,7 @@ impl App {
         child.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(egui::Label::new(RichText::new(&title).font(crate::theme::semibold(14.5)).color(crate::theme::GIZ)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(&title).font(crate::theme::semibold(14.5)).color(crate::theme::GIZ())).truncate().selectable(false));
             let mut sub = Vec::new();
             if !e.nickname.trim().is_empty() {
                 sub.push(if e.server_name.trim().is_empty() { shown_address(&e.url) } else { e.server_name.clone() });
@@ -1061,7 +1061,7 @@ impl App {
             if e.hosted.is_some() {
                 sub.push("seu servidor".into());
             }
-            ui.add(egui::Label::new(RichText::new(sub.join(" · ")).font(crate::theme::body(12.0)).color(crate::theme::NEVOA)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(sub.join(" · ")).font(crate::theme::body(12.0)).color(crate::theme::NEVOA())).truncate().selectable(false));
         });
         let hover = format!("{}\nClique para entrar · botão direito: mais opções", shown_address(&e.url));
         let resp = resp.on_hover_text(hover);
@@ -1502,7 +1502,7 @@ mod tests {
         s.rename_server(a, "");
         assert_eq!(s.server_entry(a).unwrap().title(), "Gate");
         let bare = SavedServer { url: "http://192.0.2.9:7890".into(), ..Default::default() };
-        assert_eq!(bare.title(), "192.0.2.9:7890");
+        assert_eq!(bare.title(), "servidor:7890", "a bare IP never reaches the list");
     }
 
     #[test]

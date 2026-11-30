@@ -23,7 +23,112 @@ pub const APP_NAME: &str = "KumaCord";
 /// The one server this client ever connects to (the brand's own hub). An invite typed into the
 /// connect form carries only its token: whatever addresses the code embeds, the client goes to
 /// this URL and this URL only (`app.rs::connect`, `host.rs::connect_invite`).
-pub const HOME_URL: &str = "http://147.15.124.229:7890";
+///
+/// v1.9: a name, never the machine's address. The address used to be written out here, and it
+/// showed up in the connect form, in the saved entries, in the server settings and in the logs.
+pub const HOME_URL: &str = "https://kumacord.akuma-labs.duckdns.org";
+
+/// The host the home server used to be saved under. Saved entries, the last server and the keys
+/// of remembered devices that still point here are moved to [`HOME_URL`] when the app loads.
+pub const LEGACY_HOME: &str = "147.15.124.229";
+
+/// The home server's own host name (the one in [`HOME_URL`]).
+pub const HOME_HOST: &str = "kumacord.akuma-labs.duckdns.org";
+
+/// `host` is the home server, under any of the names it has had.
+pub fn is_home_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(HOME_HOST) || host.eq_ignore_ascii_case(LEGACY_HOME)
+}
+
+/// The address the home server used to be saved under (any scheme or port).
+pub fn is_legacy_home(url: &str) -> bool {
+    host_of(url).is_some_and(|h| h.eq_ignore_ascii_case(LEGACY_HOME))
+}
+
+/// The home server's name for an address that still carries the old IP (`None` for anything else).
+pub fn canonical_url(url: &str) -> Option<&'static str> {
+    is_legacy_home(url).then_some(HOME_URL)
+}
+
+/// The host of a URL, without the scheme, the port or the path.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next()?;
+    if let Some(r) = authority.strip_prefix('[') {
+        return r.split_once(']').map(|(h, _)| h);
+    }
+    match authority.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        Some((h, _)) => Some(h),
+        None => Some(authority),
+    }
+}
+
+/// How the interface shows an address (v1.9): the home server by its name, a host name as typed,
+/// and a bare IP never — just what it is (`este computador`, `rede local`, `servidor`), with the
+/// port when `with_port`. Nothing on screen carries the machine's address anymore.
+pub fn show_address(url: &str, with_port: bool) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        match r.split_once(']') {
+            Some((h, after)) => (h, after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok())),
+            None => (r, None),
+        }
+    } else if authority.matches(':').count() > 1 {
+        // A bare IPv6 address (no brackets, no port).
+        (authority, None)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()),
+            _ => (authority, None),
+        }
+    };
+    let (base, keep_port) = if is_home_host(host) {
+        (HOME_HOST.to_string(), false)
+    } else if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        let base = if v4.is_loopback() {
+            "este computador"
+        } else if v4.is_private() || v4.is_link_local() {
+            "rede local"
+        } else {
+            "servidor"
+        };
+        (base.to_string(), true)
+    } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        (if v6.is_loopback() { "este computador" } else { "servidor" }.to_string(), true)
+    } else {
+        (host.to_string(), true)
+    };
+    match (with_port, keep_port, port) {
+        (true, true, Some(p)) => format!("{base}:{p}"),
+        _ => base,
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn the_old_address_is_recognised_and_shown_as_a_name() {
+        assert!(is_legacy_home("http://147.15.124.229:7890"));
+        assert!(is_legacy_home("147.15.124.229"));
+        assert_eq!(canonical_url("http://147.15.124.229:7890"), Some(HOME_URL));
+        assert_eq!(canonical_url("http://192.0.2.9:7890"), None);
+        assert_eq!(show_address("http://147.15.124.229:7890", true), HOME_HOST);
+        assert_eq!(show_address(HOME_URL, true), HOME_HOST);
+    }
+
+    #[test]
+    fn no_bare_ip_ever_reaches_the_interface() {
+        assert_eq!(show_address("http://192.0.2.9:7890", true), "servidor:7890");
+        assert_eq!(show_address("http://192.0.2.9", false), "servidor");
+        assert_eq!(show_address("http://192.168.0.10:7890", true), "rede local:7890");
+        assert_eq!(show_address("http://127.0.0.1:7997", true), "este computador:7997");
+        assert_eq!(show_address("http://[2001:db8::1]:7890", true), "servidor:7890");
+        assert_eq!(show_address("http://casa.duckdns.org:7890", true), "casa.duckdns.org:7890");
+    }
+}
 
 /// The logo at each size it was drawn at (transparent background).
 const LOGO_PNGS: [(u32, &[u8]); 8] = [
@@ -76,7 +181,7 @@ fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 /// Paint the logo, `side` points wide, centred in `rect`: on a quiet circle a little bigger than
 /// itself (its dark art would otherwise melt into the night background).
 pub fn paint_logo(painter: &egui::Painter, ctx: &egui::Context, center: Pos2, side: f32) {
-    painter.circle_filled(center, side / 2.0 + side * 0.07, theme::RISCO);
+    painter.circle_filled(center, side / 2.0 + side * 0.07, theme::RISCO());
     if let Some(t) = logo_texture(ctx) {
         let rect = Rect::from_center_size(center, Vec2::splat(side));
         painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -98,7 +203,7 @@ pub fn wordmark(ui: &mut egui::Ui, logo_side: f32, text_size: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = logo_side * 0.3;
         logo(ui, logo_side);
-        ui.label(RichText::new(APP_NAME).font(theme::display(text_size)).color(theme::GIZ));
+        ui.label(RichText::new(APP_NAME).font(theme::display(text_size)).color(theme::GIZ()));
     });
 }
 
@@ -109,12 +214,12 @@ pub fn signature(ui: &mut egui::Ui, size: f32, color: Color32) {
 
 /// [`signature`] along the bottom of `area` (the home screen's left panel).
 pub fn signature_footer(ui: &mut egui::Ui, area: Rect, size: f32) {
-    let line = ui.painter().layout_no_wrap(APP_NAME.to_string(), theme::body(size), theme::NEVOA);
+    let line = ui.painter().layout_no_wrap(APP_NAME.to_string(), theme::body(size), theme::NEVOA());
     let h = line.size().y + 2.0;
     let rect = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - h), area.max);
     // (A child that takes no room in `ui`: the rest of the panel lays out from the top as before.)
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    signature(&mut ui, size, theme::NEVOA);
+    signature(&mut ui, size, theme::NEVOA());
 }
 
 // ---------------------------------------------------------------- Windows icons
@@ -181,11 +286,10 @@ mod tests {
     #[test]
     fn the_app_points_at_one_well_formed_home() {
         assert_eq!(APP_NAME, "KumaCord");
-        assert!(HOME_URL.starts_with("http://"), "the hub speaks plain http");
-        let host_port = HOME_URL.trim_start_matches("http://");
-        let (host, port) = host_port.rsplit_once(':').expect("host:port");
-        assert!(!host.is_empty());
-        assert_eq!(port.parse::<u16>().unwrap(), 7890);
+        assert_eq!(HOME_URL, "https://kumacord.akuma-labs.duckdns.org");
+        assert_eq!(HOME_URL.trim_start_matches("https://"), HOME_HOST, "the home is its name, with no path");
+        assert!(HOME_HOST.parse::<std::net::IpAddr>().is_err(), "the home is a name, never an address");
+        assert_eq!(show_address(HOME_URL, true), HOME_HOST, "the home address is shown by name only");
     }
 
     /// The icon assets that ship with the binaries must be structurally valid: the .icns per the

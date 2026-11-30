@@ -33,7 +33,7 @@
 | Reações | ✅ | — | v1.0 + picker novo (1.0.5) |
 | Anexos (imagens/arquivos) | ✅ | — | Com compressão própria |
 | **Emoji picker colorido + categorias + frecency** | ✅ | — | 1.0.5 (Twemoji, 271) |
-| **Emojis do servidor** (custom, a galera usa o que você subiu) | ❌ | M | Upload no admin + substituição no texto |
+| **Emojis do servidor** (custom, a galera usa o que você subiu) | ✅ | — | v1.8: upload/rename/delete no admin, PNG 128×128, `:nome:` no texto e nas reações, aba "Servidor" no picker |
 | **GIFs no chat** (busca embutida) | ❌ | M | Proxy no hub (key opcional) + aba no picker |
 | Stickers | ❌ | M | Packs do servidor |
 | Threads (ramos de conversa) | ❌ | G | Avaliar se a comunidade pede |
@@ -70,15 +70,16 @@
 | **Banner de perfil** (imagem/GIF atrás do card) | ✅ | — | v1.6: `banner.rs` (tabela `banner_blobs`), caixa 600x240, mesma bifurcação de animação |
 | Efeitos/nomeplate (os cosméticos animados) | ❌ | G | Pós-GIF, se rolar |
 
-## 6. Cargos e permissões 🔨 EM ANDAMENTO (S4)
+## 6. Cargos e permissões ✅ (S4 fechado na v1.8)
 
 | Feature | Status | Esforço | Nota |
 |---|---|---|---|
-| Cargos fixos (Membro/Moderador/Admin/Dono) | ✅ | — | Matriz no proto |
-| **Cargos custom com cor, ordem e permissões** | 🔨 | M | Protocolo pronto; hub + editor na fila AGORA |
-| Nome colorido pelo cargo mais alto (chat/lista/card) | 🔨 | P | Junto do S4 |
-| Pílulas de cargos no card do perfil | 🔨 | P | Junto do S4 |
-| Overwrites por canal (herdado do S4) | ❌ | G | Depois do S4 base |
+| Cargos fixos (Membro/Moderador/Admin/Dono) | ✅ | — | Matriz no proto, aplicada pelo hub |
+| **Cargos custom com cor, ordem e permissões** | ✅ | — | v1.8: CRUD no hub (hierarquia por `position`) + editor no app |
+| **`@everyone` editável (a base do servidor)** | ✅ | — | v1.8: máscara aditiva; limpar um bit vale para todos |
+| Nome colorido pelo cargo mais alto (chat/lista/card) | ✅ | — | v1.8: chat, membros, painel de voz, card e menu |
+| Pílulas de cargos no card do perfil | ✅ | — | Fixo + todos os custom |
+| Overwrites por canal (herdado do S4) | ❌ | G | Único item restante da seção |
 
 ## 7. Moderação
 
@@ -119,7 +120,7 @@
 
 ## Ordem proposta (pelos seus pedidos + impacto)
 
-1. 🔨 **S4 cargos com permissões** (em andamento — protocolo pronto)
+1. ✅ **S4 cargos com permissões** (fechado na v1.8; falta só overwrite por canal)
 2. ❌ **Editar mensagem** + **fixar** (P, dos mais sentidos no dia a dia)
 3. ❌ **Remover conversa DM** (P — o gap que você sentiu hoje)
 4. ❌ **Kick** + **timeout** (P, completam a moderação)
@@ -316,4 +317,203 @@ abaixo dos defaults. O lado do app (`app/**`) e o fan-out do broadcast não fora
 
 **Verificação:** hub 164 + 12 + 6 + 7 + 3 + 6 + 11 + 13 + 11 + 4 testes, 0 falhas;
 `vox-proto` 77 passed, `cargo doc` sem links quebrados.
+
+## 12. Sessão 2026-11-19 — cargos e emojis com paridade FUNCIONAL
+
+O feedback que abriu a sessão: "tem várias funções implantadas mas nada funciona como deveria
+igual ao Discord". O diagnóstico confirmou: a matriz de permissões existia **só na UI**; o hub
+não checava bit nenhum, então limpar uma permissão não mudava nada de verdade. Emojis do
+servidor não existiam de ponta a ponta e a reação com `:nome:` era recusada com `400`.
+
+### 12.1 Modelo (o mesmo do Discord, sem deny)
+
+1. A escada fixa continua acima de tudo: `Member < Moderator < Admin < Owner`; Owner/Admin já
+   têm `GRANTABLE` inteiro e um cargo custom nunca tira poder deles.
+2. `@everyone` é a **base editável**: todo mundo começa com ela.
+3. Cargos custom só **somam** bits (`allow`), na ordem de `position` (empate pelo id).
+   `ADMINISTRATOR` implica todos os bits.
+4. Não há deny por cargo: tirar um poder de alguém = limpar o bit no `@everyone` e devolvê-lo
+   aos cargos que devem ter. É o modelo aditivo do Discord reduzido ao que o nosso editor
+   expõe; overwrite por canal fica para depois.
+
+### 12.2 Onde o hub passou a mandar (e antes não mandava)
+
+| Caminho | Bit | Resposta |
+|---|---|---|
+| `POST /api/channels/{id}/messages` | `SEND_MESSAGES` (+`ATTACH` com anexo) | `403 ERR_NO_SEND_MESSAGES` / `ERR_NO_ATTACH` |
+| `ClientEvent::SendMessage` (WebSocket) | `SEND_MESSAGES` | `ServerEvent::Error` com o mesmo código |
+| `POST /api/messages/{id}/reactions` e o de DM | `REACT` | `403 ERR_NO_REACT` |
+| `POST /api/attachments` | `ATTACH` | `403 ERR_NO_ATTACH` |
+| `POST /api/voice/{id}/join` | `CONNECT` | `403 ERR_NO_CONNECT` |
+| Token LiveKit | `SPEAK` / `VIDEO` / `STREAM` | `canPublish` + `canPublishSources` mascarados |
+| `remove_avatar` / `remove_banner` / `clear_profile` | `MUTE_MEMBERS` (moderação) | `403` |
+
+O app espelha a mesma máscara (`my_mask`/`i_allow`) para não oferecer o que o hub vai negar:
+composer somente-leitura, anexo escondido, reação desabilitada, entrada muda sem `SPEAK`,
+câmera bloqueada sem `VIDEO`. O `403` continua sendo a autoridade.
+
+### 12.3 Emojis do servidor
+
+- **Upload** (`POST /api/emojis?name=...`, exige `CREATE_EMOJIS | MANAGE_EMOJIS` na v1.3; só
+  `MANAGE_EMOJIS` na v1.2): a imagem é decodificada sob
+  os mesmos limites de imagem não confiável dos avatares, cortada no centro e re-codificada
+  como PNG **128×128** — nada do arquivo original sobrevive (sem EXIF, sem SVG, sem animação
+  nesta versão).
+- **Listagem** (`GET /api/emojis`, todos), **imagem** (`GET /api/emojis/{id}`, cacheável para
+  sempre porque o id nunca é reutilizado), **rename** e **delete** (também `MANAGE_EMOJIS`).
+- **Broadcast**: toda mudança vira `EmojisChanged` com a lista nova; o `Ready` já carrega a
+  lista e o app baixa só as imagens que faltam (`Ev::EmojiImages`).
+- **Uso**: `:nome:` no texto vira o PNG no chat (token desconhecido continua literal, sem
+  quadrado em branco) e `:nome:` é aceito como reação — o hub confere que o emoji existe antes
+  de gravar, então nunca fica um token morto.
+- **Picker**: a aba "Servidor" aparece no seletor do chat e no de reação; a busca mistura
+  catálogo e emojis do servidor.
+
+### 12.4 Correções de percurso
+
+- `clean_reaction_emoji` rejeitava qualquer ASCII (`e.is_ascii() → None`), o que matava
+  `:nome:`. Entrou `clean_custom_emoji_token` (2–32 minúsculas/dígitos/`_`, normalizado) e a
+  checagem `emoji::exists` no hub; DM também valida.
+- O teste `the_permission_matrix_covers_every_grantable_bit` ainda esperava 21 bits; agora 22
+  com `MANAGE_EMOJIS` (24 na v1.3, com `CREATE_EMOJIS` e `MENTION_EVERYONE`).
+- Cor do cargo mais alto: `custom_color` (posição, empate por id) usada no chat, na lista de
+  membros, no painel de voz, no card e no menu; `Color32::from_hex` aceita `#rrggbb`.
+
+### 12.5 Verificação
+
+- `hub/tests/parity.rs` (novo, hub real em porta efêmera, sem LiveKit):
+  1. `everyone_base_and_custom_roles_drive_chat_and_voice` — baseline, `403` por HTTP e por
+     WebSocket, cargo que devolve `SEND_MESSAGES`, `REACT`, `ATTACH`, `CONNECT`, JWT sem
+     `canPublish`, cargo que devolve `SPEAK` (só `["microphone"]`), membro recusado no
+     `@everyone`.
+  2. `custom_emojis_upload_list_use_react_rename_delete` — membro `403`, upload do dono,
+     imagem efetiva 128×128, nome duplicado `409`, nome inválido `400`, `:party:` no texto e na
+     reação, `:nope:` `400`, rename, delete e `EmojisChanged`.
+  3. `deleting_a_role_revokes_its_powers_at_once` — depois do delete, a requisição seguinte já
+     volta a `403` (sem reinício nem outra edição de cargo).
+  4. `nobody_hands_out_powers_they_do_not_have` — `MANAGE_ROLES` delegado permite gerenciar
+     cargos, mas não conceder `ADMINISTRATOR` (nem a si mesmo, nem ao `@everyone`); um cargo
+     só com bits que o autor tem continua atribuível.
+- `cargo test -p voxhub-server`: 170 lib + integrações verdes (a falha
+  `owner::a_login_from_a_non_loopback_address_does_not_claim` é de ambiente e reproduz igual no
+  HEAD `ba455dd`).
+- `cargo test -p voxhub-app`: 362; `cargo test -p vox-proto`: 78.
+
+### 12.6 Achados da auditoria de segurança (corrigidos)
+
+1. **Revogação atrasada**: `delete_custom_role` apagava do banco e transmitia a lista nova,
+   mas não chamava `access::reload_roles`; a máscara em memória (`Rules.custom`) continuava
+   concedendo os bits do cargo excluído — inclusive `VIEW_CHANNEL` em canais privados — até o
+   próximo evento de cargo ou reinício. Agora o delete recarrega e chama `enforce` (quem perdeu
+   acesso sai da sala privada, inclusive no LiveKit).
+2. **Escalada por atribuição**: `set_user_custom_roles` checava a hierarquia de posição mas não
+   o conteúdo do cargo. Quem tivesse `MANAGE_ROLES` sem `ADMINISTRATOR` (bit delegado pelo
+   `@everyone`, por exemplo) podia se atribuir um cargo existente que carrega `ADMINISTRATOR`.
+   A atribuição agora soma o `allow` dos cargos pedidos e exige que caiba na máscara de quem
+   concede — a mesma regra que criar/editar já aplicavam.
+3. **União de cargos com `SUM` (carry entre bits)**: `custom_allow`/`custom_allow_all` somavam
+   os `allow` dos cargos. Dois cargos com o mesmo bit viravam o bit seguinte — dois
+   `SEND_MESSAGES` (bit 1) somavam 2 e concediam o bit 2, um poder que ninguém deu, e ainda
+   furavam o teto de quem atribui. As duas consultas agora fazem OR em Rust (SQLite não tem
+   agregado de OR), com teste de regressão em `db::tests`.
+4. **Admin fixo preso pela posição de um cargo custom**: o teto de hierarquia usava a maior
+   `position` mesmo para Admin/Dono. Como a escada fixa fica acima de todo cargo custom, Admin
+   e Dono não têm teto; só quem não é Admin é limitado pelo próprio cargo mais alto.
+5. **Delegado sem cargo custom sem teto nenhum**: quem recebia `MANAGE_ROLES` pelo `@everyone`
+   (ou por um cargo) e não tinha cargo próprio caía no `None` do teto, que significava "sem
+   limite" — podia editar e apagar qualquer cargo, inclusive um que carrega `ADMINISTRATOR`, e
+   atribuí-lo a si. `hierarchy_ceiling` agora devolve `Some(i64::MIN)` nesse caso (nada está
+   abaixo de quem só tem `@everyone`, como no Discord), o Admin/Dono seguem fora da escala, e a
+   atribuição de cargos ganhou a mesma checagem de escalão fixo das outras ações sobre pessoas
+   (não se mexe nos cargos de um staff superior). O app espelha o mesmo teto: sem cargo não
+   aparece "Criar cargo", e editar/apagar só aparece para posições abaixo da própria.
+
+Os itens 2–5 têm teste de regressão no `parity.rs` (o 3 também em `db::tests`, o 5 em
+`roles::tests`). Fora isso, a superfície nova
+foi revisada: upload de emoji sob os mesmos limites de imagem não confiável dos avatares
+(semáforo de decode compartilhado), nome normalizado e único, rotas de imagem/listagem
+autenticadas, todas as consultas parametrizadas, e nenhuma permissão nova concedida por padrão.
+
+### 12.7 Fora do escopo (registrado)
+
+- Overwrite de permissão **por canal** (o único item que falta da seção 6).
+- Emoji animado (GIF/WebP): o protocolo já tem `animated`, mas esta versão guarda PNG estático.
+- Reação com emoji custom em DM: o hub valida contra a lista do servidor; um DM entre pessoas
+  de servidores diferentes ainda não tem lista própria.
+- Auditoria de segurança da superfície nova: ver 12.6 (dois achados corrigidos, com teste de
+  regressão no `parity.rs`).
+
+## 13. Sessão 2026-11-19 (2) — engenharia reversa do cliente e fechamento da v1.3
+
+A cobrança: a paridade tinha de sair do cliente Discord instalado, não da memória. Foi feito.
+
+### 13.1 De onde veio a evidência
+
+- O `_app.asar` do Discord **não** contém o renderer (é o splash). O renderer real está no cache
+  do Chromium: `%APPDATA%\discord\Cache\Cache_Data\f_00029a`, um chunk JS minificado com
+  cabeçalho HTTP na frente.
+- Ferramentas em `scratch/`: `asar.js` (lê o asar), `cache-scan.js` (varre o cache atrás de um
+  módulo), `cache-window.js` (recorta uma janela de bytes), `find.js` (busca com contexto).
+- Artefatos: `perm-table.txt` (tabela de permissões e o `Object.freeze` do cliente),
+  `permstore.txt` (`PermissionStore`, `can`, `computePermissions`, `getHighestRole`,
+  `isRoleHigher`, `canManageUser`), `compute-perms.txt`, `mod136722.txt`, `mod488926.txt`.
+
+### 13.2 O que o cliente diz (e o que foi adotado)
+
+1. **Bits reais**: `VIEW_CHANNEL=1<<10`, `SEND_MESSAGES=1<<11`, `MENTION_EVERYONE=1<<17`,
+   `MANAGE_ROLES=1<<28`, `MANAGE_GUILD_EXPRESSIONS=1<<30`, `CREATE_GUILD_EXPRESSIONS=1<<43`,
+   `ADMINISTRATOR=1<<3`. O hub mantém a numeração própria já gravada no SQLite (bits 0–21) e
+   anexa os novos em 22/23 (`CREATE_EMOJIS`, `MENTION_EVERYONE`) — a semântica é a do Discord,
+   sem renumerar máscara existente.
+2. **`@everyone` padrão**: o default do Discord inclui `MENTION_EVERYONE` e **não** inclui
+   `CREATE_GUILD_EXPRESSIONS` (esta é dada a cargos de staff). Por isso `DEFAULT_EVERYONE` leva
+   `MENTION_EVERYONE` e não leva `CREATE_EMOJIS`; o upload é liberado por cargo.
+3. **Cargos**: o shape do Discord tem `hoist`, `mentionable`, `color`, `position` e
+   `unicode_emoji` (ícone de cargo como imagem é outro campo, `icon`, e ficou de fora). Os três
+   primeiros entraram em `CustomRole`/`CustomRoleRequest`, com `#[serde(default)]` para não
+   quebrar hub/app antigos.
+4. **Hierarquia**: `ADMINISTRATOR` implica todos os bits, mas **não** fura hierarquia —
+   `isRoleHigher`/`canManageUser` continuam valendo. É o que o hub já fazia; confirmado, não
+   alterado.
+5. **Composição**: `PermissionStore.computePermissions` = `@everyone` OR cargos, com
+   `ADMINISTRATOR` elevando. O nosso `perms::compose` é o mesmo cálculo (sem deny por canal,
+   que segue fora do escopo).
+
+### 13.3 O que a v1.3 liga de verdade
+
+| Peça | Antes | Agora |
+|---|---|---|
+| `@todos` | `can_moderate()` (escada fixa) | bit `MENTION_EVERYONE` (default do `@everyone`, removível; cargo devolve) |
+| Menção de cargo | não existia | `@NomeDoCargo` no texto expande para os membros do cargo; exige `mentionable` ou `MANAGE_ROLES` |
+| Upload de emoji | só `MANAGE_EMOJIS` | `CREATE_EMOJIS \| MANAGE_EMOJIS`; rename/delete seguem exigindo `MANAGE_EMOJIS` |
+| Editor de cargo | nome/cor/ordem/bits | + `hoist`, `mentionable`, emoji unicode |
+| Lista de membros | lista plana | agrupada por cargo com `hoist`, com o emoji do cargo |
+| Lista `@` do chat | pessoas + `@todos` | + seção "Cargos" com a cor do cargo, e o cargo entra como texto (o hub expande) |
+| Chips do chat | pessoas e `@todos` | + `Chip::Role`, pintado na cor do cargo |
+
+O hub é a autoridade: o app só não oferece o que o `403` negaria.
+
+### 13.4 Omissões intencionais (documentadas, não esquecidas)
+
+- `CREATE_INSTANT_INVITE`, `CHANGE_NICKNAME`, `USE_EXTERNAL_EMOJIS`, `USE_EXTERNAL_STICKERS`,
+  `EMBED_LINKS`: o hub não tem a capacidade correspondente (convites são do host, não há
+  apelido por servidor, não há gate de link/emoji externo). Criar o bit sem gate seria botão
+  morto — exatamente o que a sessão foi corrigir.
+- Ícone de cargo como imagem (`icon`): só o emoji unicode entrou.
+- Overwrite por canal, emoji animado e reação custom em DM: seguem na seção 12.7.
+- `MANAGE_GUILD_EXPRESSIONS` e `CREATE_GUILD_EXPRESSIONS` não foram copiados como bits
+  separados de 64 posições: `MANAGE_EMOJIS`/`CREATE_EMOJIS` são os nossos equivalentes.
+
+### 13.5 Verificação desta rodada
+
+- `hub/tests/parity.rs` ganhou:
+  5. `creating_an_emoji_is_its_own_bit_managing_is_not` — membro sem o bit `403`, cargo só com
+     `CREATE_EMOJIS` libera o upload, rename/delete continuam `403`.
+  6. `mention_everyone_and_role_mentions_follow_the_bits` — `@todos` negado sem o bit e aceito
+     com ele; `@cargo` mentionable notifica os membros uma vez; cargo não mentionable cala para
+     membro e funciona para quem tem `MANAGE_ROLES`.
+- `cargo test -p vox-proto`: 78. `cargo test -p voxhub-server --lib`: 170 (+4 ignorados).
+  `--test parity`: 6. `cargo test -p voxhub-app --bins`: 361.
+- A matriz do editor passou a exigir 24 linhas (21 bits antigos + `ADMINISTRATOR` +
+  `CREATE_EMOJIS` + `MENTION_EVERYONE`).
 

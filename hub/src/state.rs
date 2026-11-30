@@ -116,6 +116,10 @@ struct Inner {
     /// v1.1: the channel categories (Discord-style collapsible sections), carried in every
     /// `Ready` and kept in sync with the database.
     categories: Vec<vox_proto::ChannelCategory>,
+    /// v1.2: the editable `@everyone` base permissions, carried in every `Ready`.
+    everyone_allow: u64,
+    /// v1.2: the server's custom emojis, carried in every `Ready`.
+    emojis: Vec<vox_proto::CustomEmoji>,
     /// Users a moderator server-muted (mirrors the database).
     server_muted: HashSet<UserId>,
     /// Presence and custom status of everybody connected (an invisible person is in here too:
@@ -172,7 +176,11 @@ impl Shared {
         shutdown: watch::Receiver<bool>,
     ) -> AppState {
         let (tx, _) = broadcast::channel(256);
-        let inner = Inner { server_muted: server_muted.into_iter().collect(), ..Default::default() };
+        let inner = Inner {
+            server_muted: server_muted.into_iter().collect(),
+            everyone_allow: vox_proto::perm::DEFAULT_EVERYONE,
+            ..Default::default()
+        };
         let ownership = crate::owner::OwnerState::new(&cfg.owner);
         let access = access::Access::default();
         access.set_channels(&channels);
@@ -255,6 +263,16 @@ impl Shared {
     /// changed (then every connection works out its view again).
     pub fn set_roles(&self, roles: HashMap<UserId, vox_proto::Role>) -> bool {
         let changed = self.access.set_roles(roles);
+        if changed {
+            let _ = self.tx.send(Out::Access);
+        }
+        changed
+    }
+
+    /// v1.2: new `@everyone` base and custom grants for the in-memory access rules
+    /// (`access::reload_roles`). Returns whether the effective view changed.
+    pub fn set_perms(&self, everyone: u64, custom: HashMap<UserId, u64>) -> bool {
+        let changed = self.access.set_perms(everyone, custom);
         if changed {
             let _ = self.tx.send(Out::Access);
         }
@@ -350,6 +368,33 @@ impl Shared {
         self.broadcast(&ServerEvent::CategoriesChanged { categories });
     }
 
+    /// v1.2: the editable `@everyone` base permissions.
+    pub fn everyone_allow(&self) -> u64 {
+        self.lock().everyone_allow
+    }
+
+    /// v1.2: replace the base permissions and tell everybody (the hub enforces them from the
+    /// database; `access::reload_roles` refreshes the in-memory view).
+    pub fn set_everyone_allow(&self, everyone_allow: u64) {
+        let mut g = self.lock();
+        g.everyone_allow = everyone_allow;
+        drop(g);
+        self.broadcast(&ServerEvent::EveryonePermissionsChanged { everyone_allow });
+    }
+
+    /// v1.2: the server's custom emojis, as `Ready` carries them.
+    pub fn emojis(&self) -> Vec<vox_proto::CustomEmoji> {
+        self.lock().emojis.clone()
+    }
+
+    /// v1.2: replace the whole list (the endpoints call this after any change) and tell everybody.
+    pub fn set_emojis(&self, emojis: Vec<vox_proto::CustomEmoji>) {
+        let mut g = self.lock();
+        g.emojis = emojis.clone();
+        drop(g);
+        self.broadcast(&ServerEvent::EmojisChanged { emojis });
+    }
+
     /// used by their first connection. An invisible person is not announced and not listed for
     /// anybody else; every other person whose state is not plain "online, no status" is told to
     /// this connection right after `Ready` (as `PresenceChanged`, to this person's connections).
@@ -394,6 +439,8 @@ impl Shared {
             server_id: Some(self.server_id.clone()),
             custom_roles: Some(g.custom_roles.clone()),
             categories: Some(g.categories.clone()),
+            everyone_allow: Some(g.everyone_allow),
+            emojis: Some(g.emojis.clone()),
             // 2026-11-11: everything beyond v1.1 is in (activity, channel extras, the unified
             // reorder). An older client ignores the field and keeps the v1.1 behaviour; a newer
             // client on an older hub sees it absent and hides what the hub cannot do.

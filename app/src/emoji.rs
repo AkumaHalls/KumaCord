@@ -399,10 +399,15 @@ pub fn track(uses: &mut Vec<Use>, ch: &str, now_ms: u64) {
 
 // ---------------------------------------------------------------- textures + picker
 
-/// The decoded emoji textures of a session (one per emoji, tiny).
+/// The decoded emoji textures of a session: the built-in catalog and (v1.2) the server's own
+/// custom emojis, keyed by id and resolvable by their `:name:` token.
 #[derive(Default)]
 pub struct Textures {
     map: HashMap<&'static str, egui::TextureHandle>,
+    custom: Vec<vox_proto::CustomEmoji>,
+    custom_tex: HashMap<i64, egui::TextureHandle>,
+    /// The downloaded PNG of each custom emoji, decoded on first use (no `Context` outside UI).
+    custom_png: HashMap<i64, Vec<u8>>,
 }
 
 impl Textures {
@@ -419,24 +424,103 @@ impl Textures {
         self.map.insert(ch, handle);
         self.map.get(ch).map(|t| t.id())
     }
+
+    /// The server's custom emojis, as `Ready` / `EmojisChanged` carried them.
+    pub fn custom(&self) -> &[vox_proto::CustomEmoji] {
+        &self.custom
+    }
+
+    /// Replaces the list (a reconnect or an `EmojisChanged`), dropping the textures whose
+    /// emoji is gone.
+    pub fn set_custom(&mut self, list: Vec<vox_proto::CustomEmoji>) {
+        self.custom = list;
+        self.custom_tex.retain(|id, _| self.custom.iter().any(|e| e.id == *id));
+        self.custom_png.retain(|id, _| self.custom.iter().any(|e| e.id == *id));
+    }
+
+    /// Stores one downloaded custom emoji (`Ev::EmojiImages`). A damaged body is dropped on decode.
+    pub fn insert_custom(&mut self, id: i64, png: &[u8]) {
+        if self.custom.iter().any(|e| e.id == id) {
+            self.custom_png.insert(id, png.to_vec());
+        }
+    }
+
+    /// Whether a custom emoji's PNG is already here (downloaded, decoded or not).
+    pub fn has_custom_png(&self, id: i64) -> bool {
+        self.custom_png.contains_key(&id)
+    }
+
+    /// A custom texture by id, decoded the first time it is drawn.
+    pub fn custom_id(&mut self, ctx: &egui::Context, id: i64) -> Option<egui::TextureId> {
+        if let Some(t) = self.custom_tex.get(&id) {
+            return Some(t.id());
+        }
+        let name = self.custom.iter().find(|e| e.id == id)?.name.clone();
+        let png = self.custom_png.get(&id)?;
+        let img = vox_client_core::images::decode(png).ok()?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let handle = ctx.load_texture(format!("emoji/custom/{id}/{name}"), color, egui::TextureOptions::LINEAR);
+        self.custom_tex.insert(id, handle);
+        self.custom_tex.get(&id).map(|t| t.id())
+    }
+
+    /// A custom texture by name (accepts `:name:` or `name`).
+    pub fn custom_named(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureId> {
+        let name = name.trim_matches(':');
+        let id = self.custom.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.id;
+        self.custom_id(ctx, id)
+    }
 }
 
-/// A run of a message: either plain text, a link, or one emoji drawn from its art.
+/// A run of a message: plain text, a link or one emoji drawn from its art — the built-in
+/// catalog or (v1.2) the server's `:name:`.
 enum Run<'a> {
     Text(&'a str),
     Emoji(&'static EmojiDef),
+    Custom(&'a str),
 }
 
-/// Split `text` into the runs `rich_text` draws. Emoji are matched by their own text, longest
-/// first, so a multi-codepoint emoji ("❤️") is never split into a bare heart plus a stray
-/// variation selector. Everything else stays text and keeps its own colour.
-fn runs(text: &str) -> Vec<Run<'_>> {
-    let bytes = text.as_bytes();
-    let mut out: Vec<Run<'_>> = Vec::new();
+/// `:name:` at the start of `rest`, if it is one of the server's emojis. Returns the name and
+/// the token's length. A token that is not a known emoji stays literal text.
+fn custom_token<'a>(rest: &'a str, custom: &[vox_proto::CustomEmoji]) -> Option<(&'a str, usize)> {
+    let mut it = rest.char_indices();
+    if it.next()?.1 != ':' {
+        return None;
+    }
+    for (i, c) in it {
+        if c == ':' {
+            let name = &rest[1..i];
+            let ok = (2..=32).contains(&name.len()) && custom.iter().any(|e| e.name == name);
+            return ok.then_some((name, i + 1));
+        }
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') || i > 33 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Split `text` into the runs `rich_line` draws. Custom emojis are matched first (`:name:`,
+/// checked against the server's list), then the catalog's own texts, longest first, so a
+/// multi-codepoint emoji ("❤️") is never split into a bare heart plus a stray variation
+/// selector. Everything else stays text and keeps its own colour.
+fn runs<'a>(text: &'a str, custom: &[vox_proto::CustomEmoji]) -> Vec<Run<'a>> {
+    let mut out: Vec<Run<'a>> = Vec::new();
     let mut start = 0;
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
+        if let Some((name, len)) = custom_token(rest, custom) {
+            if start < i {
+                out.push(Run::Text(&text[start..i]));
+            }
+            out.push(Run::Custom(name));
+            i += len;
+            start = i;
+            continue;
+        }
         // The catalog's texts are short and the matches are rare: a scan is cheaper than a
         // trie here, and this only runs on the message rows on screen.
         if let Some(def) = CATALOG.iter().find(|d| rest.starts_with(d.ch)) {
@@ -450,7 +534,6 @@ fn runs(text: &str) -> Vec<Run<'_>> {
         }
         // Advance by one whole char (never into the middle of a codepoint).
         i += rest.chars().next().map_or(1, char::len_utf8);
-        let _ = bytes;
     }
     if start < text.len() {
         out.push(Run::Text(&text[start..]));
@@ -463,11 +546,23 @@ fn runs(text: &str) -> Vec<Run<'_>> {
 /// laid out as their own widgets in a wrapped row — which is also why they keep their colour.
 pub const INLINE_SIZE: f32 = 20.0;
 
-/// Draw one line of a message with its emoji in full colour. `links` handles the clickable
-/// parts; this only decides, per run, whether it is text (a label, which keeps `format`) or an
-/// emoji (its art, which is the whole point: the font's glyph is the grey one).
+fn draw_tex(ui: &mut egui::Ui, r: egui::Rect, tex: Option<egui::TextureId>) {
+    if let Some(tex) = tex {
+        ui.painter().image(tex, r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+    }
+}
+
+/// A custom emoji drawn in a square of its own (the "Emojis" tab's list) — 128×128 art scaled
+/// down, with no frame around it.
+pub fn draw_custom_preview(ui: &mut egui::Ui, r: egui::Rect, tex: Option<egui::TextureId>) {
+    draw_tex(ui, r, tex);
+}
+
+/// Draw one line of a message with its emoji in full colour. `label` handles the text parts;
+/// this only decides, per run, whether it is text (a label, which keeps `format`) or an emoji
+/// (its art, which is the whole point: the font's glyph is the grey one).
 pub fn rich_line<F: FnMut(&mut egui::Ui, &str)>(ui: &mut egui::Ui, textures: &mut Textures, line: &str, mut label: F) {
-    for run in runs(line) {
+    for run in runs(line, &textures.custom).into_iter().collect::<Vec<_>>() {
         match run {
             Run::Text(t) => {
                 for seg in crate::links::segments(t) {
@@ -483,21 +578,32 @@ pub fn rich_line<F: FnMut(&mut egui::Ui, &str)>(ui: &mut egui::Ui, textures: &mu
             }
             Run::Emoji(d) => {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(INLINE_SIZE, INLINE_SIZE), egui::Sense::hover());
-                if let Some(tex) = textures.get(ui.ctx(), d.ch) {
-                    ui.painter().image(tex, r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
-                }
+                draw_tex(ui, r, textures.get(ui.ctx(), d.ch));
                 resp.on_hover_text(d.name);
+            }
+            Run::Custom(name) => {
+                // Not downloaded yet (or gone): the token stays readable instead of a blank square.
+                match textures.custom_named(ui.ctx(), name) {
+                    Some(tex) => {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(INLINE_SIZE, INLINE_SIZE), egui::Sense::hover());
+                        draw_tex(ui, r, Some(tex));
+                        resp.on_hover_text(format!(":{name}:"));
+                    }
+                    None => label(ui, &format!(":{name}:")),
+                }
             }
         }
     }
 }
 
-/// The picker's memory: the search and the last category (Discord remembers the last
-/// tab too). Each surface that opens it (the chat's 🙂, "Reagir") manages its own popup.
+/// The picker's memory: the search, the last category and (v1.2) whether the server tab is
+/// open. Each surface that opens it (the chat's 🙂, "Reagir") manages its own popup.
 #[derive(Default)]
 pub struct Picker {
     pub search: String,
     pub cat: Option<Cat>,
+    /// The "Servidor" tab (the custom emojis), when the server has any.
+    pub server: bool,
 }
 
 impl Picker {
@@ -509,7 +615,7 @@ impl Picker {
         textures: &mut Textures,
         uses: &mut Vec<Use>,
         now_ms: u64,
-    ) -> Option<&'static str> {
+    ) -> Option<String> {
         let mut picked = None;
         // `Popup::menu` defaults to `CloseOnClick`: ANY click while the popup was open last
         // frame closes it — including clicks on the category tabs and the search field INSIDE
@@ -533,46 +639,71 @@ impl Picker {
         picked
     }
 
-    /// The picker content itself: search, the category strip, and the grid (recentes
-    /// when idle, the category or the search when picked). Returns the chosen emoji.
-    pub fn content(&mut self, ui: &mut egui::Ui, textures: &mut Textures, uses: &mut Vec<Use>, now_ms: u64) -> Option<&'static str> {
+    /// The picker content itself: search, the category strip (plus "Servidor"), and the grid
+    /// (recentes when idle, the category, the server's emojis or the search). Returns the
+    /// chosen emoji: its text, or the `:name:` token of a custom one.
+    pub fn content(&mut self, ui: &mut egui::Ui, textures: &mut Textures, uses: &mut Vec<Use>, now_ms: u64) -> Option<String> {
         let mut picked = None;
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.add(ui_kit::field(&mut self.search).hint_text(format!("{}  Buscar emoji", theme::ph::MAGNIFYING_GLASS_PLUS)).desired_width(288.0));
         let q = self.search.trim().to_lowercase();
+        let has_custom = !textures.custom().is_empty();
         if q.is_empty() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for c in Cat::all() {
-                    let sel = self.cat == Some(c);
+                    let sel = !self.server && self.cat == Some(c);
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
                     if sel {
-                        ui.painter().rect_filled(r, theme::radius::BUTTON, theme::MOVEL);
+                        ui.painter().rect_filled(r, theme::radius::BUTTON, theme::MOVEL());
                     }
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, c.label(), theme::body(15.0), if sel { theme::GIZ } else { theme::NEVOA });
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, c.label(), theme::body(15.0), if sel { theme::GIZ() } else { theme::NEVOA() });
                     if resp.clicked() {
                         self.cat = Some(c);
+                        self.server = false;
+                    }
+                }
+                if has_custom {
+                    let sel = self.server;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(44.0, 26.0), egui::Sense::click());
+                    if sel {
+                        ui.painter().rect_filled(r, theme::radius::BUTTON, theme::MOVEL());
+                    }
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "Servidor", theme::body(12.0), if sel { theme::GIZ() } else { theme::NEVOA() });
+                    if resp.clicked() {
+                        self.server = true;
+                        self.cat = None;
                     }
                 }
             });
         }
-        // The grid: recents when idle, the category (or the search) otherwise.
-        let mut cells: Vec<&'static EmojiDef> = Vec::new();
+        // The grid: recents when idle, the category (or the search) otherwise. The cells carry
+        // owned names so the list can be read without holding a borrow of `textures`.
+        enum Cell {
+            Builtin(&'static EmojiDef),
+            Server { id: i64, name: String },
+        }
+        let mut cells: Vec<Cell> = Vec::new();
         if !q.is_empty() {
-            cells = CATALOG.iter().filter(|d| d.name.contains(&q)).collect();
+            cells.extend(CATALOG.iter().filter(|d| d.name.contains(&q)).map(Cell::Builtin));
+            cells.extend(textures.custom().iter().filter(|e| e.name.contains(&q)).map(|e| Cell::Server { id: e.id, name: e.name.clone() }));
+        } else if self.server {
+            cells.extend(textures.custom().iter().map(|e| Cell::Server { id: e.id, name: e.name.clone() }));
         } else if self.cat.is_none() {
             let mut recent: Vec<&Use> = uses.iter().collect();
             recent.sort_by(|a, b| frecency(b, now_ms).cmp(&frecency(a, now_ms)).then(b.last_ms.cmp(&a.last_ms)));
             for u in recent.iter().take(RECENT_MAX) {
                 if let Some(d) = def(&u.ch) {
-                    cells.push(d);
+                    cells.push(Cell::Builtin(d));
+                } else if let Some(e) = textures.custom().iter().find(|e| format!(":{}:", e.name) == u.ch) {
+                    cells.push(Cell::Server { id: e.id, name: e.name.clone() });
                 }
             }
         } else {
-            cells = CATALOG.iter().filter(|d| Some(d.cat) == self.cat).collect();
+            cells.extend(CATALOG.iter().filter(|d| Some(d.cat) == self.cat).map(Cell::Builtin));
         }
         if cells.is_empty() {
-            ui_kit::hint(ui, if q.is_empty() && self.cat.is_none() { "Use um emoji e ele aparece aqui." } else { "Nada encontrado." });
+            ui_kit::hint(ui, if q.is_empty() && self.cat.is_none() && !self.server { "Use um emoji e ele aparece aqui." } else { "Nada encontrado." });
         }
         // The id must stand still. It used to carry `self.cat.is_none()` and the whole search
         // string, so every keystroke and every tab change minted a NEW id and reset the Grid's
@@ -582,28 +713,28 @@ impl Picker {
         egui::Grid::new("emoji_grid").spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
             for (i, d) in cells.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                let (tex, hover, pick) = match d {
+                    Cell::Builtin(def) => (textures.get(ui.ctx(), def.ch), def.name.to_owned(), def.ch.to_owned()),
+                    Cell::Server { id, name } => (textures.custom_id(ui.ctx(), *id), format!(":{name}:"), format!(":{name}:")),
+                };
                 if resp.clicked() {
-                    picked = Some(d.ch);
+                    picked = Some(pick);
                 }
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, theme::radius::BUTTON, theme::ROW_HOVER);
+                    ui.painter().rect_filled(r, theme::radius::BUTTON, theme::ROW_HOVER());
                 }
-                if let Some(tex) = textures.get(ui.ctx(), d.ch) {
-                    let ir = egui::Rect::from_center_size(r.center(), egui::vec2(22.0, 22.0));
-                    ui.painter().image(tex, ir, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
-                }
-                resp.on_hover_text(d.name);
+                let ir = egui::Rect::from_center_size(r.center(), egui::vec2(22.0, 22.0));
+                draw_tex(ui, ir, tex);
+                resp.on_hover_text(hover);
                 if (i + 1) % 8 == 0 {
                     ui.end_row();
                 }
             }
         });
-        if let Some(ch) = picked {
+        if let Some(ch) = &picked {
             track(uses, ch, now_ms);
-            Some(ch)
-        } else {
-            None
         }
+        picked
     }
 }
 
@@ -627,6 +758,20 @@ mod tests {
         for d in CATALOG {
             assert!(seen.insert(d.ch), "{} duplicado", d.ch);
         }
+    }
+
+    /// v1.3: `:name:` becomes art only when the server has that emoji; an unknown or badly
+    /// shaped token stays literal text (no blank squares in the middle of a sentence).
+    #[test]
+    fn server_emojis_are_drawn_only_when_the_server_has_them() {
+        let custom = vec![vox_proto::CustomEmoji { id: 7, name: "party".into(), animated: false, uploader: None }];
+        let spans = runs("oi :party: e :nope:", &custom);
+        assert!(spans.iter().any(|r| matches!(r, Run::Custom("party"))));
+        assert!(!spans.iter().any(|r| matches!(r, Run::Custom("nope"))));
+        assert!(spans.iter().any(|r| matches!(r, Run::Text(t) if t.contains(":nope:"))));
+        // The token is the upload shape: uppercase, hyphens and spaces stay literal.
+        assert!(matches!(&runs(":Party:", &custom)[..], [Run::Text(":Party:")]));
+        assert!(matches!(&runs(":no-way:", &custom)[..], [Run::Text(":no-way:")]));
     }
 
     /// Frecency: more use wins; among equals, the most recent; and a fresh use outranks

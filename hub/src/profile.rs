@@ -446,6 +446,9 @@ fn excerpt(text: &str) -> String {
 /// `POST /api/mod/users/{id}/clear-profile` (Moderador and up, for people below their role)
 pub async fn clear_profile(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>, body: Result<Json<ModClearProfileRequest>, JsonRejection>) -> ApiResult<OkResponse> {
     let Json(req) = body?;
+    if !crate::perms::may(&s, &me.user, me.role, vox_proto::perm::MUTE_MEMBERS).await {
+        return Err(crate::admin::forbidden());
+    }
     let target = crate::admin::moderation_target(&s, &me, id).await?;
     if req.is_empty() {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "nothing to clear"));

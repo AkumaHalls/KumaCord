@@ -522,7 +522,7 @@ pub struct GridInput<'a> {
 /// "Carregando..." / "Nenhuma janela" under the tabs.
 fn quiet(ui: &mut egui::Ui, text: &str) {
     ui.add_space(space::L);
-    ui.label(egui::RichText::new(text).color(theme::NEVOA));
+    ui.label(egui::RichText::new(text).color(theme::NEVOA()));
 }
 
 /// The audio-only picker: a card for all the PC's sound, then one per app.
@@ -531,7 +531,7 @@ fn show_audio(ui: &mut egui::Ui, picker: &mut Picker, inp: GridInput<'_>) -> Gri
     let apps = dedupe_apps(inp.windows);
     ui.horizontal(|ui| {
         ui_kit::section(ui, "Apps com janela aberta");
-        ui.label(egui::RichText::new(format!("{}", apps.len())).font(theme::body(size::SMALL)).color(theme::NEVOA));
+        ui.label(egui::RichText::new(format!("{}", apps.len())).font(theme::body(size::SMALL)).color(theme::NEVOA()));
     });
     ui.add_space(space::S);
     egui::ScrollArea::vertical().max_height(inp.max_height).auto_shrink([false, true]).show(ui, |ui| {
@@ -570,11 +570,11 @@ fn show_audio(ui: &mut egui::Ui, picker: &mut Picker, inp: GridInput<'_>) -> Gri
 /// [`theme::MOVEL`]. The lamp stays out of it.
 fn paint_card_frame(painter: &egui::Painter, rect: Rect, hovered: bool, selected: bool) {
     let (fill, line) = if selected {
-        (theme::MOVEL, Stroke::new(2.0, theme::GIZ))
+        (theme::MOVEL(), Stroke::new(2.0, theme::GIZ()))
     } else if hovered {
-        (theme::MOVEL, Stroke::new(stroke::HAIRLINE, theme::RISCO))
+        (theme::MOVEL(), Stroke::new(stroke::HAIRLINE, theme::RISCO()))
     } else {
-        (Color32::TRANSPARENT, Stroke::new(stroke::HAIRLINE, theme::RISCO))
+        (Color32::TRANSPARENT, Stroke::new(stroke::HAIRLINE, theme::RISCO()))
     };
     painter.rect(rect, CARD_RADIUS, fill, line, egui::StrokeKind::Inside);
 }
@@ -591,8 +591,8 @@ fn paint_current(painter: &egui::Painter, pic: Rect) {
 fn paint_texts(painter: &egui::Painter, rect: Rect, top: f32, title: &str, sub: &str, selected: bool) {
     let w = rect.width() - 16.0;
     for (text, font, color, dy) in [
-        (title, theme::semibold(13.0), if selected { theme::GIZ } else { theme::TEXTO }, 0.0),
-        (sub, theme::body(11.5), theme::NEVOA, 17.0),
+        (title, theme::semibold(13.0), if selected { theme::GIZ() } else { theme::TEXTO() }, 0.0),
+        (sub, theme::body(11.5), theme::NEVOA(), 17.0),
     ] {
         let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, color));
         job.wrap.max_width = w;
@@ -615,10 +615,10 @@ fn app_card(ui: &mut egui::Ui, w: f32, title: &str, sub: &str, key: &Pick, face:
         let p = ui.painter();
         paint_card_frame(p, rect, resp.hovered(), selected);
         let pic = Rect::from_min_size(rect.min + Vec2::splat(5.0), Vec2::new(w - 10.0, pic_h - 10.0));
-        p.rect_filled(pic, PIC_RADIUS, theme::FUNDO);
+        p.rect_filled(pic, PIC_RADIUS, theme::FUNDO());
         match (key, face) {
             (Pick::AllSound, _) => {
-                p.text(pic.center(), Align2::CENTER_CENTER, ph::SPEAKER_HIGH, theme::body(30.0), theme::GIZ);
+                p.text(pic.center(), Align2::CENTER_CENTER, ph::SPEAKER_HIGH, theme::body(30.0), theme::GIZ());
             }
             (_, Some(c)) if c.tex.size_vec2().x > 1.0 => {
                 let s = c.tex.size_vec2();
@@ -628,10 +628,10 @@ fn app_card(ui: &mut egui::Ui, w: f32, title: &str, sub: &str, key: &Pick, face:
             }
             (_, Some(_)) => {
                 // No icon could be read: a note instead.
-                p.text(pic.center(), Align2::CENTER_CENTER, ph::MUSIC_NOTES, theme::body(26.0), theme::NEVOA);
+                p.text(pic.center(), Align2::CENTER_CENTER, ph::MUSIC_NOTES, theme::body(26.0), theme::NEVOA());
             }
             (_, None) => {
-                p.text(pic.center(), Align2::CENTER_CENTER, "...", theme::body(14.0), theme::NEVOA);
+                p.text(pic.center(), Align2::CENTER_CENTER, "...", theme::body(14.0), theme::NEVOA());
             }
         }
         if current {
@@ -719,10 +719,10 @@ fn card(ui: &mut egui::Ui, w: f32, title: &str, sub: &str, face: Option<&Card>, 
         let p = ui.painter();
         paint_card_frame(p, rect, resp.hovered(), selected);
         let pic = Rect::from_min_size(rect.min + Vec2::splat(5.0), Vec2::new(w - 10.0, th - 10.0));
-        p.rect_filled(pic, PIC_RADIUS, theme::FUNDO);
+        p.rect_filled(pic, PIC_RADIUS, theme::FUNDO());
         match face {
             None => {
-                p.text(pic.center(), Align2::CENTER_CENTER, "Carregando...", theme::body(12.0), theme::NEVOA);
+                p.text(pic.center(), Align2::CENTER_CENTER, "Carregando...", theme::body(12.0), theme::NEVOA());
             }
             Some(c) if !c.icon => {
                 let s = c.tex.size_vec2();
@@ -740,7 +740,7 @@ fn card(ui: &mut egui::Ui, w: f32, title: &str, sub: &str, face: Option<&Card>, 
                     p.image(c.tex.id(), img, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 }
                 let why = if c.minimized { "(minimizada)" } else { "(sem prévia)" };
-                p.text(pic.center() + Vec2::new(0.0, 28.0), Align2::CENTER_CENTER, why, theme::body(11.5), theme::NEVOA);
+                p.text(pic.center() + Vec2::new(0.0, 28.0), Align2::CENTER_CENTER, why, theme::body(11.5), theme::NEVOA());
             }
         }
         if current {

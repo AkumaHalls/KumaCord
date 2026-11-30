@@ -259,10 +259,10 @@ impl App {
                 ui.add_space(space::M);
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-                ui.painter().hline(r.x_range(), r.center().y, Stroke::new(stroke::HAIRLINE, theme::RISCO));
+                ui.painter().hline(r.x_range(), r.center().y, Stroke::new(stroke::HAIRLINE, theme::RISCO()));
                 ui.add_space(space::XS);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(FOOTER).font(theme::body(12.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(FOOTER).font(theme::body(12.0)).color(theme::NEVOA()));
                 });
             });
         if close {
@@ -278,15 +278,15 @@ fn header(ui: &mut egui::Ui, dex: &Calladex) -> bool {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::hover());
         let p = ui.painter();
         let lens = Pos2::new(rect.left() + 15.0, rect.center().y);
-        p.circle_filled(lens, 14.0, theme::GIZ);
-        p.circle_filled(lens, 11.5, theme::LINK);
+        p.circle_filled(lens, 14.0, theme::GIZ());
+        p.circle_filled(lens, 11.5, theme::LINK());
         p.circle_filled(lens + Vec2::new(-4.0, -4.0), 3.0, Color32::from_white_alpha(150));
         for (i, c) in [theme::AO_VIVO, theme::ABAJUR, theme::ONLINE].into_iter().enumerate() {
             p.circle_filled(Pos2::new(rect.left() + 38.0 + i as f32 * 9.0, rect.top() + 6.0), 3.0, c);
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new("Calladex").font(theme::display(20.0)).color(theme::GIZ));
+            ui.label(RichText::new("Calladex").font(theme::display(20.0)).color(theme::GIZ()));
             let sub = match dex.flavour {
                 Flavour::Credits => "Edição especial: os créditos".to_string(),
                 Flavour::Members => {
@@ -299,7 +299,7 @@ fn header(ui: &mut egui::Ui, dex: &Calladex) -> bool {
                     }
                 }
             };
-            ui.label(RichText::new(sub).font(theme::body(12.5)).color(theme::NEVOA));
+            ui.label(RichText::new(sub).font(theme::body(12.5)).color(theme::NEVOA()));
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             close = ui_kit::icon_button(ui, ph::X, "Fechar (Esc)", IconState::Normal).clicked();
@@ -310,11 +310,11 @@ fn header(ui: &mut egui::Ui, dex: &Calladex) -> bool {
 
 /// One member: number, avatar in its ring, name and tipo, "Membro desde" and their line.
 fn entry(ui: &mut egui::Ui, e: &Entry, picture: Option<egui::TextureId>) {
-    egui::Frame::new().fill(theme::NOITE).corner_radius(theme::radius::BUTTON).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+    egui::Frame::new().fill(theme::NOITE()).corner_radius(theme::radius::BUTTON).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.add_sized(Vec2::new(38.0, AVATAR), egui::Label::new(RichText::new(number(e.number)).font(theme::semibold(13.0)).color(theme::NEVOA)));
+            ui.add_sized(Vec2::new(38.0, AVATAR), egui::Label::new(RichText::new(number(e.number)).font(theme::semibold(13.0)).color(theme::NEVOA())));
             let outer = AVATAR + 2.0 * (stroke::RING_GAP + stroke::SPEAKING);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(outer), Sense::hover());
             let (c, r) = (rect.center(), AVATAR / 2.0);
@@ -322,25 +322,25 @@ fn entry(ui: &mut egui::Ui, e: &Entry, picture: Option<egui::TextureId>) {
                 Some(tex) => crate::avatars::paint_circle_image(ui.painter(), c, r, tex),
                 None => crate::avatars::paint_initial(ui.painter(), c, r, &e.user),
             }
-            ui_kit::paint_ring(ui.painter(), c, r, theme::NOITE, e.ring);
+            ui_kit::paint_ring(ui.painter(), c, r, theme::NOITE(), e.ring);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(e.user.shown_name()).font(theme::semibold(14.5)).color(theme::GIZ)).truncate());
+                    ui.add(egui::Label::new(RichText::new(e.user.shown_name()).font(theme::semibold(14.5)).color(theme::GIZ())).truncate());
                     // (The lamp stays for whoever speaks: the owner's pill is only a little brighter.)
-                    let (fill, fg) = if e.user.role == Role::Owner { (theme::CAIXA, theme::GIZ) } else { (theme::MOVEL, theme::TEXTO) };
+                    let (fill, fg) = if e.user.role == Role::Owner { (theme::CAIXA(), theme::GIZ()) } else { (theme::MOVEL(), theme::TEXTO()) };
                     ui_kit::pill(ui, e.tipo, fill, fg);
                 });
                 match e.since_ms {
                     Some(ms) => {
-                        ui.label(RichText::new(format!("Membro desde {}", crate::profile::format_date_pt(ms, local_offset_min()))).font(theme::body(12.5)).color(theme::NEVOA));
+                        ui.label(RichText::new(format!("Membro desde {}", crate::profile::format_date_pt(ms, local_offset_min()))).font(theme::body(12.5)).color(theme::NEVOA()));
                     }
                     None => {
-                        ui.label(RichText::new("Membro desde ???").font(theme::body(12.5)).color(theme::NEVOA))
+                        ui.label(RichText::new("Membro desde ???").font(theme::body(12.5)).color(theme::NEVOA()))
                             .on_hover_text("Dado ainda não registrado: abra o perfil da pessoa uma vez e o Calladex fica sabendo.");
                     }
                 }
-                ui.label(RichText::new(e.line).font(theme::body(13.0)).italics().color(theme::TEXTO));
+                ui.label(RichText::new(e.line).font(theme::body(13.0)).italics().color(theme::TEXTO()));
             });
         });
     });
@@ -353,13 +353,13 @@ fn credits(ui: &mut egui::Ui) {
         ui.add_space(space::M);
         brand::logo(ui, 64.0);
         ui.add_space(space::S);
-        ui.label(RichText::new(brand::APP_NAME).font(theme::display(26.0)).color(theme::GIZ));
+        ui.label(RichText::new(brand::APP_NAME).font(theme::display(26.0)).color(theme::GIZ()));
         ui.add_space(space::S);
-        ui.label(RichText::new("Nº 000 · tipo: Criador").font(theme::semibold(13.0)).color(theme::GIZ));
+        ui.label(RichText::new("Nº 000 · tipo: Criador").font(theme::semibold(13.0)).color(theme::GIZ()));
         ui.add_space(space::S);
-        ui.label(RichText::new("KumaCord (uso privado AkumaLabs).").font(theme::body(14.0)).color(theme::TEXTO));
+        ui.label(RichText::new("KumaCord (uso privado AkumaLabs).").font(theme::body(14.0)).color(theme::TEXTO()));
         ui.add_space(space::M);
-        ui.add(egui::Label::new(RichText::new("Ainda não há membros por aqui. Entre num servidor e digite /calladex no chat.").font(theme::body(12.5)).color(theme::NEVOA)).wrap());
+        ui.add(egui::Label::new(RichText::new("Ainda não há membros por aqui. Entre num servidor e digite /calladex no chat.").font(theme::body(12.5)).color(theme::NEVOA())).wrap());
     });
 }
 

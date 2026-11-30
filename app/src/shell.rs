@@ -20,16 +20,39 @@ const MEMBERS_W: f32 = 232.0;
 /// The frame of a header bar: the chat's own grey (Discord paints a header over the chat, not
 /// over a darker rail), side padding.
 fn header_frame() -> egui::Frame {
-    egui::Frame::new().fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0))
+    egui::Frame::new().fill(theme::CHAT()).inner_margin(Margin::symmetric(16, 0))
 }
 
 /// A header's title: an icon, then the name. Discord writes a channel header in the semibold
 /// body face, not in the display face — theirs is a label, not a logo.
 fn header_title(ui: &mut egui::Ui, icon: &str, name: &str) -> egui::Response {
     ui.add_space(2.0);
-    ui.label(RichText::new(icon).font(theme::body(19.0)).color(theme::NEVOA));
+    ui.label(RichText::new(icon).font(theme::body(19.0)).color(theme::NEVOA()));
     ui.add_space(6.0);
-    ui.add(egui::Label::new(RichText::new(name).font(theme::semibold(16.0)).color(theme::GIZ)).truncate().selectable(false))
+    ui.add(egui::Label::new(RichText::new(name).font(theme::semibold(16.0)).color(theme::GIZ())).truncate().selectable(false))
+}
+
+/// The small end-to-end lock of a header: green when this installation holds the key, red when
+/// the conversation is sealed but the key is missing. `None` draws nothing. A click opens
+/// Configurações → Criptografia.
+fn e2ee_lock(ui: &mut egui::Ui, sealed: bool, key: bool, dm: bool) -> bool {
+    if !sealed {
+        return false;
+    }
+    let (color, hover) = if key {
+        (theme::ONLINE, if dm {
+            "Esta conversa é criptografada de ponta a ponta: nem o servidor que hospeda consegue ler."
+        } else {
+            "As mensagens e a voz deste canal são criptografadas de ponta a ponta: o servidor não lê."
+        })
+    } else if dm {
+        (theme::AO_VIVO, "A outra pessoa ainda não abriu esta versão: esta conversa vai em texto puro.")
+    } else {
+        (theme::AO_VIVO, "Criptografia ligada, mas a chave não está neste computador.")
+    };
+    ui.add(egui::Label::new(RichText::new(ph::LOCK_SIMPLE).font(theme::body(14.0)).color(color)).sense(egui::Sense::click()))
+        .on_hover_text(format!("{hover}\nClique para abrir Configurações → Criptografia."))
+        .clicked()
 }
 
 impl App {
@@ -58,7 +81,7 @@ impl App {
         egui::Panel::left("left")
             .default_size(248.0)
             .size_range(200.0..=380.0)
-            .frame(egui::Frame::new().fill(theme::PAINEL))
+            .frame(egui::Frame::new().fill(theme::PAINEL()))
             .show(ui, |ui| self.left_panel(ui));
         match self.effective_mode() {
             CenterMode::Chat => self.chat_center(ui),
@@ -74,13 +97,13 @@ impl App {
     fn banners(&mut self, ui: &mut egui::Ui) {
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(16, 8));
         if !self.hub_up {
-            egui::Panel::top("banner").resizable(false).show_separator_line(false).frame(bar(theme::MOVEL)).show(ui, |ui| {
+            egui::Panel::top("banner").resizable(false).show_separator_line(false).frame(bar(theme::MOVEL())).show(ui, |ui| {
                 ui_kit::notice_text(ui, ui_kit::Notice::Warning, "Conexão com o servidor perdida. Tentando reconectar...");
             });
         }
         if let Some(msg) = self.notice.clone() {
             let mut dismiss = false;
-            egui::Panel::top("notice").resizable(false).frame(bar(theme::PAINEL)).show(ui, |ui| {
+            egui::Panel::top("notice").resizable(false).frame(bar(theme::PAINEL())).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         dismiss = ui_kit::button_sized(ui, ui_kit::Kind::Secondary, ui_kit::Size::Small, None, "OK").clicked();
@@ -164,6 +187,9 @@ impl App {
                             if channel.as_ref().is_some_and(|c| c.private.is_some()) {
                                 t.on_hover_text(super::PRIVATE_HOVER);
                             }
+                            if e2ee_lock(ui, self.e2ee.enabled, self.e2ee.has_key, false) {
+                                self.open_settings_at(crate::app::settings_ui::SettingsPage::Encryption);
+                            }
                             // v1.2: the channel's topic, grey and cut short, right of the name —
                             // Discord's own place for it. Nothing when unset (or no room left).
                             let topic = channel.as_ref().map(|c| c.topic.trim()).filter(|t| !t.is_empty());
@@ -173,11 +199,11 @@ impl App {
                                     let cy = ui.max_rect().center().y;
                                     let p = ui.painter();
                                     let line = egui::Rect::from_min_size(egui::pos2(ui.cursor().min.x + 4.0, cy - 8.0), egui::vec2(1.0, 16.0));
-                                    p.rect_filled(line, 0.0, theme::RISCO);
-                                    let g = crate::app::notify::fit_name(p, topic, theme::body(12.5), theme::NEVOA, room);
+                                    p.rect_filled(line, 0.0, theme::RISCO());
+                                    let g = crate::app::notify::fit_name(p, topic, theme::body(12.5), theme::NEVOA(), room);
                                     let top = ui.cursor().min.y + (ui.max_rect().height() - g.size().y) / 2.0;
                                     let r = egui::Rect::from_min_size(egui::pos2(ui.cursor().min.x + 12.0, top), g.size());
-                                    p.galley(r.min, g.clone(), theme::NEVOA);
+                                    p.galley(r.min, g.clone(), theme::NEVOA());
                                     ui.advance_cursor_after_rect(r.expand(2.0));
                                     ui.interact(r, egui::Id::new(("channel_topic", ch)), egui::Sense::hover()).on_hover_text(topic);
                                 }
@@ -188,19 +214,19 @@ impl App {
                 if self.settings.layout.show_members {
                     egui::Panel::right("members").resizable(false)
                         .exact_size(MEMBERS_W)
-                        .frame(egui::Frame::new().fill(theme::PAINEL).inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 8 }))
+                        .frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 8 }))
                         .show(ui, |ui| self.online_panel(ui));
                 }
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT)).show(ui, |ui| self.channel_chat(ui, ch));
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| self.channel_chat(ui, ch));
             }
             Open::Nothing | Open::Stage(_) => {
                 egui::Panel::top("center_head").resizable(false).exact_size(HEADER_H).frame(header_frame()).show(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.mode_buttons(ui));
                 });
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT)).show(ui, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| {
                     ui.centered_and_justified(|ui| {
                         let text = if self.ready { "Escolha um canal de texto." } else { "Carregando..." };
-                        ui.label(RichText::new(text).color(theme::NEVOA));
+                        ui.label(RichText::new(text).color(theme::NEVOA()));
                     });
                 });
             }
@@ -211,8 +237,8 @@ impl App {
     /// where the messages are kept, the lines and the input.
     fn dm_center(&mut self, ui: &mut egui::Ui, dm: vox_proto::DmId) {
         let Some(conv) = self.dms.conv(dm).cloned() else {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT)).show(ui, |ui| {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Carregando...").color(theme::NEVOA)));
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| {
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Carregando...").color(theme::NEVOA())));
             });
             return;
         };
@@ -224,24 +250,42 @@ impl App {
                 self.dm_header_actions(ui, dm, &conv);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     crate::avatars::avatar_widget(&mut self.avatars.store, ui, &conv.peer, 26.0, crate::avatars::Surface::Chat);
-                    ui.add(egui::Label::new(RichText::new(conv.peer.shown_name()).font(theme::display(17.0)).color(theme::GIZ)).truncate().selectable(false));
+                    ui.add(egui::Label::new(RichText::new(conv.peer.shown_name()).font(theme::display(17.0)).color(theme::GIZ())).truncate().selectable(false));
                     if conv.peer.has_display_name() {
-                        ui.label(RichText::new(format!("@{}", conv.peer.username)).color(theme::NEVOA));
+                        ui.label(RichText::new(format!("@{}", conv.peer.username)).color(theme::NEVOA()));
+                    }
+                    let known = self.e2ee.peers.contains(&conv.peer.id);
+                    if e2ee_lock(ui, self.e2ee.dms, known, true) {
+                        self.open_settings_at(crate::app::settings_ui::SettingsPage::Encryption);
                     }
                 });
             });
         });
         let name = conv.peer.shown_name().to_string();
         egui::Panel::bottom(egui::Id::new("dm_input_panel")).resizable(false)
-            .frame(egui::Frame::new().fill(theme::CHAT).inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 12 }))
+            .frame(egui::Frame::new().fill(theme::CHAT()).inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 12 }))
             .show_separator_line(false)
             .show(ui, |ui| self.dm_input_box(ui, dm, &name, conv.blocked));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| {
             let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink2(egui::vec2(12.0, 0.0))));
             ui.add_space(8.0);
+            let sealed = self.e2ee.dms && self.e2ee.peers.contains(&conv.peer.id);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}  {}", ph::INFO, super::dms::HOST_NOTE)).font(theme::body(12.0)).color(theme::NEVOA))
-                    .on_hover_text("Só vocês dois veem esta conversa no KumaCord (nem admins nem o dono pelo app). Mas ela fica gravada no computador que hospeda o servidor, e quem hospeda poderia ler o arquivo.");
+                let (icon, text, hover) = if sealed {
+                    (
+                        ph::LOCK_SIMPLE,
+                        "Mensagens criptografadas de ponta a ponta: só vocês dois têm a chave",
+                        "Esta conversa é selada neste computador com uma chave que só os dois computadores derivam. O servidor que hospeda guarda o envelope, não o texto.",
+                    )
+                } else {
+                    (
+                        ph::INFO,
+                        super::dms::HOST_NOTE,
+                        "Só vocês dois veem esta conversa no KumaCord (nem admins nem o dono pelo app). Mas ela fica gravada no computador que hospeda o servidor, e quem hospeda poderia ler o arquivo.",
+                    )
+                };
+                ui.label(RichText::new(format!("{icon}  {text}")).font(theme::body(12.0)).color(if sealed { theme::ONLINE_TINTA() } else { theme::NEVOA() }))
+                    .on_hover_text(hover);
             });
             if conv.blocked {
                 // The block state: a kit notice with the way out right in it.
@@ -277,7 +321,7 @@ impl App {
                     .default_size(width)
                     .size_range(280.0..=640.0)
                     .resizable(true)
-                    .frame(egui::Frame::new().fill(theme::CHAT))
+                    .frame(egui::Frame::new().fill(theme::CHAT()))
                     .show(ui, |ui| self.dock(ui, ch));
                 // Remember the width once the drag is over.
                 let w = r.response.rect.width();
@@ -305,19 +349,29 @@ impl App {
                     let icon = if self.in_dm_call() { ph::PHONE } else { ph::SPEAKER_HIGH };
                     header_title(ui, icon, &title);
                     if !meta.is_empty() {
-                        ui.label(RichText::new(meta).font(theme::body(13.0)).color(theme::NEVOA));
+                        ui.label(RichText::new(meta).font(theme::body(13.0)).color(theme::NEVOA()));
+                    }
+                    let dm = self.in_dm_call();
+                    let (sealed, key) = if dm {
+                        let known = self.dms.voice_dm.and_then(|d| self.dms.conv(d)).is_some_and(|c| self.e2ee.peers.contains(&c.peer.id));
+                        (self.e2ee.dms, known)
+                    } else {
+                        (self.e2ee.enabled, self.e2ee.has_key)
+                    };
+                    if e2ee_lock(ui, sealed, key, dm) {
+                        self.open_settings_at(crate::app::settings_ui::SettingsPage::Encryption);
                     }
                 });
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT)).show(ui, |ui| self.call_stage_ui(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| self.call_stage_ui(ui));
     }
 
     /// The chat docked beside the cards: its header (the channel, a picker of the text channels,
     /// hide) and the chat itself. It never takes the sidebar's "open" highlight.
     fn dock(&mut self, ui: &mut egui::Ui, ch: vox_proto::ChannelId) {
         let channel = self.channels.iter().find(|c| c.id == ch).cloned();
-        egui::Panel::top("dock_head").resizable(false).exact_size(HEADER_H).frame(egui::Frame::new().fill(theme::CHAT).inner_margin(Margin::symmetric(12, 0))).show(ui, |ui| {
+        egui::Panel::top("dock_head").resizable(false).exact_size(HEADER_H).frame(egui::Frame::new().fill(theme::CHAT()).inner_margin(Margin::symmetric(12, 0))).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui_kit::icon_button(ui, ph::CARET_RIGHT, "Esconder o chat (só os cards)", IconState::Normal).clicked() {
                     self.set_center_mode(CenterMode::Cards);
@@ -352,25 +406,26 @@ impl App {
     /// The dock's title: the channel and a caret (a click opens the channel picker).
     fn dock_title_button(&mut self, ui: &mut egui::Ui, icon: &str, name: &str) -> egui::Response {
         let p = ui.painter();
-        let icon_g = p.layout_no_wrap(icon.to_owned(), theme::body(19.0), theme::NEVOA);
-        let name_g = crate::app::notify::fit_name(p, name, theme::display(17.0), theme::GIZ, (ui.available_width() - 70.0).max(40.0));
-        let caret = p.layout_no_wrap(ph::CARET_DOWN.to_owned(), theme::body(14.0), theme::NEVOA);
+        let icon_g = p.layout_no_wrap(icon.to_owned(), theme::body(19.0), theme::NEVOA());
+        let name_g = crate::app::notify::fit_name(p, name, theme::display(17.0), theme::GIZ(), (ui.available_width() - 70.0).max(40.0));
+        let caret = p.layout_no_wrap(ph::CARET_DOWN.to_owned(), theme::body(14.0), theme::NEVOA());
         let w = icon_g.size().x + 8.0 + name_g.size().x + 6.0 + caret.size().x + 12.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             if resp.hovered() {
-                p.rect_filled(rect, theme::radius::ROW, theme::ROW_HOVER);
+                p.rect_filled(rect, theme::radius::ROW, theme::ROW_HOVER());
             }
             let cy = rect.center().y;
             let mut x = rect.left() + 6.0;
             let (iw, nw) = (icon_g.size().x, name_g.size().x);
-            p.galley(egui::pos2(x, cy - icon_g.size().y / 2.0), icon_g, theme::NEVOA);
+            p.galley(egui::pos2(x, cy - icon_g.size().y / 2.0), icon_g, theme::NEVOA());
             x += iw + 8.0;
-            p.galley(egui::pos2(x, cy - name_g.size().y / 2.0), name_g, theme::GIZ);
+            p.galley(egui::pos2(x, cy - name_g.size().y / 2.0), name_g, theme::GIZ());
             x += nw + 6.0;
-            p.galley(egui::pos2(x, cy - caret.size().y / 2.0), caret, theme::NEVOA);
+            p.galley(egui::pos2(x, cy - caret.size().y / 2.0), caret, theme::NEVOA());
         }
         resp.on_hover_text("Escolher o canal de texto deste chat")
     }
 }
+

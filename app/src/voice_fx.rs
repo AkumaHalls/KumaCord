@@ -46,7 +46,7 @@ impl App {
             ui.add_space(space::M);
             ui.add_enabled_ui(cfg.effect.has_intensity(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Intensidade").color(theme::NEVOA).size(size::SMALL + 0.5));
+                    ui.label(RichText::new("Intensidade").color(theme::NEVOA()).size(size::SMALL + 0.5));
                     ui.spacing_mut().slider_width = POPUP_W - 140.0;
                     let r = ui.add(egui::Slider::new(&mut cfg.intensity_pct, 0..=100).suffix("%"));
                     (dragging, released) = (r.dragged(), r.drag_stopped());
@@ -65,7 +65,10 @@ impl App {
             });
             ui.add_enabled_ui(cfg.effect.has_intensity(), |ui| {
                 forms::row(ui, "Intensidade", |ui| {
-                    let r = ui.add(egui::Slider::new(&mut cfg.intensity_pct, 0..=100).suffix("%"));
+                    let text = format!("{}%", cfg.intensity_pct);
+                    let mut v = cfg.intensity_pct as f64;
+                    let r = forms::slider(ui, text, &mut v, 0.0..=100.0, 1.0);
+                    cfg.intensity_pct = v.round().clamp(0.0, 100.0) as u32;
                     (dragging, released) = (r.dragged(), r.drag_stopped());
                 });
             });
@@ -85,7 +88,7 @@ impl App {
         forms::group(ui, "Modificador de voz");
         self.voice_fx_controls(ui, false);
         let e = self.settings.voice_fx.effect;
-        forms::note(ui, e.hint(), true);
+        forms::note(ui, e.hint(), false);
         let testing = self.settings_ui.mic_test != MicTestUi::Off;
         forms::row(ui, "Testar", |ui| {
             let (icon, label) = if testing { (ph::STOP, "Parar teste") } else { (ph::MASK_HAPPY, "Ouvir minha voz") };
@@ -93,10 +96,10 @@ impl App {
                 *toggle_test = true;
             }
             if testing {
-                ui.label(RichText::new("Fale: você se ouve com o efeito.").color(theme::NEVOA));
+                ui.label(RichText::new("Fale: você se ouve com o efeito.").color(theme::NEVOA()));
             }
         });
-        forms::note(ui, "Muda só o microfone: transmissões (Go Live), soundboard e alertas continuam como são.", true);
+        forms::note(ui, "Muda só o microfone: transmissões (Go Live), soundboard e alertas continuam como são.", false);
     }
 
     /// The content of the voice changer popup (the voice dock's mask button).
@@ -112,7 +115,7 @@ impl App {
         let text = "Só o microfone muda. Para se ouvir com o efeito: Configurações, Voz.";
         ui.horizontal(|ui| {
             ui.add_space(space::S);
-            ui.add(egui::Label::new(RichText::new(text).size(size::SMALL).color(theme::NEVOA)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(size::SMALL).color(theme::NEVOA())).wrap());
         });
     }
 }
@@ -125,13 +128,13 @@ fn effect_row(ui: &mut egui::Ui, e: VoiceEffect, current: bool) -> egui::Respons
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(rect, radius::ROW, theme::MOVEL_HOVER);
+            p.rect_filled(rect, radius::ROW, theme::MOVEL_HOVER());
         }
-        let fg = if current || resp.hovered() { theme::GIZ } else { theme::TEXTO };
+        let fg = if current || resp.hovered() { theme::GIZ() } else { theme::TEXTO() };
         let font = if current { theme::semibold(13.5) } else { theme::body(13.5) };
         p.text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, e.label(), font, fg);
         if current {
-            p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ph::CHECK, theme::body(15.0), theme::GIZ);
+            p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ph::CHECK, theme::body(15.0), theme::GIZ());
         }
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, current, e.label()));

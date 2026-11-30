@@ -130,7 +130,7 @@ impl Textures {
                 }
             }
             if badges.len() > show {
-                ui.label(egui::RichText::new(format!("+{}", badges.len() - show)).font(theme::body(11.0)).color(theme::NEVOA)).on_hover_text(
+                ui.label(egui::RichText::new(format!("+{}", badges.len() - show)).font(theme::body(11.0)).color(theme::NEVOA())).on_hover_text(
                     badges[show..].iter().map(|b| b.title).collect::<Vec<_>>().join("\n"),
                 );
             }

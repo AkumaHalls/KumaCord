@@ -54,8 +54,6 @@ const BADGE_CALL_SECS: f64 = 25.0;
 const GOLD: Color32 = theme::ABAJUR;
 /// O mesmo, para preenchimentos com texto claro por cima.
 const GOLD_DIM: Color32 = theme::ABAJUR_TINTA;
-/// O aviso de "o prazo acabou": vermelho claro legível sobre o tema noturno.
-const WARN: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x7A);
 
 // ---------------------------------------------------------------- o feed
 
@@ -580,8 +578,8 @@ impl App {
             .show(ctx, |ui| {
                 // Um pill: ícone + texto, medido aqui dentro (nada de largura chutada).
                 let fonte = theme::semibold(12.5);
-                let g_txt = ui.painter().layout_no_wrap(texto.clone(), fonte.clone(), theme::GIZ);
-                let g_ico = ui.painter().layout_no_wrap(ph::DOWNLOAD_SIMPLE.to_owned(), theme::body(15.0), theme::GIZ);
+                let g_txt = ui.painter().layout_no_wrap(texto.clone(), fonte.clone(), theme::GIZ());
+                let g_ico = ui.painter().layout_no_wrap(ph::DOWNLOAD_SIMPLE.to_owned(), theme::body(15.0), theme::GIZ());
                 let pad = egui::vec2(12.0, 6.0);
                 let gap = 7.0;
                 let w = pad.x * 2.0 + g_ico.size().x + gap + g_txt.size().x;
@@ -593,15 +591,15 @@ impl App {
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::same(h as u8 / 2),
-                    egui::Stroke::new(1.0, theme::GIZ.linear_multiply(0.18)),
+                    egui::Stroke::new(1.0, theme::GIZ().linear_multiply(0.18)),
                     egui::StrokeKind::Inside,
                 );
                 let cy = rect.center().y;
                 let ico_w = g_ico.size().x;
                 let mut x = rect.left() + pad.x;
-                painter.galley(egui::pos2(x, cy - g_ico.size().y / 2.0), g_ico, theme::GIZ);
+                painter.galley(egui::pos2(x, cy - g_ico.size().y / 2.0), g_ico, theme::GIZ());
                 x += ico_w + gap;
-                painter.galley(egui::pos2(x, cy - g_txt.size().y / 2.0), g_txt, theme::GIZ);
+                painter.galley(egui::pos2(x, cy - g_txt.size().y / 2.0), g_txt, theme::GIZ());
                 // O clique tem de ser lido no response DO PILL. Devolver `.clicked()`
                 // (um bool) aqui faria o `AreaResponse` responder pela área inteira, e o
                 // widget de dentro consome o clique — a área não registra nada, e o
@@ -617,7 +615,7 @@ impl App {
             painter.rect_stroke(
                 r.rect.expand(grow),
                 egui::CornerRadius::same((r.rect.height() / 2.0 + grow).round() as u8),
-                egui::Stroke::new(1.5, theme::GIZ.linear_multiply(0.10 + 0.55 * pulse)),
+                egui::Stroke::new(1.5, theme::GIZ().linear_multiply(0.10 + 0.55 * pulse)),
                 egui::StrokeKind::Outside,
             );
             // 30 fps: o bastante para o brilho deslizar sem parecer travado.
@@ -655,10 +653,10 @@ impl App {
             .show(ctx, |ui| {
                 // The mirror of Discord's "update ready" pill: a quiet dark card, the
                 // sparkle, the version arrow and one action. No stripe, no glow.
-                let accent = if mandatory { WARN } else { GOLD };
+                let accent = if mandatory { theme::AO_VIVO_TINTA() } else { GOLD };
                 egui::Frame::new()
-                    .fill(theme::MENU)
-                    .stroke(egui::Stroke::new(1.0, theme::RISCO))
+                    .fill(theme::MENU())
+                    .stroke(egui::Stroke::new(1.0, theme::RISCO()))
                     .corner_radius(theme::radius::POPUP)
                     .inner_margin(egui::Margin::symmetric(18, 14))
                     .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(80) })
@@ -670,12 +668,12 @@ impl App {
                                 ui.label(
                                     egui::RichText::new(if mandatory { "Atualização obrigatória" } else { "Atualização disponível" })
                                         .font(theme::semibold(14.0))
-                                        .color(theme::GIZ),
+                                        .color(theme::GIZ()),
                                 );
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).font(theme::body(11.5)).color(theme::NEVOA));
-                                    ui.label(egui::RichText::new("→").font(theme::body(11.5)).color(theme::NEVOA));
+                                    ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).font(theme::body(11.5)).color(theme::NEVOA()));
+                                    ui.label(egui::RichText::new("→").font(theme::body(11.5)).color(theme::NEVOA()));
                                     ui.label(egui::RichText::new(format!("v{version}")).font(theme::semibold(11.5)).color(accent));
                                 });
                             });
@@ -727,7 +725,7 @@ impl App {
         };
         let blink = self.update.blink;
         let mut open = true;
-        let accent = if mandatory { WARN } else { GOLD };
+        let accent = if mandatory { theme::AO_VIVO_TINTA() } else { GOLD };
         // The mirror of Discord's "What's New" modal: a dark card with real breathing
         // room (24 px), no stripes, no glow — the shadow is quiet black, the title is
         // 20 px, the version is a small pill and the notes sit in an inset card.
@@ -738,8 +736,8 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::new()
-                    .fill(theme::PAREDE)
-                    .stroke(egui::Stroke::new(1.0, theme::RISCO))
+                    .fill(theme::PAREDE())
+                    .stroke(egui::Stroke::new(1.0, theme::RISCO()))
                     .corner_radius(theme::radius::POPUP)
                     .inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 16 })
                     .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) }),
@@ -755,7 +753,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(if mandatory { "Atualização obrigatória" } else { "Novidades do KumaCord" })
                             .font(theme::display(20.0))
-                            .color(theme::GIZ),
+                            .color(theme::GIZ()),
                     );
                     // The version as a pill, right where the eye looks for it.
                     if let Some(m) = &available {
@@ -773,29 +771,29 @@ impl App {
                         "Uma versão mais recente foi publicada e o app pode atualizar sozinho."
                     })
                     .font(theme::body(13.0))
-                    .color(theme::NEVOA),
+                    .color(theme::NEVOA()),
                 );
                 ui.add_space(4.0);
                 if let Some(manifest) = &available {
                     // The notes in an inset card (Discord's release-notes area).
-                    let (fill, stroke) = (theme::NOITE, egui::Stroke::new(1.0, theme::RISCO));
+                    let (fill, stroke) = (theme::NOITE(), egui::Stroke::new(1.0, theme::RISCO()));
                     egui::Frame::new().fill(fill).stroke(stroke).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("NOVIDADES DESTA VERSÃO").font(theme::semibold(10.5)).color(theme::NEVOA));
+                            ui.label(egui::RichText::new("NOVIDADES DESTA VERSÃO").font(theme::semibold(10.5)).color(theme::NEVOA()));
                             ui.add_space(4.0);
                             let text = manifest.notes.as_deref().filter(|n| !n.trim().is_empty());
                             match text {
                                 Some(n) if n.len() < 600 => {
-                                    ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO)).wrap());
+                                    ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
                                 }
                                 Some(n) => {
                                     egui::ScrollArea::vertical().id_salt("update_notes").max_height(200.0).auto_shrink([false, false]).show(ui, |ui| {
-                                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO)).wrap());
+                                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
                                     });
                                 }
                                 None => {
-                                    ui.add(egui::Label::new(egui::RichText::new("Melhorias e correções internas — os detalhes ficam no CHANGELOG.md do repositório.").font(theme::body(13.0)).color(theme::NEVOA)).wrap());
+                                    ui.add(egui::Label::new(egui::RichText::new("Melhorias e correções internas — os detalhes ficam no CHANGELOG.md do repositório.").font(theme::body(13.0)).color(theme::NEVOA())).wrap());
                                 }
                             }
                         });
@@ -806,12 +804,12 @@ impl App {
                         ui.label(
                             egui::RichText::new(format!("Você pode adiar por mais {h}h; depois ela se torna obrigatória."))
                                 .font(theme::body(11.0))
-                                .color(theme::NEVOA),
+                                .color(theme::NEVOA()),
                         );
                     }
                     // Footer: a hairline, then the buttons on the right (Discord's row).
                     let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                    ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, theme::RISCO));
+                    ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, theme::RISCO()));
                     ui.add_space(8.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
@@ -832,17 +830,17 @@ impl App {
                     self.update_restarting_note(ui);
                 } else if verifying {
                     let dots = ".".repeat(1 + (blink / 3) as usize % 3);
-                    ui.label(egui::RichText::new(format!("Verificando assinatura{dots}")).font(theme::semibold(13.0)).color(theme::GIZ));
+                    ui.label(egui::RichText::new(format!("Verificando assinatura{dots}")).font(theme::semibold(13.0)).color(theme::GIZ()));
                     self.update_restarting_note(ui);
                 } else if restarting {
-                    ui.label(egui::RichText::new("Reiniciando para atualizar…").font(theme::semibold(13.0)).color(theme::GIZ));
+                    ui.label(egui::RichText::new("Reiniciando para atualizar…").font(theme::semibold(13.0)).color(theme::GIZ()));
                     self.update_restarting_note(ui);
                 } else if let Some(pronto) = &pending {
                     // Já baixou e conferiu: a janela oferece o clique em vez de ficar muda.
                     ui.label(
                         egui::RichText::new(format!("A v{pronto} já está baixada e conferida neste computador."))
                             .font(theme::body(12.5))
-                            .color(theme::NEVOA),
+                            .color(theme::NEVOA()),
                     );
                     ui.add_space(8.0);
                     if ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::DOWNLOAD_SIMPLE), "Instalar agora").clicked() {
@@ -852,7 +850,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(format!("Não deu para atualizar: {motivo}"))
                             .font(theme::body(12.5))
-                            .color(WARN),
+                            .color(theme::AO_VIVO_TINTA()),
                     );
                     ui.add_space(8.0);
                     if ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::ARROWS_CLOCKWISE), "Tentar de novo").clicked() {
@@ -873,25 +871,25 @@ impl App {
                 let (fill, stroke, tag_color) = if accent_it {
                     (accent.gamma_multiply(0.14), egui::Stroke::new(1.0, accent.gamma_multiply(0.55)), accent)
                 } else {
-                    (theme::NOITE.gamma_multiply(0.6), egui::Stroke::new(1.0, theme::RISCO), theme::NEVOA)
+                    (theme::NOITE().gamma_multiply(0.6), egui::Stroke::new(1.0, theme::RISCO()), theme::NEVOA())
                 };
                 egui::Frame::new().fill(fill).stroke(stroke).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
                     ui.set_min_width(170.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(tag).font(theme::semibold(10.0)).color(tag_color));
-                        ui.label(egui::RichText::new(format!("v{version}")).font(theme::semibold(14.0)).color(theme::GIZ));
+                        ui.label(egui::RichText::new(format!("v{version}")).font(theme::semibold(14.0)).color(theme::GIZ()));
                     });
                 });
             };
             panel(ui, "INSTALADA", env!("CARGO_PKG_VERSION"), false);
-            ui.label(egui::RichText::new(ph::ARROW_RIGHT).font(theme::body(18.0)).color(theme::NEVOA));
+            ui.label(egui::RichText::new(ph::ARROW_RIGHT).font(theme::body(18.0)).color(theme::NEVOA()));
             panel(ui, "DISPONÍVEL", new, true);
         });
     }
 
     /// "Novidades desta versão" (com fallback honesto quando a release veio sem notas).
     fn update_notes(&self, ui: &mut egui::Ui, notes: Option<&str>, accent: Color32) {
-        egui::Frame::new().fill(theme::NOITE.gamma_multiply(0.6)).stroke(egui::Stroke::new(1.0, theme::RISCO)).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(theme::NOITE().gamma_multiply(0.6)).stroke(egui::Stroke::new(1.0, theme::RISCO())).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("NOVIDADES DESTA VERSÃO").font(theme::semibold(10.0)).color(accent));
             ui.add_space(4.0);
@@ -900,10 +898,10 @@ impl App {
                 Some(n) => {
                     let short = n.len() < 600;
                     if short {
-                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(12.0)).color(theme::TEXTO)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(12.0)).color(theme::TEXTO())).wrap());
                     } else {
                         egui::ScrollArea::vertical().id_salt("update_notes").max_height(180.0).auto_shrink([false, false]).show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(12.0)).color(theme::TEXTO)).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(12.0)).color(theme::TEXTO())).wrap());
                         });
                     }
                 }
@@ -911,7 +909,7 @@ impl App {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Esta versão traz melhorias e correções internas. Os detalhes ficam no CHANGELOG.md do repositório.")
                             .font(theme::body(12.0))
-                            .color(theme::NEVOA),
+                            .color(theme::NEVOA()),
                     ).wrap());
                 }
             }
@@ -922,18 +920,18 @@ impl App {
     fn update_progress(&self, ui: &mut egui::Ui, label: &str, done: u64, total: Option<u64>, blink: u32, accent: Color32) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).font(theme::semibold(12.5)).color(theme::GIZ));
+                ui.label(egui::RichText::new(label).font(theme::semibold(12.5)).color(theme::GIZ()));
                 if let Some(t) = total.filter(|t| *t > 0) {
                     let pct = (done as f32 / t as f32 * 100.0).clamp(0.0, 100.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.0}%", pct)).font(theme::semibold(12.5)).color(theme::MOVEL));
+                        ui.label(egui::RichText::new(format!("{:.0}%", pct)).font(theme::semibold(12.5)).color(theme::MOVEL()));
                     });
                 }
             });
             ui.add_space(4.0);
             let w = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, theme::radius::PILL, theme::RISCO);
+            ui.painter().rect_filled(rect, theme::radius::PILL, theme::RISCO());
             if let Some(t) = total.filter(|t| *t > 0) {
                 let frac = (done as f32 / t as f32).clamp(0.0, 1.0);
                 let mut bar = rect;
@@ -954,7 +952,7 @@ impl App {
                 Some(t) => format!("{} de {}", mb(done), mb(t)),
                 None => mb(done),
             };
-            ui.label(egui::RichText::new(text).font(theme::body(11.0)).color(theme::NEVOA));
+            ui.label(egui::RichText::new(text).font(theme::body(11.0)).color(theme::NEVOA()));
         });
     }
 
@@ -964,7 +962,7 @@ impl App {
             egui::Label::new(
                 egui::RichText::new("Não feche o KumaCord — ele reinicia sozinho quando a instalação termina.")
                     .font(theme::body(11.5))
-                    .color(theme::NEVOA),
+                    .color(theme::NEVOA()),
             )
             .wrap(),
         );

@@ -696,12 +696,12 @@ pub fn tile(ctx: &egui::Context, painter: &egui::Painter, store: &mut Store, emo
     });
     if let Some(tex) = art {
         painter.image(tex.id(), rect, uv, Color32::WHITE);
-        painter.rect_stroke(rect, corner, egui::Stroke::new(theme::stroke::HAIRLINE, theme::MOVEL_PRESSED), egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, corner, egui::Stroke::new(theme::stroke::HAIRLINE, theme::MOVEL_PRESSED()), egui::StrokeKind::Inside);
         return;
     }
     // No art (yet): the placeholder tile the app always had.
-    painter.rect_filled(rect, corner, theme::NOITE);
-    painter.rect_stroke(rect, corner, egui::Stroke::new(theme::stroke::HAIRLINE, theme::MOVEL_PRESSED), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, corner, theme::NOITE());
+    painter.rect_stroke(rect, corner, egui::Stroke::new(theme::stroke::HAIRLINE, theme::MOVEL_PRESSED()), egui::StrokeKind::Inside);
     let inner = rect.shrink(2.5);
     match resolve(game) {
         Resolved::Steam(_) => draw_emoji(ctx, painter, emojis, GAMEPAD, inner),
@@ -715,7 +715,7 @@ fn draw_emoji(ctx: &egui::Context, painter: &egui::Painter, emojis: &mut crate::
     if let Some(tex) = emojis.get(ctx, ch) {
         painter.image(tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
     } else {
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::default(), theme::NEVOA);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::default(), theme::NEVOA());
     }
 }
 

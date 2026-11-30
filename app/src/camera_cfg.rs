@@ -601,7 +601,7 @@ impl App {
             }
         });
         if let Some(e) = &self.settings_ui.cameras_error {
-            forms::note_colored(ui, format!("{} {e}", ph::WARNING), true, theme::AVISO);
+            forms::note_colored(ui, format!("{} {e}", ph::WARNING), true, theme::AVISO());
         } else if self.settings_ui.cameras.is_empty() {
             forms::note(ui, "Nenhuma câmera encontrada.", true);
         }
@@ -657,7 +657,7 @@ impl App {
                     self.camera_window_body(ui);
                 });
             if let Some(e) = error {
-                forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AVISO);
+                forms::note_colored(ui, format!("{} {e}", ph::WARNING), false, theme::AVISO());
             }
             forms::footer(ui, |ui| {
                 if ui_kit::button(ui, Kind::Secondary, None, "Fechar").clicked() {
@@ -705,7 +705,7 @@ impl App {
         let frame = egui::Rect::from_center_size(slot.center(), egui::vec2(w, h));
         let size = if portrait { egui::vec2(h * h / w, h) } else { egui::vec2(w, h) };
         let rect = egui::Rect::from_center_size(frame.center(), size);
-        ui.painter().rect_filled(frame, radius::CARD, theme::FUNDO);
+        ui.painter().rect_filled(frame, radius::CARD, theme::FUNDO());
         let note = |ui: &egui::Ui, icon: &str, text: &str, color: egui::Color32| {
             let p = ui.painter();
             p.text(frame.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, icon, theme::body(26.0), color);
@@ -723,8 +723,8 @@ impl App {
                 self.video.put(key.clone(), rect.shrink(1.0), ui.painter());
                 self.video.want_layer.insert(key, ui.layer_id());
             }
-            CameraPreviewUi::On => note(ui, ph::VIDEO_CAMERA, "A prévia aparece depois de entrar no servidor.", theme::NEVOA),
-            _ => note(ui, ph::VIDEO_CAMERA, "Abrindo a câmera...", theme::NEVOA),
+            CameraPreviewUi::On => note(ui, ph::VIDEO_CAMERA, "A prévia aparece depois de entrar no servidor.", theme::NEVOA()),
+            _ => note(ui, ph::VIDEO_CAMERA, "Abrindo a câmera...", theme::NEVOA()),
         }
         if matches!(self.settings_ui.camera_preview, CameraPreviewUi::Failed(_)) {
             ui.add_space(space::S);
@@ -764,17 +764,17 @@ impl App {
         ui.horizontal(|ui| {
             let whose = if l.from_call { "Câmera (na chamada)" } else { "Câmera" };
             let (dot, text) = if l.fps <= 0.0 {
-                (theme::NEVOA, format!("{whose}: medindo quadros por segundo..."))
+                (theme::NEVOA(), format!("{whose}: medindo quadros por segundo..."))
             } else if l.low_light {
-                (theme::AVISO, format!("{whose} entregando {:.0} fps (pouca luz)", l.fps))
+                (theme::AUSENTE_TEXTO(), format!("{whose} entregando {:.0} fps (pouca luz)", l.fps))
             } else if l.fps < target * 0.85 {
-                (theme::AVISO, format!("{whose} entregando {:.0} de {} fps", l.fps, vox_capture::fps_text(target)))
+                (theme::AUSENTE_TEXTO(), format!("{whose} entregando {:.0} de {} fps", l.fps, vox_capture::fps_text(target)))
             } else {
                 (theme::ONLINE, format!("{whose} entregando {:.0} fps", l.fps))
             };
             let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 3.5, dot);
-            ui.label(RichText::new(text).color(theme::TEXTO));
+            ui.label(RichText::new(text).color(theme::TEXTO()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut on = smooth;
                 let r = ui.add_enabled(method != SmoothMethod::Unsupported, egui::Checkbox::new(&mut on, format!("Priorizar fluidez ({} fps)", vox_capture::fps_text(target))));
@@ -786,13 +786,13 @@ impl App {
         });
         if l.low_light && !smooth && method != SmoothMethod::Unsupported {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Pouca luz: a câmera alonga a exposição e perde quadros. Acenda uma luz ou:").color(theme::AVISO).size(size::SMALL + 0.5));
+                ui.label(RichText::new("Pouca luz: a câmera alonga a exposição e perde quadros. Acenda uma luz ou:").color(theme::AVISO()).size(size::SMALL + 0.5));
                 if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Priorizar fluidez").on_hover_text("Mantém os quadros por segundo; com pouca luz a imagem fica mais escura").clicked() {
                     self.set_camera_smooth(true);
                 }
             });
         } else if l.low_light {
-            forms::note_colored(ui, LOW_LIGHT_TIP, false, theme::AVISO);
+            forms::note_colored(ui, LOW_LIGHT_TIP, false, theme::AVISO());
         }
     }
 
@@ -827,7 +827,7 @@ impl App {
                 ui,
                 "O Windows só oferece 1 formato desta câmera, já convertido por ele. Isso acontece quando outro programa está usando a câmera ou quando o Windows a compartilha entre aplicativos (veja Configurações do Windows > Bluetooth e dispositivos > Câmeras).",
                 true,
-                theme::AVISO,
+                theme::AVISO(),
             );
         }
         if restart && !self.camera_on() {
@@ -877,7 +877,7 @@ impl App {
             r.on_hover_text("Recorte no centro da imagem (1,0x a 2,0x), feito pela placa de vídeo");
         });
         if self.settings_ui.cam.live.as_ref().is_some_and(|l| !l.transform_ok) {
-            forms::note_colored(ui, "Esta placa de vídeo não consegue espelhar nem girar: só o zoom funciona.", true, theme::AVISO);
+            forms::note_colored(ui, "Esta placa de vídeo não consegue espelhar nem girar: só o zoom funciona.", true, theme::AVISO());
         }
         if edited {
             self.edit_camera_profile(|cur| {

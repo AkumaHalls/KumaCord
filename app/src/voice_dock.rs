@@ -76,17 +76,17 @@ fn dock_button(ui: &mut egui::Ui, icon: &str, text: &str, look: Look, enabled: b
             Look::Primary => ui_kit::button_colors(Kind::Primary, hovered, pressed),
             Look::Danger => ui_kit::button_colors(Kind::Danger, hovered, pressed),
             Look::Normal => ui_kit::button_colors(Kind::Secondary, hovered, pressed),
-            Look::On => (if hovered { theme::MOVEL_HOVER } else { theme::RISCO }, theme::GIZ),
-            Look::Off => (if hovered { theme::PERIGO_FUNDO.gamma_multiply(1.3) } else { theme::PERIGO_FUNDO }, theme::AO_VIVO),
+            Look::On => (if hovered { theme::MOVEL_HOVER() } else { theme::RISCO() }, theme::GIZ()),
+            Look::Off => (if hovered { theme::PERIGO_FUNDO().gamma_multiply(1.3) } else { theme::PERIGO_FUNDO() }, theme::AO_VIVO),
         };
         if !enabled {
-            fill = theme::MOVEL_PRESSED;
+            fill = theme::MOVEL_PRESSED();
             fg = fg.gamma_multiply(0.6);
         }
         let painter = ui.painter();
         painter.rect_filled(rect, radius::BUTTON, fill);
         if resp.has_focus() {
-            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ), StrokeKind::Inside);
+            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ()), StrokeKind::Inside);
         }
         let mut x = rect.center().x - content / 2.0;
         let gw = glyph.size().x;
@@ -108,7 +108,7 @@ fn dock_button(ui: &mut egui::Ui, icon: &str, text: &str, look: Look, enabled: b
 impl App {
     /// The voice dock in `rect` (the bottom of the stage).
     pub(crate) fn voice_dock(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(stroke::HAIRLINE, theme::RISCO));
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(stroke::HAIRLINE, theme::RISCO()));
         let inner = rect.shrink2(Vec2::new(14.0, 0.0));
         if let Some(err) = self.voice.error.clone() {
             self.dock_error(ui, inner, &err);
@@ -316,12 +316,12 @@ impl App {
                     self.toggle_share_audio_mute();
                     ui.close();
                 }
-                ui.label(RichText::new(self.live_info(&encoder)).small().color(theme::NEVOA));
+                ui.label(RichText::new(self.live_info(&encoder)).small().color(theme::NEVOA()));
             }
             if !self.voice.watching.is_empty() {
                 ui_kit::menu_separator(ui);
                 let names: Vec<String> = self.voice.watching.iter().map(|w| w.parse::<vox_proto::UserId>().map(|id| self.name_of(id)).unwrap_or_else(|_| w.clone())).collect();
-                ui.label(RichText::new(format!("{} Assistindo {}", ph::MONITOR, names.join(", "))).small().color(theme::NEVOA));
+                ui.label(RichText::new(format!("{} Assistindo {}", ph::MONITOR, names.join(", "))).small().color(theme::NEVOA()));
             }
         });
         if compact {
@@ -371,8 +371,8 @@ impl App {
     /// "Voz conectada · Sala", a warning when the call has limitations, and the microphone level.
     fn dock_status(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let (state, color) = match self.voice.link {
-            Link::Up => ("Voz conectada", theme::ONLINE),
-            Link::Reconnecting => ("Reconectando...", theme::AVISO),
+            Link::Up => ("Voz conectada", theme::ONLINE_TINTA()),
+            Link::Reconnecting => ("Reconectando...", theme::AVISO()),
         };
         let room = self.room_name();
         let narrow = rect.width() < 130.0;
@@ -395,7 +395,7 @@ impl App {
                 self.voice.conn_ping_at = None;
             }
             if self.voice.warning.is_some() {
-                ui.label(RichText::new(ph::WARNING).color(theme::AVISO));
+                ui.label(RichText::new(ph::WARNING).color(theme::AVISO()));
             }
             if !narrow {
                 let text = RichText::new(format!("{state} · {room}")).font(theme::semibold(12.5)).color(color);
@@ -405,7 +405,7 @@ impl App {
         line.response.on_hover_text(hover);
         if self.voice.no_mic {
             if !narrow {
-                col.label(RichText::new("Só ouvindo (sem microfone)").size(11.5).color(theme::NEVOA));
+                col.label(RichText::new("Só ouvindo (sem microfone)").size(11.5).color(theme::NEVOA()));
             }
         } else {
             let g = self.gate_voice.clone();
@@ -436,7 +436,7 @@ impl App {
             self.channels.iter().find(|c| c.id == channel).map(|c| c.name.clone()).unwrap_or_default()
         };
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-        row.label(RichText::new(format!("Conectando à voz em {name}... ({secs} s)")).color(theme::AVISO));
+        row.label(RichText::new(format!("Conectando à voz em {name}... ({secs} s)")).color(theme::AVISO()));
         if ui_kit::button(&mut row, Kind::Secondary, None, "Cancelar").clicked() {
             self.leave_voice();
         }
@@ -446,7 +446,7 @@ impl App {
     /// A failed join: the message, "Tentar de novo" and "Fechar".
     fn dock_error(&mut self, ui: &mut egui::Ui, rect: Rect, err: &str) {
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-        row.add(egui::Label::new(RichText::new(err).color(theme::AO_VIVO)).truncate());
+        row.add(egui::Label::new(RichText::new(err).color(theme::AO_VIVO_TINTA())).truncate());
         if let Some(ch) = self.voice.retry {
             if ui_kit::button(&mut row, Kind::Primary, None, "Tentar de novo").clicked() {
                 self.join_voice(ch);

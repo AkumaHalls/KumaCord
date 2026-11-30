@@ -54,7 +54,7 @@ pub fn level_bar(ui: &mut egui::Ui, gate: Option<&VoiceGate>, size: Vec2) -> egu
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter_at(rect.expand(1.0));
     let r = (size.y / 2.0).min(4.0);
-    p.rect_filled(rect, r, crate::theme::FUNDO);
+    p.rect_filled(rect, r, crate::theme::FUNDO());
     if let Some(g) = gate {
         let (level, thr) = (g.level_db(), g.threshold_db());
         let lit = level >= thr || (g.ptt() && g.is_open());
@@ -65,7 +65,7 @@ pub fn level_bar(ui: &mut egui::Ui, gate: Option<&VoiceGate>, size: Vec2) -> egu
         }
         if !g.ptt() {
             let x = (rect.left() + rect.width() * frac(thr)).round();
-            p.line_segment([egui::pos2(x, rect.top() - 1.0), egui::pos2(x, rect.bottom() + 1.0)], Stroke::new(2.0, crate::theme::GIZ));
+            p.line_segment([egui::pos2(x, rect.top() - 1.0), egui::pos2(x, rect.bottom() + 1.0)], Stroke::new(2.0, crate::theme::GIZ()));
         }
     }
     resp

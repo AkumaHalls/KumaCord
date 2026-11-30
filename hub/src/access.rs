@@ -80,6 +80,10 @@ pub struct Rules {
     gone_private: HashMap<ChannelId, PrivateAccess>,
     /// Every account's effective role (an account not in here is a new Membro).
     roles: HashMap<UserId, Role>,
+    /// The editable `@everyone` base (v1.2).
+    everyone: u64,
+    /// Each account's union of custom-role permissions (v1.2), for the `VIEW_CHANNEL` check.
+    custom: HashMap<UserId, u64>,
 }
 
 impl Rules {
@@ -88,8 +92,28 @@ impl Rules {
         self.roles.get(&user).copied().unwrap_or(Role::Member)
     }
 
-    /// May `user` see channel `ch`? The one access check of the hub.
+    /// `user`'s effective permission mask, from the same sources the hub's endpoints use.
+    pub fn perms(&self, user: UserId) -> u64 {
+        crate::perms::compose(self.role(user), self.everyone, self.custom.get(&user).copied().unwrap_or(0))
+    }
+
+    /// May `user` do `bit` in channel `ch`? Seeing the channel is part of it: an action on a
+    /// channel somebody cannot see answers `404`, never "no permission".
+    pub fn may(&self, user: UserId, ch: ChannelId, bit: u64) -> bool {
+        self.can_see(user, ch) && self.perms(user) & bit != 0
+    }
+
+    /// A server-wide permission (no channel): attachments, emoji, roles.
+    pub fn may_anywhere(&self, user: UserId, bit: u64) -> bool {
+        self.perms(user) & bit != 0
+    }
+
+    /// May `user` see channel `ch`? The one access check of the hub. v1.2: a member without
+    /// `VIEW_CHANNEL` sees no channel at all (the same 404 as a private channel without access).
     pub fn can_see(&self, user: UserId, ch: ChannelId) -> bool {
+        if self.perms(user) & vox_proto::perm::VIEW_CHANNEL == 0 {
+            return false;
+        }
         let list = match self.channels.get(&ch) {
             Some(p) => p.as_ref(),
             None => self.gone_private.get(&ch),
@@ -111,7 +135,7 @@ impl Rules {
             }
         }
         gone_private.retain(|id, _| !channels.contains_key(id));
-        Rules { channels, gone_private, roles: self.roles.clone() }
+        Rules { channels, gone_private, roles: self.roles.clone(), everyone: self.everyone, custom: self.custom.clone() }
     }
 }
 
@@ -138,7 +162,24 @@ impl Access {
         if g.roles == roles {
             return false;
         }
-        *g = Arc::new(Rules { channels: g.channels.clone(), gone_private: g.gone_private.clone(), roles });
+        *g = Arc::new(Rules { channels: g.channels.clone(), gone_private: g.gone_private.clone(), roles, everyone: g.everyone, custom: g.custom.clone() });
+        true
+    }
+
+    /// v1.2: the editable `@everyone` base and every account's custom-role permissions.
+    /// Returns whether the effective access changed (then the connections recompute their view).
+    pub(crate) fn set_perms(&self, everyone: u64, custom: HashMap<UserId, u64>) -> bool {
+        let mut g = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        if g.everyone == everyone && g.custom == custom {
+            return false;
+        }
+        *g = Arc::new(Rules {
+            channels: g.channels.clone(),
+            gone_private: g.gone_private.clone(),
+            roles: g.roles.clone(),
+            everyone,
+            custom,
+        });
         true
     }
 }
@@ -172,20 +213,26 @@ pub fn voice_view(rules: &Rules, recipient: UserId, member: UserId, ch: Option<C
 
 // ---------------------------------------------------------------- roles
 
-/// Every account's effective role, from the database.
-async fn load_roles(s: &AppState) -> anyhow::Result<HashMap<UserId, Role>> {
+/// Every account's effective role, the editable base and each account's custom-role permissions,
+/// from the database (v1.2: one extra query each, never one per account).
+async fn load_roles(s: &AppState) -> anyhow::Result<(HashMap<UserId, Role>, u64, HashMap<UserId, u64>)> {
     let owner = s.owner();
     let rows = s.db.call(|c| db::list_users(c)).await?;
-    Ok(rows.iter().map(|r| (r.id, r.effective_role(&owner))).collect())
+    let everyone = s.db.call(|c| Ok(db::everyone_allow(c))).await?;
+    let custom = s.db.call(|c| db::custom_allow_all(c)).await?;
+    Ok((rows.iter().map(|r| (r.id, r.effective_role(&owner))).collect(), everyone, custom))
 }
 
-/// Read every account's role again (after a role change, a new owner, a personal password set or
-/// reset, a login); when anything changed, everybody's view is recomputed and whoever lost access
-/// is taken out of the voice room at once.
+/// Read every account's role, the base permissions and the custom grants again (after a role
+/// change, a new owner, a personal password set or reset, a login, or any edit to `@everyone` /
+/// the custom roles); when anything changed, everybody's view is recomputed and whoever lost
+/// access is taken out of the voice room at once.
 pub async fn reload_roles(s: &AppState) {
     match load_roles(s).await {
-        Ok(roles) => {
-            if s.set_roles(roles) {
+        Ok((roles, everyone, custom)) => {
+            let roles_changed = s.set_roles(roles);
+            let perms_changed = s.set_perms(everyone, custom);
+            if roles_changed || perms_changed {
                 enforce(s).await;
             }
         }
@@ -195,8 +242,9 @@ pub async fn reload_roles(s: &AppState) {
 
 /// At start (nothing to tell anybody yet).
 pub async fn init_roles(s: &AppState) -> anyhow::Result<()> {
-    let roles = load_roles(s).await?;
+    let (roles, everyone, custom) = load_roles(s).await?;
     s.access.set_roles(roles);
+    s.access.set_perms(everyone, custom);
     Ok(())
 }
 
@@ -405,6 +453,8 @@ mod tests {
     fn rules(list: &[Channel], roles: &[(UserId, Role)]) -> Rules {
         let mut r = Rules::default().with_channels(list);
         r.roles = roles.iter().copied().collect();
+        // v1.3: a default server is the old member matrix (VIEW_CHANNEL included).
+        r.everyone = vox_proto::perm::DEFAULT_EVERYONE;
         r
     }
 

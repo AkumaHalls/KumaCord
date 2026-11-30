@@ -205,10 +205,10 @@ impl HostUi {
 
 fn phase_text(p: &Phase) -> (String, egui::Color32) {
     match p {
-        Phase::Starting => ("Ligando...".into(), theme::AVISO),
-        Phase::Network => ("Abrindo as portas no roteador...".into(), theme::AVISO),
+        Phase::Starting => ("Ligando...".into(), theme::AVISO()),
+        Phase::Network => ("Abrindo as portas no roteador...".into(), theme::AVISO()),
         Phase::Running => ("Ligado".into(), GREEN),
-        Phase::Stopping => ("Desligando...".into(), theme::AVISO),
+        Phase::Stopping => ("Desligando...".into(), theme::AVISO()),
         Phase::Stopped => ("Desligado".into(), RED),
         Phase::Failed(e) => (format!("Não ligou: {e}"), RED),
     }
@@ -246,11 +246,11 @@ pub fn reach_text(st: &HostStatus) -> (String, egui::Color32) {
         ),
         (_, UpnpState::Mapped(m)) => {
             let bad: Vec<String> = m.failed.iter().map(|(p, n, why)| format!("{n} {} ({why})", p.name())).collect();
-            (format!("O roteador abriu só parte das portas; faltaram: {}. {manual}", bad.join(", ")), theme::AVISO)
+            (format!("O roteador abriu só parte das portas; faltaram: {}. {manual}", bad.join(", ")), theme::AVISO())
         }
-        (_, UpnpState::Unavailable(_)) => (format!("O roteador não aceitou abrir as portas sozinho (UPnP desligado ou sem suporte). {manual}"), theme::AVISO),
-        (_, UpnpState::Searching) => ("Procurando o roteador...".into(), theme::AVISO),
-        (_, UpnpState::Off) => ("Portas no roteador: não mexidas (modo de teste).".into(), theme::AVISO),
+        (_, UpnpState::Unavailable(_)) => (format!("O roteador não aceitou abrir as portas sozinho (UPnP desligado ou sem suporte). {manual}"), theme::AVISO()),
+        (_, UpnpState::Searching) => ("Procurando o roteador...".into(), theme::AVISO()),
+        (_, UpnpState::Off) => ("Portas no roteador: não mexidas (modo de teste).".into(), theme::AVISO()),
     }
 }
 
@@ -611,10 +611,10 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::M;
-                    ui.label(RichText::new(ph::HARD_DRIVES).font(theme::body(22.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(ph::HARD_DRIVES).font(theme::body(22.0)).color(theme::NEVOA()));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add(egui::Label::new(RichText::new(&st.name).font(theme::display(size::TITLE)).color(theme::GIZ)).truncate().selectable(false));
+                        ui.add(egui::Label::new(RichText::new(&st.name).font(theme::display(size::TITLE)).color(theme::GIZ())).truncate().selectable(false));
                         status_line(ui, &text, color);
                     });
                 });
@@ -669,9 +669,9 @@ impl App {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
                     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
                     row.spacing_mut().item_spacing.x = space::M;
-                    row.label(RichText::new(ph::HARD_DRIVES).font(theme::body(size::ICON)).color(theme::NEVOA));
-                    row.add(egui::Label::new(RichText::new(&h.name).font(theme::semibold(13.5)).color(theme::GIZ)).truncate().selectable(false));
-                    row.label(RichText::new(format!("porta {}", h.ports.hub)).font(theme::body(12.0)).color(theme::NEVOA));
+                    row.label(RichText::new(ph::HARD_DRIVES).font(theme::body(size::ICON)).color(theme::NEVOA()));
+                    row.add(egui::Label::new(RichText::new(&h.name).font(theme::semibold(13.5)).color(theme::GIZ())).truncate().selectable(false));
+                    row.label(RichText::new(format!("porta {}", h.ports.hub)).font(theme::body(12.0)).color(theme::NEVOA()));
                     row.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add_enabled_ui(!busy, |ui| ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Abrir")).inner.clicked() {
                             open = Some(h.clone());
@@ -805,11 +805,11 @@ impl App {
                 let (text, color) = phase_text(&st.phase);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::M;
-                    ui.label(RichText::new(ph::HARD_DRIVES).font(theme::body(24.0)).color(theme::NEVOA));
+                    ui.label(RichText::new(ph::HARD_DRIVES).font(theme::body(24.0)).color(theme::NEVOA()));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("Meu servidor").font(theme::body(12.5)).color(theme::NEVOA));
-                        ui.add(egui::Label::new(RichText::new(&st.name).font(theme::display(size::HEADING)).color(theme::GIZ)).truncate().selectable(false));
+                        ui.label(RichText::new("Meu servidor").font(theme::body(12.5)).color(theme::NEVOA()));
+                        ui.add(egui::Label::new(RichText::new(&st.name).font(theme::display(size::HEADING)).color(theme::GIZ())).truncate().selectable(false));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         ui.add_space(space::M);
@@ -837,21 +837,20 @@ impl App {
         ui_kit::section(ui, "Endereços");
         ui_kit::group_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let value = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).color(theme::GIZ));
-            let mono = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).monospace().color(theme::GIZ));
+            let value = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).color(theme::GIZ()));
+            let mono = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).monospace().color(theme::GIZ()));
             ui_kit::info_row(ui, label_w, "Portas", |ui| value(ui, st.ports.map(|p| p.describe()).unwrap_or_else(|| "...".into())));
             ui_kit::info_row(ui, label_w, "Na rede de casa", |ui| mono(ui, st.lan.map(|(ip, _)| ip.to_string()).unwrap_or_else(|| "?".into())));
-            let public = match (st.public_ipv4(), st.public_v6) {
-                (Some(v4), _) => v4.to_string(),
-                (None, Some(v6)) => v6.to_string(),
-                (None, None) => "não descoberto".into(),
-            };
-            ui_kit::info_row(ui, label_w, "Endereço público", |ui| mono(ui, public));
+            // v1.9: the address itself is never on screen (it travels inside the invite).
+            let public = if st.public_ipv4().is_some() || st.public_v6.is_some() { "oculto".to_string() } else { "não descoberto".to_string() };
+            ui_kit::info_row(ui, label_w, "Endereço público", |ui| {
+                ui.label(RichText::new(public).color(theme::GIZ())).on_hover_text("O endereço não aparece na interface: ele vai no convite.");
+            });
             let online = if mine { self.online.len().to_string() } else { "entre no servidor para ver".into() };
             ui_kit::info_row(ui, label_w, "Pessoas online", |ui| value(ui, online));
             ui_kit::info_row(ui, label_w, "Senha do servidor", |ui| {
                 if self.host.show_password {
-                    ui.label(RichText::new(&st.password).monospace().color(theme::GIZ));
+                    ui.label(RichText::new(&st.password).monospace().color(theme::GIZ()));
                     if ui_kit::button_sized(ui, Kind::Ghost, Size::Small, Some(ph::COPY), "Copiar").clicked() {
                         ui.ctx().copy_text(st.password.clone());
                     }
@@ -944,9 +943,9 @@ impl App {
             if let Some((_, code)) = self.host.inv.last.clone() {
                 ui.add_space(space::M);
                 ui_kit::body_text(ui, "Convite pronto! Mande este código para os amigos (WhatsApp, Discord...). Eles colam no campo \"Servidor ou convite\" do KumaCord:");
-                egui::Frame::new().fill(theme::FUNDO).corner_radius(theme::radius::ROW).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                egui::Frame::new().fill(theme::FUNDO()).corner_radius(theme::radius::ROW).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&code).monospace().color(theme::GIZ)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&code).monospace().color(theme::GIZ())).wrap());
                 });
                 ui.horizontal(|ui| {
                     if ui_kit::button(ui, Kind::Secondary, Some(ph::COPY), "Copiar convite").clicked() {
@@ -1011,22 +1010,22 @@ impl App {
         };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
         if resp.hovered() {
-            ui.painter().rect_filled(rect, theme::radius::ROW, theme::ROW_HOVER);
+            ui.painter().rect_filled(rect, theme::radius::ROW, theme::ROW_HOVER());
         }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut row;
         ui.spacing_mut().item_spacing.x = space::M;
-        let fg = if active { theme::GIZ } else { theme::NEVOA };
-        ui.label(RichText::new(ph::ENVELOPE_SIMPLE).font(theme::body(size::ICON)).color(theme::NEVOA));
+        let fg = if active { theme::GIZ() } else { theme::NEVOA() };
+        ui.label(RichText::new(ph::ENVELOPE_SIMPLE).font(theme::body(size::ICON)).color(theme::NEVOA()));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new(format!("#{} por {}", i.id, i.created_by_name)).font(theme::semibold(13.5)).color(fg));
-            ui.label(RichText::new(format!("{uses} · {until}")).font(theme::body(12.0)).color(theme::NEVOA));
+            ui.label(RichText::new(format!("{uses} · {until}")).font(theme::body(12.0)).color(theme::NEVOA()));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = space::S;
             if !active {
-                ui_kit::pill(ui, &until, theme::MOVEL, theme::NEVOA);
+                ui_kit::pill(ui, &until, theme::MOVEL(), theme::NEVOA());
                 return;
             }
             if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Revogar").on_hover_text("Ninguém mais entra com este convite (quem já entrou continua)").clicked() {
@@ -1053,14 +1052,28 @@ fn status_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 4.0, color);
-        ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.5)).color(color)).wrap());
+        // The dot keeps the bright green/red; the label takes the ink that reads on the light theme.
+        let ink = if color == theme::ONLINE {
+            theme::ONLINE_TINTA()
+        } else if color == theme::AO_VIVO {
+            theme::AO_VIVO_TINTA()
+        } else {
+            color
+        };
+        ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.5)).color(ink)).wrap());
     });
 }
 
 /// The server's state as a pill (the panel's head).
 fn status_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    let fill = if color == theme::ONLINE { egui::Color32::from_rgb(0x1E, 0x3A, 0x2E) } else if color == theme::AO_VIVO { theme::PERIGO_FUNDO } else { theme::MOVEL };
-    ui_kit::pill(ui, text, fill, color);
+    let (fill, ink) = if color == theme::ONLINE {
+        (theme::ONLINE_FUNDO(), theme::ONLINE_TINTA())
+    } else if color == theme::AO_VIVO {
+        (theme::PERIGO_FUNDO(), theme::AO_VIVO_TINTA())
+    } else {
+        (theme::MOVEL(), color)
+    };
+    ui_kit::pill(ui, text, fill, ink);
 }
 
 /// A notice in the kit's frame: its icon, the text.

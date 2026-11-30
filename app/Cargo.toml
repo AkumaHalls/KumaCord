@@ -23,6 +23,8 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The identity key file and the `kc1s.` codes (v1.9) are base64url.
+base64 = "0.22"
 raw-window-handle = "0.6"
 # Auto-update (o modelo KumaDrive, nativo): busca o feed da release e baixa o
 # instalador. Mesma stack TLS do restante do app (rustls; bloqueante numa thread própria).

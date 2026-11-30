@@ -148,6 +148,9 @@ async fn recv_opt_unbounded<T>(rx: &mut Option<mpsc::UnboundedReceiver<T>>) -> O
 
 #[tokio::main]
 async fn main() {
+    // Same reason as the app: rustls 0.23 carries AWS-LC (LiveKit) and ring (hub/WebSocket)
+    // side by side, and refuses to pick. The CLI talks TLS too.
+    vox_client_core::install_crypto_provider();
     let args = Args::parse();
     let _log = vox_log::init("client", args.log_dir.as_deref(), true);
     if let Err(e) = run(args).await {
@@ -285,6 +288,7 @@ impl App {
             others_muted: false,
             gate: None,
             noise: None,
+            e2ee_key: None,
         }
     }
 
@@ -707,7 +711,7 @@ impl App {
                 if text.is_empty() {
                     bail!("empty message");
                 }
-                tx.send(ClientEvent::SendMessage { channel_id: id, content: text, mentions: vec![], reply_to: None, reply_mention: false })?;
+                tx.send(ClientEvent::SendMessage { channel_id: id, content: text, mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false })?;
             }
             "channels" => {
                 let hub = self.hub.clone().ok_or_else(|| anyhow!("needs hub mode"))?;

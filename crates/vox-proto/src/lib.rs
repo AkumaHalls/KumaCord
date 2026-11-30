@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 mod attachment;
 mod chat;
 mod dm;
+mod e2ee;
 mod ids;
 mod invite;
 mod profile;
@@ -21,6 +22,7 @@ mod sound;
 pub use attachment::*;
 pub use chat::*;
 pub use dm::*;
+pub use e2ee::*;
 pub use ids::*;
 pub use invite::*;
 pub use profile::*;
@@ -80,6 +82,17 @@ pub const ERR_TOO_MANY_ATTEMPTS: &str = "too many attempts";
 /// ([`SetPasswordRequest::owner_code`]). Added after v0.6.1 (older apps show the text).
 pub const ERR_OWNER_PROOF_REQUIRED: &str =
     "owner proof required: set the owner's first personal password from the server PC (127.0.0.1) or with the code shown in the server window";
+
+// ---- v1.3: the role matrix, enforced (403 answers; the app shows them in Portuguese)
+
+/// `403`: the account's roles do not allow sending messages in that channel.
+pub const ERR_NO_SEND_MESSAGES: &str = "no permission: send messages";
+/// `403`: the account's roles do not allow attaching images/files.
+pub const ERR_NO_ATTACH: &str = "no permission: attach files";
+/// `403`: the account's roles do not allow adding reactions.
+pub const ERR_NO_REACT: &str = "no permission: add reactions";
+/// `403`: the account's roles do not allow joining voice channels.
+pub const ERR_NO_CONNECT: &str = "no permission: connect";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
@@ -223,6 +236,14 @@ pub mod perm {
     pub const VIEW_AUDIT: u64 = 1 << 18;
     /// Reset personal passwords (and see the one-time codes).
     pub const RESET_PASSWORDS: u64 = 1 << 19;
+    /// Upload, rename and delete the server's custom emojis.
+    pub const MANAGE_EMOJIS: u64 = 1 << 21;
+    /// Upload new custom emojis (Discord's `CREATE_GUILD_EXPRESSIONS`). Renaming and deleting
+    /// somebody else's still needs [`MANAGE_EMOJIS`] (Discord's `MANAGE_GUILD_EXPRESSIONS`).
+    pub const CREATE_EMOJIS: u64 = 1 << 22;
+    /// Send `@todos`, which notifies the whole server (Discord's `MENTION_EVERYONE`).
+    pub const MENTION_EVERYONE: u64 = 1 << 23;
+
     /// Everything above — and it cannot be taken from someone by a lower hand.
     pub const ADMINISTRATOR: u64 = 1 << 20;
 
@@ -230,12 +251,27 @@ pub mod perm {
     pub const GRANTABLE: u64 = VIEW_CHANNEL | SEND_MESSAGES | ATTACH | REACT | CONNECT | SPEAK | VIDEO | STREAM
         | DELETE_MESSAGES | MUTE_MEMBERS | MOVE_MEMBERS | STOP_STREAMS | DISCONNECT | BAN_MEMBERS
         | MANAGE_CHANNELS | MANAGE_INVITES | MANAGE_ROLES | MANAGE_BADGES | VIEW_AUDIT | RESET_PASSWORDS
-        | ADMINISTRATOR;
+        | MANAGE_EMOJIS | CREATE_EMOJIS | MENTION_EVERYONE | ADMINISTRATOR;
+
+    /// What `@everyone` starts with. The old fixed member matrix plus the one power Discord's own
+    /// `@everyone` role carries and this hub now enforces (`MENTION_EVERYONE`). An admin can clear
+    /// any of these and hand them back through custom roles, which is Discord's allow model.
+    /// `CREATE_EMOJIS` is deliberately *not* here: Discord gives `Create Expressions` to staff
+    /// roles, not to `@everyone` by default, and a server that wants it can grant it through a role.
+    pub const DEFAULT_EVERYONE: u64 =
+        VIEW_CHANNEL | SEND_MESSAGES | ATTACH | REACT | CONNECT | SPEAK | VIDEO | STREAM | MENTION_EVERYONE;
+
+    /// The bits the fixed Moderador ladder adds on top of `@everyone`.
+    pub const MODERATOR_BASE: u64 = DELETE_MESSAGES | MUTE_MEMBERS | MOVE_MEMBERS | STOP_STREAMS | DISCONNECT;
 }
 
 /// One custom role (v1.1): a name, a colour, a rank and the permissions it grants.
 /// Positions order them for display (the highest paints the member's name); they have
 /// nothing to do with the fixed `Role` ladder, which stays above them.
+///
+/// v1.3 follows Discord's own role shape with three display fields (`hoist`, `mentionable`,
+/// `unicode_emoji`). They are all `#[serde(default)]`, so a role written by an older hub still
+/// parses here and a role written here still parses in an older client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomRole {
     pub id: i64,
@@ -247,8 +283,42 @@ pub struct CustomRole {
     pub position: i64,
     /// The permissions it grants ([`perm`] bits).
     pub allow: u64,
+    /// Discord's `hoist`: the member list gives this role its own heading and groups its
+    /// members there instead of leaving them all in one flat list.
+    #[serde(default)]
+    pub hoist: bool,
+    /// Discord's `mentionable`: anybody may write `@<role name>` and notify its members.
+    /// Without it only the people with [`perm::MANAGE_ROLES`] can mention the role.
+    #[serde(default)]
+    pub mentionable: bool,
+    /// Discord's `unicode_emoji`: one emoji drawn before the role's name in the member list
+    /// and in the role picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
 }
 
+
+/// One custom emoji of the server (Discord-style): a name (the `:name:` token used in text
+/// and reactions) and the stored image, fetched from `GET /api/emojis/{id}`. The hub
+/// normalises every upload to a square PNG, so clients can cache it by id forever.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomEmoji {
+    pub id: i64,
+    /// 2-32 characters, lowercase `[a-z0-9_]`, unique in the server.
+    pub name: String,
+    /// Kept for protocol parity with Discord; this hub stores a still PNG.
+    #[serde(default)]
+    pub animated: bool,
+    /// Who uploaded it (`None`: the host console / a deleted account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<UserId>,
+}
+
+/// `POST /api/emojis/{id}/rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmojiRenameRequest {
+    pub name: String,
+}
 
 /// The badge bits of [`User::flags`] (v1.1). The classic Discord badges whose art we
 /// ship (`app/assets/badges/`), plus the tenure ladder and the "first members" award.
@@ -715,11 +785,24 @@ pub struct BanInfo {
 
 /// `POST /api/admin/custom-roles` (create) and `POST /api/admin/custom-roles/{id}`
 /// (update): everything a [`CustomRole`] is, minus the id (the update's URL carries it).
+/// The three v1.3 display fields default, so an older client's request stays valid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomRoleRequest {
     pub name: String,
     pub color: String,
     pub position: i64,
+    pub allow: u64,
+    #[serde(default)]
+    pub hoist: bool,
+    #[serde(default)]
+    pub mentionable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+}
+
+/// `POST /api/admin/everyone-permissions` (v1.2): the new `@everyone` mask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EveryonePermissionsRequest {
     pub allow: u64,
 }
 
@@ -928,6 +1011,12 @@ pub const AUDIT_ROLE_CREATE: &str = "role_create";
 pub const AUDIT_ROLE_UPDATE: &str = "role_update";
 pub const AUDIT_ROLE_DELETE: &str = "role_delete";
 pub const AUDIT_ROLE_ASSIGN: &str = "role_assign";
+/// v1.2: an admin edited the `@everyone` base mask.
+pub const AUDIT_EVERYONE_PERMISSIONS: &str = "everyone_permissions";
+/// v1.2: the server's custom emoji list changed.
+pub const AUDIT_EMOJI_CREATE: &str = "emoji_create";
+pub const AUDIT_EMOJI_RENAME: &str = "emoji_rename";
+pub const AUDIT_EMOJI_DELETE: &str = "emoji_delete";
 pub const AUDIT_RESET_PASSWORD: &str = "reset_password";
 pub const AUDIT_CHANNEL_CREATE: &str = "channel_create";
 pub const AUDIT_CHANNEL_RENAME: &str = "channel_rename";
@@ -1159,7 +1248,9 @@ impl LinkPreview {
 pub enum ClientEvent {
     /// A plain chat message. `mentions`, `reply_to` and `reply_mention` (v0.8, no protocol bump;
     /// see [`chat`](crate::chat)) are absent when unused, so the JSON is byte-identical to before;
-    /// an older hub ignores them.
+    /// an older hub ignores them. `mention_everyone` (v1.9) says the (sealed) text carries
+    /// `@todos`: only a client that can read the text knows, and the hub still requires the
+    /// [`perm::MENTION_EVERYONE`](crate::perm::MENTION_EVERYONE) bit from the author.
     SendMessage {
         channel_id: ChannelId,
         content: String,
@@ -1169,6 +1260,8 @@ pub enum ClientEvent {
         reply_to: Option<MessageId>,
         #[serde(default, skip_serializing_if = "is_false")]
         reply_mention: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mention_everyone: bool,
     },
     /// Client tells the hub which voice channel it is in (None = left). Hub fans it out.
     /// `camera` (added in v0.4.x, no protocol bump) says the sender's webcam is on; `default`
@@ -1258,6 +1351,14 @@ pub enum ServerEvent {
         /// sections in the sidebar. An older client logs and skips it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         categories: Option<Vec<ChannelCategory>>,
+        /// v1.2: the base permissions of `@everyone` (absent: a hub without editable base
+        /// permissions — the client then assumes [`perm::DEFAULT_EVERYONE`]). Custom roles
+        /// add to these, exactly like Discord's allow bits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        everyone_allow: Option<u64>,
+        /// v1.2: the server's custom emojis (absent: a hub without them).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emojis: Option<Vec<CustomEmoji>>,
         /// 2026-11-11: what this hub knows beyond v1.1 (absent: an older hub). An older client
         /// ignores it and keeps the v1.1 behaviour.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1285,6 +1386,11 @@ pub enum ServerEvent {
     /// the full new list, to everybody. An older client logs and skips it, and its own
     /// fixed-channel UI keeps working unchanged.
     CategoriesChanged { categories: Vec<ChannelCategory> },
+    /// v1.2: the base permissions of `@everyone` changed (an admin toggled one): the new
+    /// mask, to everybody. Clients recompute what they gate; the hub already enforces it.
+    EveryonePermissionsChanged { everyone_allow: u64 },
+    /// v1.2: the custom emojis changed (upload, rename, delete): the full new list.
+    EmojisChanged { emojis: Vec<CustomEmoji> },
     /// Only to the target: a moderator acted on you.
     Moderated { action: ModAction, by: User },
     // ---- soundboard, no protocol bump (older clients log and skip events they do not know)
@@ -1429,7 +1535,7 @@ mod tests {
         let ev = ServerEvent::VoiceStateChanged { member: m.clone() };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(matches!(serde_json::from_str::<v020::ServerEvent>(&json), Ok(v020::ServerEvent::VoiceStateChanged { .. })));
-        let ready = ServerEvent::Ready { user: user(1), channels: vec![], online: vec![user(1)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None };
+        let ready = ServerEvent::Ready { user: user(1), channels: vec![], online: vec![user(1)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None };
         let json = serde_json::to_string(&ready).unwrap();
         assert!(matches!(serde_json::from_str::<v020::ServerEvent>(&json), Ok(v020::ServerEvent::Ready { .. })));
     }
@@ -1462,6 +1568,8 @@ mod tests {
             custom_roles: None,
             categories: None,
             features: None,
+            everyone_allow: None,
+            emojis: None,
         };
         let json = serde_json::to_string(&ready).unwrap();
         assert!(!json.contains("features"), "{json}");
@@ -1687,6 +1795,8 @@ mod tests {
             custom_roles: None,
             categories: None,
             features: None,
+            everyone_allow: None,
+            emojis: None,
         };
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&serde_json::to_string(&ready).unwrap()), Ok(v041::ServerEvent::Ready { .. })));
         let msg = Message { id: MessageId(1), channel_id: ChannelId(1), author: admin.clone(), content: "oi".into(), created_at_ms: 5, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
@@ -1949,7 +2059,7 @@ mod tests {
         assert_eq!((old.user, old.channel_id, old.streaming), (user(4), Some(ChannelId(5)), true));
         let ev = serde_json::to_string(&ServerEvent::VoiceStateChanged { member: m.clone() }).unwrap();
         assert!(matches!(serde_json::from_str::<v050::ServerEvent>(&ev), Ok(v050::ServerEvent::VoiceStateChanged { .. })));
-        let ready = serde_json::to_string(&ServerEvent::Ready { user: user(4), channels: vec![], online: vec![user(4)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None }).unwrap();
+        let ready = serde_json::to_string(&ServerEvent::Ready { user: user(4), channels: vec![], online: vec![user(4)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None }).unwrap();
         assert!(matches!(serde_json::from_str::<v050::ServerEvent>(&ready), Ok(v050::ServerEvent::Ready { voice, .. }) if voice.len() == 1));
     }
 
@@ -2059,7 +2169,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Channel>(&only_staff).unwrap().private, Some(PrivateAccess::default()));
         // Inside the events an old app parses.
         for ev in [
-            ServerEvent::Ready { user: user(1), channels: vec![ch.clone()], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None },
+            ServerEvent::Ready { user: user(1), channels: vec![ch.clone()], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None },
             ServerEvent::ChannelsChanged { channels: vec![ch.clone(), channel(6, None)] },
         ] {
             let json = serde_json::to_string(&ev).unwrap();

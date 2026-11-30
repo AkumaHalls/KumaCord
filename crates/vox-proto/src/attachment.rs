@@ -118,6 +118,9 @@ pub struct SendMessageRequest {
     pub reply_to: Option<crate::MessageId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply_mention: bool,
+    /// v1.9: the sealed text carries `@todos` (the hub cannot read it to find out).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mention_everyone: bool,
 }
 
 /// The line an older app shows for `n` images: `[imagem]`, `[2 imagens]`.

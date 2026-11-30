@@ -56,12 +56,12 @@ pub fn button_colors(kind: Kind, hovered: bool, pressed: bool) -> (Color32, Colo
     let pick = |idle, hover, down| if pressed { down } else if hovered { hover } else { idle };
     match kind {
         Kind::Primary => (pick(theme::ABAJUR, theme::ABAJUR_HOVER, theme::ABAJUR_PRESSED), theme::ABAJUR_TINTA),
-        Kind::Secondary => (pick(theme::MOVEL, theme::MOVEL_HOVER, theme::MOVEL_PRESSED), theme::GIZ),
-        Kind::Ghost => (pick(Color32::TRANSPARENT, theme::MOVEL, theme::MOVEL_PRESSED), if hovered || pressed { theme::GIZ } else { theme::NEVOA }),
+        Kind::Secondary => (pick(theme::MOVEL(), theme::MOVEL_HOVER(), theme::MOVEL_PRESSED()), theme::GIZ()),
+        Kind::Ghost => (pick(Color32::TRANSPARENT, theme::MOVEL(), theme::MOVEL_PRESSED()), if hovered || pressed { theme::GIZ() } else { theme::NEVOA() }),
         // Discord's destructive ladder (see `theme::DANGER_IDLE`): white on the old idle red
         // measured 3.77:1 — a fail for text. Each step below the idle is darker, so hover and
         // pressed only gain contrast. `AO_VIVO` stays for icons, dots and outlines, where 3:1 is enough.
-        Kind::Danger => (pick(theme::DANGER_IDLE, theme::AO_VIVO_PRESSED, theme::PERIGO_FUNDO), Color32::WHITE),
+        Kind::Danger => (pick(theme::DANGER_IDLE, theme::AO_VIVO_PRESSED, theme::PERIGO_FUNDO()), Color32::WHITE),
     }
 }
 
@@ -87,13 +87,13 @@ pub fn button_sized(ui: &mut Ui, kind: Kind, sz: Size, icon: Option<&str>, text:
         let (mut fill, mut fg) = button_colors(kind, resp.hovered(), pressed);
         if !ui.is_enabled() {
             // Disabled: every kind goes quiet the same way (readable, clearly not clickable).
-            fill = if kind == Kind::Ghost { Color32::TRANSPARENT } else { theme::MOVEL_PRESSED };
-            fg = theme::NEVOA.gamma_multiply(0.7);
+            fill = if kind == Kind::Ghost { Color32::TRANSPARENT } else { theme::MOVEL_PRESSED() };
+            fg = theme::NEVOA().gamma_multiply(0.7);
         }
         let painter = ui.painter();
         painter.rect_filled(rect, radius::BUTTON, fill);
         if resp.has_focus() {
-            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ), StrokeKind::Inside);
+            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ()), StrokeKind::Inside);
         }
         let mut x = rect.center().x - content / 2.0;
         if let Some(g) = glyph {
@@ -127,10 +127,10 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hover: &str, state: IconState) -> Re
     if ui.is_rect_visible(rect) {
         let pressed = resp.is_pointer_button_down_on();
         let (fill, fg) = button_colors(Kind::Ghost, resp.hovered(), pressed);
-        let fill = if state == IconState::On && fill == Color32::TRANSPARENT { theme::MOVEL } else { fill };
+        let fill = if state == IconState::On && fill == Color32::TRANSPARENT { theme::MOVEL() } else { fill };
         let fg = match state {
             IconState::Off => theme::AO_VIVO,
-            IconState::On => theme::GIZ,
+            IconState::On => theme::GIZ(),
             IconState::Normal => fg,
         };
         let fg = if ui.is_enabled() { fg } else { fg.gamma_multiply(0.5) };
@@ -139,7 +139,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hover: &str, state: IconState) -> Re
         // glyph would read as a lozenge, and Discord's own icon buttons are `sm`.
         painter.rect_filled(rect, radius::BUTTON, fill);
         if resp.has_focus() {
-            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ), StrokeKind::Inside);
+            painter.rect_stroke(rect, radius::BUTTON, Stroke::new(stroke::FOCUS, theme::GIZ()), StrokeKind::Inside);
         }
         painter.text(rect.center(), Align2::CENTER_CENTER, icon, theme::body(18.0), fg);
     }
@@ -218,16 +218,16 @@ fn sidebar_row_sense(ui: &mut Ui, row: Row<'_>, sense: Sense) -> (Response, Draw
     let layout = notify::row_layout(rect, icon_x + 18.0 + space::M, count_w, row.count > 0 && row.mentions > 0, 0.0);
     let painter = ui.painter_at(rect);
     if row.selected {
-        painter.rect_filled(rect, radius::ROW, theme::ROW_SELECTED);
+        painter.rect_filled(rect, radius::ROW, theme::ROW_SELECTED());
     } else if resp.hovered() || resp.is_pointer_button_down_on() {
-        painter.rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+        painter.rect_filled(rect, radius::ROW, theme::ROW_HOVER());
     }
     // Keyboard focus: without it every row here is reachable by Tab and invisible while focused.
     if resp.has_focus() {
-        painter.rect_stroke(rect, radius::ROW, Stroke::new(stroke::FOCUS, theme::GIZ), StrokeKind::Inside);
+        painter.rect_stroke(rect, radius::ROW, Stroke::new(stroke::FOCUS, theme::GIZ()), StrokeKind::Inside);
     }
     let strong = row.selected || row.unread || resp.hovered();
-    let color = if strong { theme::GIZ } else { theme::NEVOA };
+    let color = if strong { theme::GIZ() } else { theme::NEVOA() };
     painter.text(Pos2::new(icon_x, rect.center().y), Align2::LEFT_CENTER, row.icon, theme::body(size::ICON), color);
     let font = if row.unread { theme::semibold(ROW_FONT) } else { theme::body(ROW_FONT) };
     let g = notify::fit_name(&painter, row.name, font, color, layout.name.width());
@@ -254,8 +254,8 @@ fn sidebar_row_sense(ui: &mut Ui, row: Row<'_>, sense: Sense) -> (Response, Draw
 /// The counter (chalk pill) and the "@" (lamp pill) of a laid-out row.
 pub fn paint_badges(painter: &egui::Painter, l: &notify::RowLayout, unread: u32) {
     if let Some(pill) = l.count {
-        painter.rect_filled(pill, PILL_H / 2.0, theme::GIZ);
-        painter.text(pill.center(), Align2::CENTER_CENTER, notify::count_text(unread), theme::semibold(PILL_FONT), theme::NOITE);
+        painter.rect_filled(pill, PILL_H / 2.0, theme::GIZ());
+        painter.text(pill.center(), Align2::CENTER_CENTER, notify::count_text(unread), theme::semibold(PILL_FONT), theme::NOITE());
     }
     if let Some(at) = l.mention {
         painter.rect_filled(at, PILL_H / 2.0, theme::ABAJUR);
@@ -263,16 +263,87 @@ pub fn paint_badges(painter: &egui::Painter, l: &notify::RowLayout, unread: u32)
     }
 }
 
+// ---------------------------------------------------------------- slider
+
+/// Discord's slider: an 8 px rounded track — filled in [`theme::ABAJUR`], the rest in
+/// [`theme::TRILHO`] — and a 16 px white knob. `value` runs 0.0..=1.0; click or drag to move it.
+pub fn slider(ui: &mut Ui, value: &mut f64, width: f32) -> Response {
+    let enabled = ui.is_enabled();
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
+    let rail = Rect::from_center_size(rect.center(), Vec2::new(width, 8.0));
+    if enabled && (resp.is_pointer_button_down_on() || resp.clicked()) {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let t = ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+            if (t - *value as f32).abs() > 1e-4 {
+                *value = t as f64;
+                resp.mark_changed();
+            }
+        }
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+        let t = *value as f32;
+        p.rect_filled(rail, CornerRadius::same(4), fade(theme::TRILHO()));
+        let mut filled = rail;
+        filled.max.x = egui::lerp(rail.left()..=rail.right(), t);
+        p.rect_filled(filled, CornerRadius::same(4), fade(theme::ABAJUR));
+        let x = egui::lerp((rail.left() + 4.0)..=(rail.right() - 4.0), t);
+        p.circle_filled(Pos2::new(x, rail.center().y), 8.0, fade(Color32::WHITE));
+    }
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 // ---------------------------------------------------------------- headers, pills, tags
 
 /// A section header: sentence case, in the display font, quiet (never ALL CAPS).
 pub fn section(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Label::new(RichText::new(text).font(theme::display(size::SECTION)).color(theme::NEVOA)).selectable(false))
+    ui.add(egui::Label::new(RichText::new(text).font(theme::display(size::SECTION)).color(theme::NEVOA())).selectable(false))
 }
 
 /// A small title (dialog parts, the home screen's list).
 pub fn title(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Label::new(RichText::new(text).font(theme::display(size::TITLE)).color(theme::GIZ)).selectable(false))
+    ui.add(egui::Label::new(RichText::new(text).font(theme::display(size::TITLE)).color(theme::GIZ())).selectable(false))
+}
+
+// ---------------------------------------------------------------- switch
+
+/// Discord's toggle: a 40 × 24 pill, the knob on the left when off ([`theme::MOVEL`]) and on the
+/// right when on ([`theme::ABAJUR`]), animating between the two. `label` is drawn after the pill
+/// (pass "" inside a form row, whose label is already on the left). Clicking the pill or the
+/// label toggles it; `changed()` marks the frame it changed.
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let galley = (!label.is_empty()).then(|| ui.painter().layout_no_wrap(label.to_owned(), theme::body(15.5), theme::TEXTO()));
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(40.0 + text_w, 24.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let pill = Rect::from_min_size(rect.min, Vec2::new(40.0, 24.0));
+        let enabled = ui.is_enabled();
+        let fill = if !enabled {
+            theme::TRILHO()
+        } else if *on {
+            theme::ABAJUR
+        } else {
+            theme::DESLIGADO()
+        };
+        let fill = if enabled && resp.hovered() { fill.linear_multiply(1.08) } else { fill };
+        p.rect_filled(pill, CornerRadius::same(12), fill);
+        let x = egui::lerp((pill.left() + 12.0)..=(pill.right() - 12.0), t);
+        p.circle_filled(Pos2::new(x, pill.center().y), 8.0, if enabled { Color32::WHITE } else { theme::NEVOA_CLARA() });
+        if let Some(g) = galley {
+            p.galley(Pos2::new(pill.right() + 10.0, rect.center().y - g.size().y / 2.0), g, theme::TEXTO());
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Size of a pill with `text` (height 17, round ends).
@@ -341,7 +412,7 @@ pub fn avatar_initial(ui: &mut Ui, side: f32, initial: &str, color: Color32, spe
         let c = rect.center();
         let p = ui.painter();
         p.circle_filled(c, side / 2.0, color);
-        p.text(c, Align2::CENTER_CENTER, initial, theme::semibold(side * 0.42), theme::NOITE);
+        p.text(c, Align2::CENTER_CENTER, initial, theme::semibold(side * 0.42), theme::AVATAR_TINTA);
         if speaking {
             paint_speaking_ring(p, c, side / 2.0, bg);
         }
@@ -358,12 +429,12 @@ pub fn field<'t>(text: &'t mut dyn egui::TextBuffer) -> egui::TextEdit<'t> {
 
 /// The frame of a video card (radius 10, [`theme::MOVEL`]).
 pub fn card_frame() -> Frame {
-    Frame::new().fill(theme::MOVEL).corner_radius(radius::CARD)
+    Frame::new().fill(theme::MOVEL()).corner_radius(radius::CARD)
 }
 
 /// Paint a video card's background and, while its person speaks, the 2-point lamp border inside it.
 pub fn paint_card(painter: &egui::Painter, rect: Rect, speaking: bool) {
-    painter.rect_filled(rect, radius::CARD, theme::MOVEL);
+    painter.rect_filled(rect, radius::CARD, theme::MOVEL());
     if speaking {
         paint_card_speaking(painter, rect);
     }
@@ -378,7 +449,7 @@ pub fn paint_card_speaking(painter: &egui::Painter, rect: Rect) {
 /// "ao vivo" tag when `live`. Returns its rectangle.
 pub fn paint_card_label(painter: &egui::Painter, card: Rect, icon: Option<(&str, Color32)>, name: &str, live: bool) -> Rect {
     let font = theme::body(12.0);
-    let name_g = painter.layout_no_wrap(name.to_owned(), font, theme::GIZ);
+    let name_g = painter.layout_no_wrap(name.to_owned(), font, theme::GIZ());
     let icon_g = icon.map(|(i, c)| (painter.layout_no_wrap(i.to_owned(), theme::body(14.0), c), c));
     let live_s = if live { live_tag_size(painter) } else { Vec2::ZERO };
     let mut w = 16.0 + name_g.size().x;
@@ -400,7 +471,7 @@ pub fn paint_card_label(painter: &egui::Painter, card: Rect, icon: Option<(&str,
         x += gw + 6.0;
     }
     let nw = name_g.size().x;
-    p.galley(Pos2::new(x, cy - name_g.size().y / 2.0), name_g, theme::GIZ);
+    p.galley(Pos2::new(x, cy - name_g.size().y / 2.0), name_g, theme::GIZ());
     if live {
         x += nw + 6.0;
         paint_live_tag(&p, Rect::from_min_size(Pos2::new(x, cy - live_s.y / 2.0), live_s));
@@ -411,10 +482,10 @@ pub fn paint_card_label(painter: &egui::Painter, card: Rect, icon: Option<(&str,
 /// A popup / menu frame: [`theme::MOVEL`], hairline outline, radius 10 and the only shadow in the app.
 pub fn popup_frame(ui_style: &egui::Style) -> Frame {
     Frame::new()
-        .fill(theme::MENU)
-        .stroke(Stroke::new(stroke::HAIRLINE, Color32::from_rgb(0x1A, 0x1B, 0x1E)))
-        .corner_radius(radius::POPUP)
-        .inner_margin(Margin::same(6))
+        .fill(theme::MENU())
+        .stroke(Stroke::new(stroke::HAIRLINE, theme::NOITE()))
+        .corner_radius(8)
+        .inner_margin(Margin::same(4))
         .shadow(ui_style.visuals.popup_shadow)
 }
 
@@ -429,28 +500,28 @@ pub fn menu_row_ex(ui: &mut Ui, icon: &str, icon_color: Option<Color32>, text: &
     let w = ui.available_width().max(160.0);
     let id = ui.next_auto_id();
     let open = caret && egui::containers::menu::MenuState::from_ui(ui, |s, _| s.open_item == Some(egui::containers::menu::SubMenu::id_from_widget_id(id)));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() || open {
-            p.rect_filled(rect, 4, if danger { theme::PERIGO_FUNDO } else { theme::MOVEL });
+            p.rect_filled(rect, 4, if danger { theme::PERIGO_FUNDO() } else { theme::MOVEL() });
         }
         let on = ui.is_enabled();
-        let fg = if danger { theme::AO_VIVO } else { theme::GIZ };
+        let fg = if danger { theme::AO_VIVO_TINTA() } else { theme::GIZ() };
         let fg = if on { fg } else { fg.gamma_multiply(0.5) };
         let icon_fg = match icon_color {
             Some(c) => c,
             None if danger => fg,
-            None => theme::NEVOA,
+            None => theme::NEVOA(),
         };
         let icon_fg = if on { icon_fg } else { icon_fg.gamma_multiply(0.5) };
-        p.text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, icon, theme::body(size::ICON), icon_fg);
-        p.text(Pos2::new(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, text, theme::body(13.5), fg);
+        p.text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, icon, theme::body(18.0), icon_fg);
+        p.text(Pos2::new(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, text, theme::body(14.0), fg);
         if caret {
-            p.text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, ph::CARET_RIGHT, theme::body(14.0), theme::NEVOA);
+            p.text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, ph::CARET_RIGHT, theme::body(14.0), theme::NEVOA());
         }
         if resp.has_focus() {
-            p.rect_stroke(rect, radius::TAG, Stroke::new(stroke::FOCUS, theme::GIZ), StrokeKind::Inside);
+            p.rect_stroke(rect, radius::TAG, Stroke::new(stroke::FOCUS, theme::GIZ()), StrokeKind::Inside);
         }
     }
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
@@ -488,28 +559,28 @@ pub fn menu_sub(ui: &mut Ui, icon: &str, text: &str, why: Option<&str>, content:
 
 /// A choice in a submenu (a role, a status, an effect): a check in front of the current one.
 pub fn menu_choice(ui: &mut Ui, current: bool, text: &str) -> Response {
-    menu_row_ex(ui, if current { ph::CHECK } else { "" }, Some(theme::GIZ), text, false, false)
+    menu_row_ex(ui, if current { ph::CHECK } else { "" }, Some(theme::GIZ()), text, false, false)
 }
 
 /// The style of the app's menus: egui's menu style, with submenus in the same [`theme::MOVEL`]
 /// as [`popup_frame`] (a submenu's frame comes from its parent's `window_fill`).
 pub fn menu_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
-    style.visuals.window_fill = theme::MENU;
-    style.visuals.window_stroke = Stroke::new(stroke::HAIRLINE, theme::RISCO);
+    style.visuals.window_fill = theme::MENU();
+    style.visuals.window_stroke = Stroke::new(stroke::HAIRLINE, theme::RISCO());
     style.spacing.item_spacing.y = 1.0;
     // egui's own widgets (a checkbox's box, a slider's rail) are filled with [`theme::MOVEL`], the
     // menu's own colour, so they vanished in a menu: a step down to the wall's colour instead.
     for w in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.noninteractive] {
-        w.bg_fill = theme::MENU;
-        w.weak_bg_fill = theme::MENU;
+        w.bg_fill = theme::MENU();
+        w.weak_bg_fill = theme::MENU();
     }
 }
 
 /// A small heading inside a menu (a section of the person menu: "Transmissão", "Moderação").
 pub fn menu_heading(ui: &mut Ui, text: &str) {
     ui.add_space(space::S);
-    ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.0)).color(theme::NEVOA)).selectable(false));
+    ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.0)).color(theme::NEVOA())).selectable(false));
     ui.add_space(space::XS);
 }
 
@@ -518,7 +589,7 @@ pub fn menu_separator(ui: &mut Ui) {
     ui.add_space(space::XS);
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-    ui.painter().hline(r.x_range().shrink(4.0), r.center().y, Stroke::new(stroke::HAIRLINE, theme::RISCO));
+    ui.painter().hline(r.x_range().shrink(4.0), r.center().y, Stroke::new(stroke::HAIRLINE, theme::RISCO()));
     ui.add_space(space::XS);
 }
 
@@ -533,23 +604,23 @@ pub enum Notice {
 /// The frame of a toast / notice: [`theme::PAREDE`], radius 10, outlined by its kind.
 pub fn notice_frame(kind: Notice) -> Frame {
     let (fill, line) = match kind {
-        Notice::Info => (theme::PAREDE, theme::RISCO),
-        Notice::Warning => (theme::PAREDE, theme::NEVOA),
-        Notice::Error => (theme::PERIGO_FUNDO, theme::AO_VIVO),
+        Notice::Info => (theme::PAREDE(), theme::RISCO()),
+        Notice::Warning => (theme::PAREDE(), theme::NEVOA()),
+        Notice::Error => (theme::PERIGO_FUNDO(), theme::AO_VIVO_TINTA()),
     };
     Frame::new().fill(fill).stroke(Stroke::new(stroke::HAIRLINE, line)).corner_radius(radius::POPUP).inner_margin(Margin::symmetric(14, 10))
 }
 
 /// The sidebar's frame (a square [`theme::PAREDE`] panel, no outline).
 pub fn side_panel_frame() -> Frame {
-    Frame::new().fill(theme::PAREDE).inner_margin(Margin::symmetric(8, 8)).corner_radius(CornerRadius::same(radius::PANEL))
+    Frame::new().fill(theme::PAREDE()).inner_margin(Margin::symmetric(8, 8)).corner_radius(CornerRadius::same(radius::PANEL))
 }
 
 /// The icon and colour that go with a notice's kind.
 pub fn notice_icon(kind: Notice) -> (&'static str, Color32) {
     match kind {
-        Notice::Info => (ph::INFO, theme::NEVOA),
-        Notice::Warning => (ph::WARNING, theme::AVISO),
+        Notice::Info => (ph::INFO, theme::NEVOA()),
+        Notice::Warning => (ph::WARNING, theme::AVISO()),
         Notice::Error => (ph::WARNING_CIRCLE, theme::AO_VIVO),
     }
 }
@@ -560,7 +631,7 @@ pub fn notice_text(ui: &mut Ui, kind: Notice, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = space::M;
         ui.label(RichText::new(icon).font(theme::body(size::ICON)).color(color));
-        ui.add(egui::Label::new(RichText::new(text).color(theme::GIZ)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).color(theme::GIZ())).wrap());
     });
 }
 
@@ -573,8 +644,8 @@ pub const DIALOG_W: f32 = 380.0;
 /// popup shadow (a dialog floats like a popup).
 pub fn dialog_frame(style: &egui::Style) -> Frame {
     Frame::new()
-        .fill(theme::PAREDE)
-        .stroke(Stroke::new(stroke::HAIRLINE, theme::RISCO))
+        .fill(theme::PAREDE())
+        .stroke(Stroke::new(stroke::HAIRLINE, theme::RISCO()))
         .corner_radius(radius::POPUP)
         .inner_margin(Margin::same(20))
         .shadow(style.visuals.popup_shadow)
@@ -582,17 +653,17 @@ pub fn dialog_frame(style: &egui::Style) -> Frame {
 
 /// A dialog's or a page's title (Bricolage 17, chalk).
 pub fn dialog_title(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Label::new(RichText::new(text).font(theme::display(17.0)).color(theme::GIZ)).selectable(false))
+    ui.add(egui::Label::new(RichText::new(text).font(theme::display(17.0)).color(theme::GIZ())).selectable(false))
 }
 
 /// Body text of a dialog or a page (soft chalk, wraps).
 pub fn body_text(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.add(egui::Label::new(RichText::new(text.into()).color(theme::TEXTO)).wrap())
+    ui.add(egui::Label::new(RichText::new(text.into()).color(theme::TEXTO())).wrap())
 }
 
 /// A quiet explanation under a field or a group (small, [`theme::NEVOA`], wraps).
 pub fn hint(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.add(egui::Label::new(RichText::new(text.into()).font(theme::body(12.5)).color(theme::NEVOA)).wrap())
+    ui.add(egui::Label::new(RichText::new(text.into()).font(theme::body(12.5)).color(theme::NEVOA())).wrap())
 }
 
 /// A message after an action: green when it worked, red when not.
@@ -603,7 +674,7 @@ pub fn result_text(ui: &mut Ui, ok: bool, text: &str) -> Response {
 
 /// The label above a field (semibold 12.5, [`theme::NEVOA`]).
 pub fn field_label(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.5)).color(theme::NEVOA)).selectable(false))
+    ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(12.5)).color(theme::NEVOA())).selectable(false))
 }
 
 /// A confirmation dialog in the middle of the window: the title, `body`, then "Cancelar" and the
@@ -641,7 +712,7 @@ pub fn confirm(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, 
 /// A group of rows on a settings page: [`theme::PAREDE`] on the page's [`theme::NOITE`],
 /// hairline outline, radius 10.
 pub fn group_frame() -> Frame {
-    Frame::new().fill(theme::PAREDE).stroke(Stroke::new(stroke::HAIRLINE, theme::RISCO)).corner_radius(radius::CARD).inner_margin(Margin::symmetric(14, 12))
+    Frame::new().fill(theme::PAREDE()).stroke(Stroke::new(stroke::HAIRLINE, theme::RISCO())).corner_radius(radius::CARD).inner_margin(Margin::symmetric(14, 12))
 }
 
 /// A label / value line inside a [`group_frame`]: the label in [`theme::NEVOA`] in a column of
@@ -649,7 +720,7 @@ pub fn group_frame() -> Frame {
 pub fn info_row<R>(ui: &mut Ui, label_w: f32, label: &str, value: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, 22.0), Sense::hover());
-        ui.painter().text(Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, label, theme::body(13.0), theme::NEVOA);
+        ui.painter().text(Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, label, theme::body(13.0), theme::NEVOA());
         value(ui)
     })
     .inner
@@ -671,51 +742,45 @@ pub fn nav_list(ui: &mut Ui, pages: &[(&str, &str)], open: usize) -> Option<usiz
 /// Width of the page list of a [`settings_window`].
 pub const NAV_W: f32 = 236.0;
 
-/// A settings-like window (the server window...): no title bar, the page list on the left on
-/// [`theme::PAREDE`] (`nav`) and the open page on the right on [`theme::NOITE`] (`page`, in a
-/// vertical scroll, with a close button in its corner). `size` is clamped to the app's window.
-/// Returns false once the close button (or Esc, when `esc` is true) closed it.
-pub fn settings_window(ctx: &egui::Context, id: &str, size: Vec2, esc: bool, nav: impl FnOnce(&mut Ui), page: impl FnOnce(&mut Ui)) -> bool {
+/// A settings-like window (the server window...): the desktop client's own layout — the window is
+/// the whole app, the page list on the left on [`theme::PAINEL`] and the open page on
+/// [`theme::CHAT`], in a vertical scroll, with the close ✕ in its corner. Returns false once the
+/// close button (or Esc, when `esc` is true) closed it.
+pub fn settings_window(ctx: &egui::Context, id: &str, esc: bool, nav: impl FnOnce(&mut Ui), page: impl FnOnce(&mut Ui)) -> bool {
     let screen = ctx.content_rect();
-    let size = Vec2::new(size.x.min(screen.width() - 32.0).max(480.0), size.y.min(screen.height() - 32.0).max(320.0));
     let mut open = !(esc && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-    let frame = Frame::new().fill(theme::PAREDE).stroke(Stroke::new(stroke::HAIRLINE, theme::RISCO)).corner_radius(radius::POPUP).shadow(ctx.global_style().visuals.popup_shadow);
-    egui::Window::new(id)
-        .id(egui::Id::new(("kit_settings_window", id)))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(size)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(frame)
-        .show(ctx, |ui| {
-            let full = Rect::from_min_size(ui.max_rect().min, size);
-            ui.allocate_rect(full, Sense::hover());
-            let nav_rect = Rect::from_min_max(full.min, Pos2::new(full.left() + NAV_W, full.bottom()));
-            let page_rect = Rect::from_min_max(Pos2::new(nav_rect.right(), full.top()), full.max);
-            let r = radius::POPUP;
-            ui.painter().rect_filled(page_rect, CornerRadius { nw: 0, sw: 0, ne: r, se: r }, theme::NOITE);
-            ui.painter().vline(page_rect.left(), page_rect.y_range(), Stroke::new(stroke::HAIRLINE, theme::RISCO));
-            let mut nav_ui = ui.new_child(egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(10.0, 14.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-            nav(&mut nav_ui);
-            let close = Rect::from_min_size(Pos2::new(page_rect.right() - 44.0, page_rect.top() + 12.0), Vec2::splat(30.0));
-            let inner = Rect::from_min_max(page_rect.min + Vec2::new(28.0, 22.0), page_rect.max - Vec2::new(12.0, 8.0));
-            let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-            egui::ScrollArea::vertical().id_salt((id, "page")).auto_shrink([false, false]).show(&mut page_ui, |ui| {
-                ui.set_width(inner.width() - 24.0);
-                page(ui);
-                ui.add_space(space::XL);
-            });
-            if ui.put(close, |ui: &mut Ui| icon_button(ui, ph::X, "Fechar", IconState::Normal)).clicked() {
-                open = false;
-            }
+    egui::Area::new(egui::Id::new(("kit_settings_window", id))).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.set_min_size(screen.size());
+        ui.set_max_size(screen.size());
+        ui.painter().rect_filled(screen, CornerRadius::ZERO, theme::CHAT());
+        let _ = ui.allocate_rect(screen, Sense::click());
+        let nav_rect = Rect::from_min_max(screen.min, Pos2::new(screen.left() + NAV_W, screen.bottom()));
+        ui.painter().rect_filled(nav_rect, CornerRadius::ZERO, theme::PAINEL());
+        ui.painter().vline(nav_rect.right(), nav_rect.y_range(), Stroke::new(stroke::HAIRLINE, theme::RISCO()));
+        let mut nav_ui = ui.new_child(egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(12.0, 18.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+        nav(&mut nav_ui);
+        let page_rect = Rect::from_min_max(Pos2::new(nav_rect.right(), screen.top()), screen.max);
+        let close = Rect::from_min_size(Pos2::new(page_rect.right() - 54.0, page_rect.top() + 18.0), Vec2::splat(36.0));
+        if ui.put(close, |ui: &mut Ui| icon_button(ui, ph::X, "Fechar", IconState::Normal)).clicked() {
+            open = false;
+        }
+        let inner = Rect::from_min_max(page_rect.min + Vec2::new(40.0, 0.0), page_rect.max - Vec2::new(40.0, 0.0));
+        let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::ScrollArea::vertical().id_salt((id, "page")).auto_shrink([false, false]).show(&mut page_ui, |ui| {
+            ui.set_width(inner.width());
+            ui.add_space(28.0);
+            // The close button floats over the top-right corner: leave the line free of it.
+            ui.add_space(0.0);
+            page(ui);
+            ui.add_space(space::XXL);
         });
+    });
     open
 }
 
 /// The title of a settings page, with an optional quiet line under it.
 pub fn page_title(ui: &mut Ui, title: &str, sub: Option<&str>) {
-    ui.add(egui::Label::new(RichText::new(title).font(theme::display(size::HEADING)).color(theme::GIZ)).selectable(false));
+    ui.add(egui::Label::new(RichText::new(title).font(theme::display(size::HEADING)).color(theme::GIZ())).selectable(false));
     if let Some(s) = sub {
         hint(ui, s);
     }
@@ -743,7 +808,7 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(space::M);
         ui.heading("Componentes da interface 1.0");
-        ui.label(RichText::new("A sala à noite: tudo calmo, o abajur só em quem fala, na ação principal e nas menções.").color(theme::NEVOA));
+        ui.label(RichText::new("A sala à noite: tudo calmo, o abajur só em quem fala, na ação principal e nas menções.").color(theme::NEVOA()));
         ui.add_space(space::XL);
         ui.columns(2, |cols| {
             let ui = &mut cols[0];
@@ -777,29 +842,32 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
             ui.add_space(space::L);
             section(ui, "Pílulas e etiquetas");
             ui.horizontal(|ui| {
-                pill(ui, "3", theme::GIZ, theme::NOITE);
+                pill(ui, "3", theme::GIZ(), theme::NOITE());
                 pill(ui, "@", theme::ABAJUR, theme::ABAJUR_TINTA);
-                pill(ui, "99+", theme::GIZ, theme::NOITE);
-                pill(ui, "Moderador", theme::MOVEL, theme::NEVOA);
+                pill(ui, "99+", theme::GIZ(), theme::NOITE());
+                pill(ui, "Moderador", theme::MOVEL(), theme::NEVOA());
                 live_tag(ui);
-                ui.label(RichText::new("@dono").color(theme::ABAJUR).background_color(theme::ABAJUR_FUNDO));
+                ui.label(RichText::new("@dono").color(theme::ABAJUR).background_color(theme::ABAJUR_FUNDO()));
             });
             ui.add_space(space::L);
             section(ui, "Avatares");
             ui.horizontal(|ui| {
-                avatar_initial(ui, 22.0, "M", Color32::from_rgb(0xE7, 0xA6, 0xC1), true, theme::PAREDE);
-                avatar_initial(ui, 22.0, "J", Color32::from_rgb(0x9F, 0xD3, 0xC7), false, theme::PAREDE);
-                avatar_initial(ui, 32.0, "D", Color32::from_rgb(0xC9, 0xB8, 0xF2), true, theme::PAREDE);
-                avatar_initial(ui, 56.0, "B", Color32::from_rgb(0xF2, 0xD2, 0x9B), true, theme::PAREDE);
+                avatar_initial(ui, 22.0, "M", Color32::from_rgb(0xE7, 0xA6, 0xC1), true, theme::PAREDE());
+                avatar_initial(ui, 22.0, "J", Color32::from_rgb(0x9F, 0xD3, 0xC7), false, theme::PAREDE());
+                avatar_initial(ui, 32.0, "D", Color32::from_rgb(0xC9, 0xB8, 0xF2), true, theme::PAREDE());
+                avatar_initial(ui, 56.0, "B", Color32::from_rgb(0xF2, 0xD2, 0x9B), true, theme::PAREDE());
             });
             ui.add_space(space::L);
             section(ui, "Campos");
             ui.add(field(&mut g.text).desired_width(280.0));
             ui.add(field(&mut String::new()).hint_text("Seu nome").desired_width(280.0));
             let mut on = true;
-            ui.checkbox(&mut on, "Lembrar a senha neste computador");
-            let mut v = 70.0;
-            ui.add(egui::Slider::new(&mut v, 0.0..=100.0).text("Volume"));
+            switch(ui, &mut on, "Lembrar a senha neste computador");
+            let mut v = 0.7;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("70%").monospace().color(theme::NEVOA_CLARA()));
+                slider(ui, &mut v, 220.0);
+            });
             ui.horizontal(|ui| {
                 let mut r = 1;
                 ui.radio_value(&mut r, 0, "Automático");
@@ -812,18 +880,18 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
             });
             ui.add_space(space::S);
             notice_frame(Notice::Warning).show(ui, |ui| {
-                ui.label(RichText::new(format!("{} Conexão com o servidor perdida. Tentando reconectar...", ph::WARNING)).color(theme::AVISO));
+                ui.label(RichText::new(format!("{} Conexão com o servidor perdida. Tentando reconectar...", ph::WARNING)).color(theme::AVISO()));
             });
             ui.add_space(space::S);
             notice_frame(Notice::Error).show(ui, |ui| {
-                ui.label(RichText::new("Não foi possível entrar na sala de voz.").color(theme::GIZ));
+                ui.label(RichText::new("Não foi possível entrar na sala de voz.").color(theme::GIZ()));
             });
             ui.add_space(space::L);
             section(ui, "Letras");
             ui.label(RichText::new("Título — Bricolage Grotesque 19").heading());
             ui.label(RichText::new("Título pequeno — Bricolage 15,5").font(theme::display(size::TITLE)));
             ui.label("Corpo — Atkinson Hyperlegible Next 14: ação, atenção, coração, pão.");
-            ui.label(RichText::new("Pequeno — Atkinson 12, texto secundário").small().color(theme::NEVOA));
+            ui.label(RichText::new("Pequeno — Atkinson 12, texto secundário").small().color(theme::NEVOA()));
             ui.label(RichText::new("Botão — Atkinson SemiBold 13").font(theme::semibold(size::BUTTON)));
             ui.label(RichText::new("Mono — 0123456789 XXXX-XXXX").monospace());
             ui.label(format!("Ícones: {} {} {} {} {} {} · emoji: 👍 🔥 🎉", ph::MICROPHONE, ph::HEADPHONES, ph::SCREENCAST, ph::HASH, ph::LOCK_SIMPLE, ph::GEAR_SIX));
@@ -833,7 +901,7 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
             side_panel_frame().show(ui, |ui| {
                 ui.set_width(248.0);
                 ui.label(RichText::new("Turma da Lua").heading());
-                ui.label(RichText::new("7 online · 3 na voz").small().color(theme::NEVOA));
+                ui.label(RichText::new("7 online · 3 na voz").small().color(theme::NEVOA()));
                 ui.add_space(space::S);
                 section(ui, "Texto");
                 let rows: [(&str, &str, &str, bool, u32, u32); 4] = [
@@ -859,16 +927,16 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
             let other = Rect::from_min_max(Pos2::new(rect.center().x + 5.0, rect.min.y), rect.max);
             let p = ui.painter();
             paint_card(p, half, true);
-            paint_card_label(p, half, Some((ph::MONITOR, theme::GIZ)), "Tati · tela", true);
+            paint_card_label(p, half, Some((ph::MONITOR, theme::GIZ())), "Tati · tela", true);
             paint_card(p, other, false);
             p.circle_filled(other.center() - Vec2::new(0.0, 8.0), 28.0, Color32::from_rgb(0xC9, 0xB8, 0xF2));
-            p.text(other.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, "D", theme::semibold(22.0), theme::NOITE);
+            p.text(other.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, "D", theme::semibold(22.0), theme::AVATAR_TINTA);
             paint_card_label(p, other, Some((ph::MICROPHONE_SLASH, theme::AO_VIVO)), "dono", false);
             ui.add_space(space::XS);
             card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(200.0);
                 title(ui, "Card sem vídeo");
-                ui.label(RichText::new("moldura de card (raio 10)").small().color(theme::NEVOA));
+                ui.label(RichText::new("moldura de card (raio 10)").small().color(theme::NEVOA()));
             });
             ui.add_space(space::L);
             section(ui, "Menu");

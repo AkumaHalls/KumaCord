@@ -543,7 +543,7 @@ impl App {
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
             .interactable(true)
             .show(&ctx, |ui| {
-                ui_kit::notice_frame(ui_kit::Notice::Info).fill(theme::MOVEL).shadow(ctx.global_style().visuals.popup_shadow).show(ui, |ui| {
+                ui_kit::notice_frame(ui_kit::Notice::Info).fill(theme::MOVEL()).shadow(ctx.global_style().visuals.popup_shadow).show(ui, |ui| {
                     ui.set_max_width(460.0);
                     ui.horizontal(|ui| {
                         ui_kit::notice_text(ui, ui_kit::Notice::Info, &text);
@@ -594,7 +594,7 @@ impl App {
         let mut area = full;
         if self.stage_fullscreen {
             // (The shell's panel has no frame then: the stage paints its own night.)
-            ui.painter().rect_filled(full, 0.0, theme::NOITE);
+            ui.painter().rect_filled(full, 0.0, theme::NOITE());
             let head = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_H));
             self.stage_header(ui, head);
             area.min.y = head.bottom();
@@ -609,7 +609,7 @@ impl App {
         let cards = area.shrink(STAGE_PAD);
         if self.voice.channel.is_none() {
             let text = if self.voice.joining.is_some() { "Conectando à voz..." } else { "Você não está em um canal de voz." };
-            ui.painter().text(cards.center(), Align2::CENTER_CENTER, text, theme::body(15.0), theme::NEVOA);
+            ui.painter().text(cards.center(), Align2::CENTER_CENTER, text, theme::body(15.0), theme::NEVOA());
             return;
         }
         if cards.width() > 1.0 && cards.height() > 1.0 {
@@ -621,12 +621,12 @@ impl App {
     /// the room, the counts and the stage's buttons.
     fn stage_header(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter_at(rect);
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO));
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(theme::stroke::HAIRLINE, theme::RISCO()));
         let inner = rect.shrink2(Vec2::new(16.0, 0.0));
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-        left.label(RichText::new(ph::SPEAKER_HIGH).size(19.0).color(theme::NEVOA));
-        left.label(RichText::new(self.room_name()).font(theme::display(17.0)).color(theme::GIZ));
-        left.label(RichText::new(self.stage_meta()).size(13.0).color(theme::NEVOA));
+        left.label(RichText::new(ph::SPEAKER_HIGH).size(19.0).color(theme::NEVOA()));
+        left.label(RichText::new(self.room_name()).font(theme::display(17.0)).color(theme::GIZ()));
+        left.label(RichText::new(self.stage_meta()).size(13.0).color(theme::NEVOA()));
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
         self.stage_tools(&mut right, false);
     }
@@ -668,7 +668,7 @@ impl App {
             }
         }
         if meta {
-            ui.label(RichText::new(self.stage_meta()).size(13.0).color(theme::NEVOA));
+            ui.label(RichText::new(self.stage_meta()).size(13.0).color(theme::NEVOA()));
         }
     }
 
@@ -722,10 +722,10 @@ impl App {
         self.call.stage_rect = Some(area);
 
         if tiles.is_empty() {
-            ui.painter().text(area.center(), Align2::CENTER_CENTER, "Ninguém na sala.", theme::body(15.0), theme::NEVOA);
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, "Ninguém na sala.", theme::body(15.0), theme::NEVOA());
         } else if pinned.is_empty() && rest.is_empty() {
             // Every card is hidden.
-            ui.painter().text(area.center() - Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "Todos os cards estão ocultos.", theme::body(15.0), theme::NEVOA);
+            ui.painter().text(area.center() - Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "Todos os cards estão ocultos.", theme::body(15.0), theme::NEVOA());
             let r = Rect::from_center_size(area.center() + Vec2::new(0.0, 14.0), Vec2::new(240.0, 32.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
             if ui_kit::button(&mut c, Kind::Secondary, Some(ph::EYE), "Mostrar ocultos").clicked() {
@@ -891,7 +891,7 @@ impl App {
         let marks = [
             m.muted.then_some((ph::MICROPHONE_SLASH, theme::AO_VIVO)),
             m.deafened.then_some((ph::HEADPHONES, theme::AO_VIVO)),
-            (cam.is_none() && self.camera_flag_of(m)).then_some((ph::VIDEO_CAMERA, theme::NEVOA)),
+            (cam.is_none() && self.camera_flag_of(m)).then_some((ph::VIDEO_CAMERA, theme::NEVOA())),
         ];
         let tag = Tag { pin: pinned, icon: None, name: &name, live: None, marks, viewers: None };
         let mut placed = None;
@@ -918,7 +918,7 @@ impl App {
                 // The person's picture, or the coloured initial while it loads / when there is none.
                 crate::avatars::draw_avatar(&mut self.avatars.store, painter, ui.ctx(), c, r, &m.user, crate::avatars::Surface::Tile);
                 if speaking {
-                    ui_kit::paint_speaking_ring(painter, c, r, theme::MOVEL);
+                    ui_kit::paint_speaking_ring(painter, c, r, theme::MOVEL());
                 }
                 let inset = if small { 6.0 } else { 10.0 };
                 paint_tag(painter, Pos2::new(rect.left() + inset, rect.bottom() - inset), rect.width() - 2.0 * inset, &tag, small)
@@ -984,7 +984,7 @@ impl App {
                     self.unwatch(&key);
                 }
             } else if pending {
-                painter.text(at_btn, Align2::CENTER_CENTER, "Abrindo...", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA);
+                painter.text(at_btn, Align2::CENTER_CENTER, "Abrindo...", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA());
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else if centered_button(ui, at_btn, Kind::Secondary, Size::Small, Some(ph::SPEAKER_HIGH), "Ouvir").clicked() && same {
                 self.watch(&key);
@@ -1013,10 +1013,10 @@ impl App {
             }
         } else if me {
             // The preview is off (Settings or the menu): just "ao vivo" and who is watching.
-            painter.text(content.center() - Vec2::new(0.0, if small { 6.0 } else { 16.0 }), Align2::CENTER_CENTER, "Prévia desligada", theme::body(if small { 11.0 } else { 15.0 }), theme::NEVOA);
+            painter.text(content.center() - Vec2::new(0.0, if small { 6.0 } else { 16.0 }), Align2::CENTER_CENTER, "Prévia desligada", theme::body(if small { 11.0 } else { 15.0 }), theme::NEVOA());
             if let Some(n) = viewers {
                 let line = if n == 1 { "1 assistindo".to_string() } else { format!("{n} assistindo") };
-                painter.text(content.center() + Vec2::new(0.0, if small { 8.0 } else { 4.0 }), Align2::CENTER_CENTER, line, theme::body(if small { 10.0 } else { 13.0 }), theme::NEVOA);
+                painter.text(content.center() + Vec2::new(0.0, if small { 8.0 } else { 4.0 }), Align2::CENTER_CENTER, line, theme::body(if small { 10.0 } else { 13.0 }), theme::NEVOA());
             }
             if !small && centered_button(ui, content.center() + Vec2::new(0.0, 34.0), Kind::Secondary, Size::Small, Some(ph::EYE), "Mostrar prévia").clicked() {
                 self.set_self_preview(true);
@@ -1025,7 +1025,7 @@ impl App {
                 self.toggle_pin(tile.key);
             }
         } else if watching && self.stream_popped(&key) {
-            painter.text(content.center() - Vec2::new(0.0, if small { 0.0 } else { 14.0 }), Align2::CENTER_CENTER, "Aberta em outra janela", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA);
+            painter.text(content.center() - Vec2::new(0.0, if small { 0.0 } else { 14.0 }), Align2::CENTER_CENTER, "Aberta em outra janela", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA());
             if !small && centered_button(ui, content.center() + Vec2::new(0.0, 16.0), Kind::Secondary, Size::Small, Some(ph::ARROW_SQUARE_OUT), "Trazer de volta").clicked() {
                 self.pop_out_stream(&key, false);
             }
@@ -1063,11 +1063,11 @@ impl App {
         } else {
             let label = if small { "Assistir" } else { "Assistir transmissão" };
             if pending {
-                painter.text(content.center(), Align2::CENTER_CENTER, "Abrindo...", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA);
+                painter.text(content.center(), Align2::CENTER_CENTER, "Abrindo...", theme::body(if small { 11.0 } else { 14.0 }), theme::NEVOA());
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else {
                 if !small {
-                    painter.text(content.center() - Vec2::new(0.0, 30.0), Align2::CENTER_CENTER, ph::MONITOR, theme::body(30.0), theme::NEVOA);
+                    painter.text(content.center() - Vec2::new(0.0, 30.0), Align2::CENTER_CENTER, ph::MONITOR, theme::body(30.0), theme::NEVOA());
                 }
                 let at_btn = content.center() + Vec2::new(0.0, if small { 0.0 } else { 10.0 });
                 if centered_button(ui, at_btn, Kind::Secondary, if small { Size::Small } else { Size::Normal }, Some(ph::PLAY), label).clicked() && same {
@@ -1082,7 +1082,7 @@ impl App {
         let name = if me { "Sua transmissão" } else { m.user.shown_name() };
         let tag = Tag {
             pin: pinned,
-            icon: Some((if audio_only { ph::MUSIC_NOTES } else { ph::MONITOR }, theme::NEVOA)),
+            icon: Some((if audio_only { ph::MUSIC_NOTES } else { ph::MONITOR }, theme::NEVOA())),
             name,
             live: Some(if audio_only { "ao vivo · só áudio" } else { "ao vivo" }),
             marks: [None; 3],
@@ -1489,15 +1489,15 @@ fn paint_tag(painter: &egui::Painter, at: Pos2, max_w: f32, t: &Tag<'_>, small: 
     let name_font = theme::body(if small { 11.5 } else { 12.5 });
     let (pad, sp) = (7.0, 5.0);
     let lay = |s: &str, c: Color32| painter.layout_no_wrap(s.to_owned(), icon_font.clone(), c);
-    let pin = t.pin.then(|| lay(ph::PUSH_PIN, theme::GIZ));
+    let pin = t.pin.then(|| lay(ph::PUSH_PIN, theme::GIZ()));
     let icon = t.icon.map(|(i, c)| lay(i, c));
     let live = t.live.map(|s| painter.layout_no_wrap(s.to_owned(), theme::semibold(10.5), Color32::WHITE));
     let marks = t.marks.map(|m| m.map(|(i, c)| lay(i, c)));
-    let viewers = t.viewers.map(|n| painter.layout_no_wrap(format!("{} {n}", ph::EYE), name_font.clone(), theme::NEVOA));
+    let viewers = t.viewers.map(|n| painter.layout_no_wrap(format!("{} {n}", ph::EYE), name_font.clone(), theme::NEVOA()));
     let width = |g: &Option<std::sync::Arc<egui::Galley>>, extra: f32| g.as_ref().map_or(0.0, |g| g.size().x + extra);
     let fixed = width(&pin, sp) + width(&icon, sp) + width(&live, 10.0 + sp) + marks.iter().map(|m| width(m, sp)).sum::<f32>() + width(&viewers, sp);
     let name_w = (max_w - 2.0 * pad - fixed).max(0.0);
-    let name = crate::app::notify::fit_name(painter, t.name, name_font, theme::GIZ, name_w);
+    let name = crate::app::notify::fit_name(painter, t.name, name_font, theme::GIZ(), name_w);
     let w = (2.0 * pad + fixed + name.size().x.min(name_w)).min(max_w).max(0.0);
     let rect = Rect::from_min_size(Pos2::new(at.x, at.y - h), Vec2::new(w, h));
     let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
@@ -1506,7 +1506,7 @@ fn paint_tag(painter: &egui::Painter, at: Pos2, max_w: f32, t: &Tag<'_>, small: 
     let mut x = rect.left() + pad;
     let mut put = |g: std::sync::Arc<egui::Galley>| {
         let gw = g.size().x;
-        p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, theme::GIZ);
+        p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, theme::GIZ());
         x += gw + sp;
     };
     if let Some(g) = pin {
@@ -1524,7 +1524,7 @@ fn paint_tag(painter: &egui::Painter, at: Pos2, max_w: f32, t: &Tag<'_>, small: 
     }
     let mut put = |g: std::sync::Arc<egui::Galley>| {
         let gw = g.size().x;
-        p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, theme::GIZ);
+        p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, theme::GIZ());
         x += gw + sp;
     };
     for g in marks.into_iter().flatten() {
@@ -1547,9 +1547,9 @@ fn centered_button(ui: &mut egui::Ui, at: Pos2, kind: Kind, size: Size, icon: Op
 /// One of the strip's scroll arrows. True when clicked.
 fn strip_arrow(ui: &mut egui::Ui, rect: Rect, icon: &str, enabled: bool, hover: &str) -> bool {
     let resp = ui.interact(rect, egui::Id::new(("strip_arrow", icon)), if enabled { Sense::click() } else { Sense::hover() });
-    let fill = if enabled && resp.hovered() { theme::MOVEL_HOVER } else { theme::MOVEL };
+    let fill = if enabled && resp.hovered() { theme::MOVEL_HOVER() } else { theme::MOVEL() };
     ui.painter().rect_filled(rect, radius::BUTTON, fill);
-    let fg = if enabled { theme::GIZ } else { theme::NEVOA.gamma_multiply(0.4) };
+    let fg = if enabled { theme::GIZ() } else { theme::NEVOA().gamma_multiply(0.4) };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::body(18.0), fg);
     enabled && resp.on_hover_text(hover).clicked()
 }
@@ -1558,9 +1558,9 @@ fn strip_arrow(ui: &mut egui::Ui, rect: Rect, icon: &str, enabled: bool, hover: 
 /// (listening, or the card is ours). The "ao vivo · só áudio" tag is in the name tag.
 fn audio_card(painter: &egui::Painter, body: Rect, small: bool, state: &str) {
     let up = if small { 10.0 } else { 26.0 };
-    painter.text(body.center() - Vec2::new(0.0, up), Align2::CENTER_CENTER, ph::MUSIC_NOTES, theme::body(if small { 22.0 } else { 44.0 }), theme::GIZ);
+    painter.text(body.center() - Vec2::new(0.0, up), Align2::CENTER_CENTER, ph::MUSIC_NOTES, theme::body(if small { 22.0 } else { 44.0 }), theme::GIZ());
     if !small && !state.is_empty() {
-        painter.text(body.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, state, theme::body(12.5), theme::NEVOA);
+        painter.text(body.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, state, theme::body(12.5), theme::NEVOA());
     }
 }
 

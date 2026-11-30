@@ -131,6 +131,8 @@ pub struct ListSpec<'a> {
     pub roles_on: bool,
     /// May delete others' messages (channels, Moderador and above).
     pub can_mod: bool,
+    /// The server's custom roles: a member's name takes the colour of their highest one (v1.3).
+    pub custom_roles: &'a [vox_proto::CustomRole],
     /// The two people of a DM (their `@name` shows as a chip).
     pub dm_people: Option<[UserId; 2]>,
     /// What an empty, fully loaded list says.
@@ -181,7 +183,7 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
         ui.add_space(6.0);
         let quiet = |ui: &mut egui::Ui, text: &str| {
             ui.add_space(6.0);
-            ui.label(RichText::new(text).color(theme::NEVOA));
+            ui.label(RichText::new(text).color(theme::NEVOA()));
         };
         if !spec.requested || (msgs.is_empty() && !spec.no_more) {
             quiet(ui, "Carregando mensagens...");
@@ -229,7 +231,7 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
                         }
                     }
                     if new_group {
-                        header(ui, author, spec.roles_on, &format_time(m.at_ms(), now, offset), &mut out);
+                        header(ui, author, spec.roles_on, spec.custom_roles, &format_time(m.at_ms(), now, offset), &mut out);
                     }
                     let top = ui.cursor().top();
                     let caption = m.caption();
@@ -272,7 +274,7 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
             if hovered && !new_group {
                 let t = format_time(m.at_ms(), now, offset);
                 let t = t.rsplit(' ').next().unwrap_or_default();
-                ui.painter().text(egui::pos2(left + 6.0 + AVATAR / 2.0, row.top() + 12.0), Align2::CENTER_CENTER, t, theme::body(10.5), theme::NEVOA);
+                ui.painter().text(egui::pos2(left + 6.0 + AVATAR / 2.0, row.top() + 12.0), Align2::CENTER_CENTER, t, theme::body(10.5), theme::NEVOA());
             }
             let own = me == Some(author.id);
             let (roles_for_delete, can_mod) = match spec.target {
@@ -289,7 +291,7 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
                 out.offers.push((spec.target, m.id()));
             }
             let person_menu = !menus_before && out.open_menu.is_some();
-            chat_extras::message_menu(ui, row, ui.id().with(("msg_menu", m.id())), actions, m.id(), person_menu, &mut out.acts);
+            chat_extras::message_menu(ui, row, ui.id().with(("msg_menu", m.id())), actions, m.id(), m.caption(), person_menu, &mut out.acts);
             if hovered {
                 chat_extras::hover_bar(ui, row, actions, m.id(), &mut out.acts);
             }
@@ -301,11 +303,13 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
 }
 
 /// A group's header: the name (role colour, or the person's colour), the role badge, the time.
-fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, time: &str, out: &mut ListOut) {
+fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, custom: &[vox_proto::CustomRole], time: &str, out: &mut ListOut) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let role = if roles_on { author.role } else { Default::default() };
-        let color = crate::roles::role_color(role).unwrap_or_else(|| name_color(author.id));
+        let color = crate::roles::role_color(role)
+            .or_else(|| crate::roles::custom_color(author, custom))
+            .unwrap_or_else(|| name_color(author.id));
         let who = ui.add(egui::Label::new(RichText::new(author.shown_name()).font(theme::semibold(14.0)).color(color)).sense(Sense::click()));
         if who.secondary_clicked() {
             out.open_menu = Some((author.clone(), who.ctx.pointer_interact_pos().unwrap_or(who.rect.center())));
@@ -314,7 +318,7 @@ fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, time: &str, out: &mu
             out.open_profile = Some(author.clone());
         }
         crate::roles::role_badge(ui, role);
-        ui.label(RichText::new(time).font(theme::body(11.0)).color(theme::NEVOA));
+        ui.label(RichText::new(time).font(theme::body(11.0)).color(theme::NEVOA()));
     });
 }
 
@@ -323,9 +327,9 @@ fn call_line(ui: &mut egui::Ui, text: &str, ended: bool, time: &str) {
     ui.add_space(GROUP_GAP);
     ui.horizontal(|ui| {
         ui.add_space(AVATAR + GUTTER_GAP - ui.spacing().item_spacing.x);
-        let color = if ended { theme::ONLINE } else { theme::AVISO };
+        let color = if ended { theme::ONLINE_TINTA() } else { theme::AVISO() };
         ui.label(RichText::new(format!("{}  {text}", ph::PHONE)).color(color));
-        ui.label(RichText::new(time).font(theme::body(11.0)).color(theme::NEVOA));
+        ui.label(RichText::new(time).font(theme::body(11.0)).color(theme::NEVOA()));
     });
 }
 
@@ -365,16 +369,22 @@ impl App {
 
     fn channel_messages(&mut self, ui: &mut egui::Ui, ch: ChannelId) {
         let epoch = self.channel_epochs.get(&ch).copied().unwrap_or(0);
-        let (me, can_mod) = (self.my_id(), self.my_role().can_moderate());
+        let (me, can_mod) = (self.my_id(), self.i_allow(vox_proto::perm::DELETE_MESSAGES));
+        // v1.3: the role matrix gates the message actions too (the hub answers 403 either way).
+        let (may_send, may_react) = (self.i_allow(vox_proto::perm::SEND_MESSAGES), self.i_allow(vox_proto::perm::REACT));
+        let mut features = self.chatx.features;
+        features.reactions &= may_react;
+        features.replies &= may_send;
         let log = self.logs.entry(ch).or_default();
         let spec = ListSpec {
             target: Target::Channel(ch),
             scroll_id: egui::Id::new(("msgs", ch, epoch)),
             me,
-            features: self.chatx.features,
+            features,
             social: true,
             roles_on: self.roles.supported,
             can_mod,
+            custom_roles: &self.roles.custom,
             dm_people: None,
             empty: "Nenhuma mensagem ainda. Diga olá!",
             requested: log.requested,
@@ -413,6 +423,7 @@ impl App {
             social: !blocked,
             roles_on: false,
             can_mod: false,
+            custom_roles: &self.roles.custom,
             dm_people: Some([me, peer.id]),
             empty: &empty,
             requested: log.requested,
@@ -442,15 +453,35 @@ impl App {
     /// emoji buttons (Enter sends).
     fn chat_input(&mut self, ui: &mut egui::Ui, ch: ChannelId) {
         let name = self.channels.iter().find(|c| c.id == ch).map(|c| c.name.as_str()).unwrap_or_default();
+        // v1.3: the role matrix gates the composer, like Discord's read-only channel.
+        if !self.i_allow(vox_proto::perm::SEND_MESSAGES) {
+            input_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(ph::LOCK_SIMPLE).font(theme::body(15.0)).color(theme::NEVOA()));
+                    ui.label(
+                        RichText::new(format!("Seu cargo não permite enviar mensagens em #{name}."))
+                            .font(theme::body(13.0))
+                            .color(theme::NEVOA()),
+                    );
+                });
+            });
+            return;
+        }
+        let may_attach = self.i_allow(vox_proto::perm::ATTACH);
         let hint = format!("Mensagem em #{name}");
         let target = Target::Channel(ch);
-        self.attach_strip(ui, target);
+        if may_attach {
+            self.attach_strip(ui, target);
+        }
         self.reply_bar(ui, target);
         let mut send = false;
         input_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                self.attach_button(ui, target);
+                if may_attach {
+                    self.attach_button(ui, target);
+                }
                 let right = if self.input.trim().is_empty() { 30.0 } else { 64.0 };
                 let width = (ui.available_width() - right).max(40.0);
                 let resp = self.mention_input(ui, target, hint, width);
@@ -523,13 +554,13 @@ impl App {
 /// The input's frame: the raised field look of `ui_kit` at the composer's radius (Discord's
 /// `CHAT_INPUT_BORDER_RADIUS:24` — theirs is a pill, ours was an 8-point box), 44 high.
 fn input_frame() -> egui::Frame {
-    egui::Frame::new().fill(theme::MOVEL).corner_radius(theme::radius::COMPOSER).inner_margin(egui::Margin::symmetric(6, 7))
+    egui::Frame::new().fill(theme::MOVEL()).corner_radius(theme::radius::COMPOSER).inner_margin(egui::Margin::symmetric(6, 7))
 }
 
 /// A frameless text box for inside [`input_frame`].
 pub(super) fn field_edit<'t>(text: &'t mut String, hint: String) -> egui::TextEdit<'t> {
     egui::TextEdit::singleline(text)
-        .hint_text(RichText::new(hint).color(theme::NEVOA))
+        .hint_text(RichText::new(hint).color(theme::NEVOA()))
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::symmetric(4, 4))
         .font(theme::body(14.0))
@@ -541,7 +572,7 @@ fn emoji_button(ui: &mut egui::Ui, text: &mut String, picker: &mut crate::emoji:
     let b = ui_kit::icon_button(ui, ph::SMILEY, "Emoji", ui_kit::IconState::Normal);
     let mut picked = false;
     if let Some(e) = crate::emoji::Picker::menu(ui, &b, picker, textures, uses, now_ms) {
-        text.push_str(e);
+        text.push_str(&e);
         picked = true;
     }
     picked

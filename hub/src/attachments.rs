@@ -39,7 +39,7 @@ use vox_proto::*;
 
 pub use validate::{Kind, Refusal, strip, verify_animation};
 
-use crate::api::{ApiErr, AuthUser};
+use crate::api::{ApiErr, AuthUser, Authed};
 use crate::state::AppState;
 use crate::util::{hex, now_ms};
 
@@ -651,8 +651,15 @@ fn body_rejection(e: BytesRejection) -> ApiErr {
 }
 
 /// `POST /api/attachments?thumb_len=`
-pub async fn upload(State(s): State<AppState>, AuthUser(me): AuthUser, Query(q): Query<UploadQuery>, body: Result<Bytes, BytesRejection>) -> ApiResult<Attachment> {
+pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, Query(q): Query<UploadQuery>, body: Result<Bytes, BytesRejection>) -> ApiResult<Attachment> {
     let body = body.map_err(body_rejection)?;
+    // v1.3: attaching is `ATTACH` on top of `SEND_MESSAGES` — checked before any decoding work.
+    // The upload has no channel id yet; the channel-level gate is `post_message`, so the
+    // server-wide pair here stops an account that may not write from filling the store at all.
+    let bits = s.access.rules().perms(me.id);
+    if bits & (vox_proto::perm::ATTACH | vox_proto::perm::SEND_MESSAGES) != (vox_proto::perm::ATTACH | vox_proto::perm::SEND_MESSAGES) {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_ATTACH));
+    }
     if body.is_empty() || q.thumb_len >= body.len() || q.thumb_len > ATTACHMENT_MAX_THUMB_BYTES {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "expected an image (and a thumbnail no bigger than 256 KB)"));
     }

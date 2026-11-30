@@ -51,14 +51,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use vox_proto::{AuditEntry, AttachmentId, CallId, Channel, ChannelCategory, ChannelId, ChannelKind, CustomRole, DmId, DmMessageId, InviteId, Message, MessageId, Role, SoundId, User, UserId, badge, perm};
+use vox_proto::{AuditEntry, Channel, ChannelCategory, ChannelId, ChannelKind, CustomEmoji, CustomRole, Message, MessageId, Role, User, UserId, badge};
 
 use crate::util::now_ms;
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 /// A remembered device stays valid this long after it was last used.
 pub const DEVICE_TOKEN_TTL_MS: i64 = 180 * 24 * 3600 * 1000;
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 /// What [`login`] writes in `sessions.auth_epoch`; [`user_for_session`] accepts nothing less.
 pub const SESSION_EPOCH: i64 = 1;
 
@@ -141,6 +141,8 @@ fn init(conn: &mut Connection) -> rusqlite::Result<()> {
     // ---- v0.9: private channels (`access.rs`): one column, two tables, a trigger, and the
     // downgrade guard row while a channel is private.
     crate::access::init(conn)?;
+    // ---- v1.9: end-to-end encryption directory (`e2ee.rs`): two tables, `IF NOT EXISTS`.
+    crate::e2ee::init(conn)?;
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM channels WHERE id > 0", [], |r| r.get(0))?;
     if n == 0 {
         for (name, kind) in [("geral", ChannelKind::Text), ("Sala 1", ChannelKind::Voice), ("Sala 2", ChannelKind::Voice)] {
@@ -249,6 +251,38 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     crate::banner::init(&tx)?;
     crate::profile::init(&tx)?;
     crate::attachments::init(&tx)?;
+    crate::emoji::init(&tx)?;
+    // v1.3 (from the Discord client's own role shape): a role groups the member list
+    // (`hoist`), anybody may ping it (`mentionable`) and it can carry one emoji. Additive and
+    // repeatable, like every other column added here: an older hub's rows read back as false.
+    for (column, decl) in [
+        ("hoist", "INTEGER NOT NULL DEFAULT 0"),
+        ("mentionable", "INTEGER NOT NULL DEFAULT 0"),
+        ("emoji", "TEXT"),
+    ] {
+        if !has_column(&tx, "custom_roles", column)? {
+            tx.execute_batch(&format!("ALTER TABLE custom_roles ADD COLUMN {column} {decl}"))?;
+        }
+    }
+    // The power Discord's `@everyone` carries that this hub only now enforces
+    // (`MENTION_EVERYONE`) is switched on once for a base mask an older hub already stored, so
+    // an upgraded server behaves like a fresh one. The marker makes it idempotent; from then on
+    // the admin's own choice wins.
+    let upgraded: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM server_meta WHERE key = ?1)", [EVERYONE_DEFAULT_V13_KEY], |r| r.get(0))?;
+    if !upgraded {
+        let stored: Option<String> = tx
+            .query_row("SELECT value FROM server_meta WHERE key = ?1", [EVERYONE_ALLOW_KEY], |r| r.get(0))
+            .optional()?;
+        if let Some(stored) = stored {
+            let bits = stored.trim().parse::<u64>().unwrap_or(0) | EVERYONE_DEFAULT_V13_BITS;
+            tx.execute("UPDATE server_meta SET value = ?1 WHERE key = ?2", params![bits.to_string(), EVERYONE_ALLOW_KEY])?;
+        }
+        tx.execute(
+            "INSERT INTO server_meta (key, value) VALUES (?1, '1')",
+            [EVERYONE_DEFAULT_V13_KEY],
+        )?;
+    }
     if !has_column(&tx, "sessions", "auth_epoch")? {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0")?;
         // Sessions of unprotected names prove nothing either way: keep them. Protected names log
@@ -949,7 +983,7 @@ pub fn unban(conn: &Connection, id: UserId) -> rusqlite::Result<bool> {
 
 /// Every custom role, display order.
 pub fn list_custom_roles(conn: &Connection) -> rusqlite::Result<Vec<CustomRole>> {
-    let mut st = conn.prepare("SELECT id, name, color, position, allow FROM custom_roles ORDER BY position, id")?;
+    let mut st = conn.prepare("SELECT id, name, color, position, allow, hoist, mentionable, emoji FROM custom_roles ORDER BY position, id")?;
     let rows = st.query_map([], |r| {
         Ok(CustomRole {
             id: r.get(0)?,
@@ -957,27 +991,42 @@ pub fn list_custom_roles(conn: &Connection) -> rusqlite::Result<Vec<CustomRole>>
             color: r.get(2)?,
             position: r.get(3)?,
             allow: r.get::<_, i64>(4)?.max(0) as u64,
+            hoist: r.get::<_, i64>(5)? != 0,
+            mentionable: r.get::<_, i64>(6)? != 0,
+            emoji: r.get(7)?,
         })
     })?;
     rows.collect()
 }
 
 /// Creates a role and returns it. The id comes from the hub's id mint (never reused).
-pub fn create_custom_role(conn: &Connection, name: &str, color: &str, position: i64, allow: u64) -> rusqlite::Result<CustomRole> {
+pub fn create_custom_role(conn: &Connection, req: &vox_proto::CustomRoleRequest, allow: u64) -> rusqlite::Result<CustomRole> {
+    let name = req.name.trim();
+    let emoji = req.emoji.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned);
     crate::ids::insert_with(conn, crate::ids::Seq::CustomRoles, |id| {
         conn.execute(
-            "INSERT INTO custom_roles (id, name, color, position, allow) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, name, color, position, allow as i64],
+            "INSERT INTO custom_roles (id, name, color, position, allow, hoist, mentionable, emoji) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, name, req.color, req.position, allow as i64, req.hoist as i64, req.mentionable as i64, emoji],
         )?;
-        Ok(CustomRole { id, name: name.to_owned(), color: color.to_owned(), position, allow })
+        Ok(CustomRole {
+            id,
+            name: name.to_owned(),
+            color: req.color.clone(),
+            position: req.position,
+            allow,
+            hoist: req.hoist,
+            mentionable: req.mentionable,
+            emoji,
+        })
     })
 }
 
-/// Updates name, colour, order and permissions in one go (`false`: no such role).
+/// Updates name, colour, order, permissions and the three display fields in one go
+/// (`false`: no such role).
 pub fn update_custom_role(conn: &Connection, role: &CustomRole) -> rusqlite::Result<bool> {
     Ok(conn.execute(
-        "UPDATE custom_roles SET name = ?1, color = ?2, position = ?3, allow = ?4 WHERE id = ?5",
-        params![role.name, role.color, role.position, role.allow as i64, role.id],
+        "UPDATE custom_roles SET name = ?1, color = ?2, position = ?3, allow = ?4, hoist = ?5, mentionable = ?6, emoji = ?7 WHERE id = ?8",
+        params![role.name, role.color, role.position, role.allow as i64, role.hoist as i64, role.mentionable as i64, role.emoji, role.id],
     )? > 0)
 }
 
@@ -1101,12 +1150,124 @@ pub fn set_custom_role_ids(conn: &Connection, user: UserId, role_ids: &[i64]) ->
 
 /// The union of the permissions of one user's custom roles.
 pub fn custom_allow(conn: &Connection, user: UserId) -> rusqlite::Result<u64> {
-    let allow: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(r.allow), 0) FROM custom_role_members m JOIN custom_roles r ON r.id = m.role_id WHERE m.user_id = ?1",
-        [user],
-        |r| Ok(r.get::<_, i64>(0)?),
+    // OR, never SUM: two roles that share a bit must not carry into the next one. `SUM` would
+    // turn two `SEND_MESSAGES` (1) into `2` (`KICK_MEMBERS`) — a role holder could mint a power
+    // nobody granted. SQLite has no bitwise OR aggregate, so the rows are folded in Rust.
+    let mut st = conn.prepare(
+        "SELECT r.allow FROM custom_role_members m JOIN custom_roles r ON r.id = m.role_id WHERE m.user_id = ?1",
     )?;
-    Ok(allow.max(0) as u64)
+    let rows = st.query_map([user], |r| r.get::<_, i64>(0))?;
+    let mut allow = 0u64;
+    for bits in rows {
+        allow |= bits?.max(0) as u64;
+    }
+    Ok(allow)
+}
+
+/// Every user's union of custom-role permissions, for the in-memory access rules (one query,
+/// not one per account). The fold is a bitwise OR for the same reason as [`custom_allow`].
+pub fn custom_allow_all(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<UserId, u64>> {
+    let mut st = conn.prepare(
+        "SELECT m.user_id, r.allow FROM custom_role_members m
+         JOIN custom_roles r ON r.id = m.role_id ORDER BY m.user_id, r.id",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, UserId>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?;
+    let mut out: std::collections::HashMap<UserId, u64> = std::collections::HashMap::new();
+    for row in rows {
+        let (user, bits) = row?;
+        *out.entry(user).or_insert(0) |= bits;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- base permissions (v1.2)
+
+/// `server_meta` key: the `@everyone` permission mask.
+pub const EVERYONE_ALLOW_KEY: &str = "everyone_allow";
+/// `server_meta` marker: the v1.3 upgrade of a stored base mask already happened.
+pub const EVERYONE_DEFAULT_V13_KEY: &str = "everyone_default_v13";
+/// The power v1.3 adds to the base (`perm::MENTION_EVERYONE`), applied once to a mask written by
+/// an older hub. Spelled out here because `migrate` runs before the rest of the crate and only
+/// needs the number.
+pub const EVERYONE_DEFAULT_V13_BITS: u64 = vox_proto::perm::MENTION_EVERYONE;
+
+/// The base permissions every member has (`@everyone`). Absent/garbled: the old fixed
+/// member matrix, so a database from before v1.2 behaves exactly as it always did.
+pub fn everyone_allow(conn: &Connection) -> u64 {
+    conn.query_row("SELECT value FROM server_meta WHERE key = ?1", [EVERYONE_ALLOW_KEY], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(vox_proto::perm::DEFAULT_EVERYONE)
+}
+
+/// Replace the base permissions.
+pub fn set_everyone_allow(conn: &Connection, bits: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO server_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+        params![EVERYONE_ALLOW_KEY, bits.to_string()],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- custom emojis (v1.2)
+
+/// Every custom emoji, by name.
+pub fn list_emojis(conn: &Connection) -> rusqlite::Result<Vec<CustomEmoji>> {
+    let mut st = conn.prepare("SELECT id, name, animated, uploader_id FROM custom_emojis ORDER BY name, id")?;
+    let rows = st.query_map([], |r| {
+        Ok(CustomEmoji {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            animated: r.get::<_, i64>(2)? != 0,
+            uploader: r.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// The stored image (always a square PNG).
+pub fn emoji_png(conn: &Connection, id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+    conn.query_row("SELECT png FROM custom_emojis WHERE id = ?1", [id], |r| r.get(0)).optional()
+}
+
+/// Whether another emoji already has this name (case-insensitive).
+pub fn emoji_name_taken(conn: &Connection, name: &str, except: Option<i64>) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM custom_emojis WHERE lower(name) = lower(?1) AND id IS NOT ?2",
+            params![name, except],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// How many custom emojis the server has.
+pub fn emoji_count(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COUNT(*) FROM custom_emojis", [], |r| r.get(0))
+}
+
+/// Creates an emoji and returns it. The id comes from the hub's id mint (never reused).
+pub fn create_emoji(conn: &Connection, name: &str, animated: bool, uploader: Option<UserId>, png: &[u8]) -> rusqlite::Result<CustomEmoji> {
+    crate::ids::insert_with(conn, crate::ids::Seq::CustomEmojis, |id| {
+        conn.execute(
+            "INSERT INTO custom_emojis (id, name, animated, uploader_id, created_at_ms, png) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, animated, uploader, now_ms(), png],
+        )?;
+        Ok(CustomEmoji { id, name: name.to_owned(), animated, uploader })
+    })
+}
+
+/// Deletes one emoji (`false`: no such id).
+pub fn delete_emoji(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM custom_emojis WHERE id = ?1", [id])? > 0)
+}
+
+/// Renames one emoji (`false`: no such id).
+pub fn rename_emoji(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE custom_emojis SET name = ?1 WHERE id = ?2", params![name, id])? > 0)
 }
 
 /// (channel, author id, content) of a message.
@@ -1161,6 +1322,7 @@ pub fn list_audit(conn: &Connection, before: Option<i64>, limit: i64, owner: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vox_proto::perm;
 
     /// The v0.4.1 schema, exactly as `git show v0.4.1:hub/src/db.rs` creates it (plus the link
     /// preview table, unchanged since).
@@ -1330,6 +1492,19 @@ mod tests {
         Ok(UserId(c.last_insert_rowid()))
     }
 
+    /// v1.3: a role request with the display fields at their defaults.
+    fn role_req(name: &str, color: &str, position: i64, allow: u64) -> vox_proto::CustomRoleRequest {
+        vox_proto::CustomRoleRequest {
+            name: name.into(),
+            color: color.into(),
+            position,
+            allow,
+            hoist: false,
+            mentionable: false,
+            emoji: None,
+        }
+    }
+
     #[test]
     fn badges_start_empty_and_follow_manual_grants() {
         let dir = tempfile::tempdir().unwrap();
@@ -1431,12 +1606,29 @@ mod tests {
             let member = badge_user(c, "Bia", 0)?;
             assert!(list_custom_roles(c)?.is_empty());
             // Create, assign, and the union of permissions follows.
-            let vip = create_custom_role(c, "VIP", "#E91B62", 1, perm::BAN_MEMBERS | perm::VIEW_AUDIT)?;
-            let modx = create_custom_role(c, "Modix", "#29A3A6", 2, perm::MUTE_MEMBERS)?;
+            let vip = create_custom_role(c, &role_req("VIP", "#E91B62", 1, perm::BAN_MEMBERS | perm::VIEW_AUDIT), perm::BAN_MEMBERS | perm::VIEW_AUDIT)?;
+            let modx = create_custom_role(c, &role_req("Modix", "#29A3A6", 2, perm::MUTE_MEMBERS), perm::MUTE_MEMBERS)?;
+            // v1.3: the display fields survive the round trip.
+            let mut hoisted = role_req("Hoisted", "#1F8A71", 3, perm::REACT);
+            hoisted.hoist = true;
+            hoisted.mentionable = true;
+            hoisted.emoji = Some("🔥".into());
+            let h = create_custom_role(c, &hoisted, perm::REACT)?;
+            assert_eq!(list_custom_roles(c)?.last(), Some(&h));
+            assert!(h.hoist && h.mentionable && h.emoji.as_deref() == Some("🔥"));
             set_custom_role_ids(c, member, &[vip.id, modx.id])?;
             assert_eq!(custom_role_ids(c, member)?, [vip.id, modx.id], "display order");
             assert_eq!(custom_allow(c, member)?, perm::BAN_MEMBERS | perm::VIEW_AUDIT | perm::MUTE_MEMBERS);
             assert_eq!(custom_allow(c, owner)?, 0, "nobody else gets anything");
+            // Two roles with the same bit stay one bit: a SUM would carry `SEND_MESSAGES | SEND_MESSAGES`
+            // into `KICK_MEMBERS`, handing out a power nobody granted.
+            let twin = create_custom_role(c, &role_req("Twin", "#5865F2", 4, perm::SEND_MESSAGES), perm::SEND_MESSAGES)?;
+            let twin2 = create_custom_role(c, &role_req("Twin2", "#5865F2", 5, perm::SEND_MESSAGES), perm::SEND_MESSAGES)?;
+            set_custom_role_ids(c, owner, &[twin.id, twin2.id])?;
+            assert_eq!(custom_allow(c, owner)?, perm::SEND_MESSAGES);
+            assert_eq!(custom_allow_all(c)?.get(&owner).copied(), Some(perm::SEND_MESSAGES));
+            set_custom_role_ids(c, owner, &[])?;
+            assert_eq!(custom_allow_all(c)?.get(&owner), None);
             // Replacing the set clears the old ones at once.
             set_custom_role_ids(c, member, &[modx.id])?;
             assert_eq!(custom_allow(c, member)?, perm::MUTE_MEMBERS);

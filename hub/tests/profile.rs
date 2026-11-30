@@ -175,7 +175,7 @@ impl Ws {
     }
 
     async fn say(&mut self, channel_id: i64, text: &str) {
-        let ev = ClientEvent::SendMessage { channel_id: ChannelId(channel_id), content: text.into(), mentions: vec![], reply_to: None, reply_mention: false };
+        let ev = ClientEvent::SendMessage { channel_id: ChannelId(channel_id), content: text.into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false };
         self.0.send(WsMsg::Text(serde_json::to_string(&ev).unwrap().into())).await.unwrap();
     }
 }

@@ -313,8 +313,8 @@ pub fn show_card(ui: &mut egui::Ui, url: &str, card: &Card<'_>) {
     let lay = layout(ui.available_width(), natural);
     let visuals = ui.visuals().clone();
     let frame = egui::Frame::new()
-        .fill(crate::theme::PAREDE)
-        .stroke(egui::Stroke::new(crate::theme::stroke::HAIRLINE, crate::theme::RISCO))
+        .fill(crate::theme::PAREDE())
+        .stroke(egui::Stroke::new(crate::theme::stroke::HAIRLINE, crate::theme::RISCO()))
         .corner_radius(crate::theme::radius::BUTTON)
         .inner_margin(Margin { left: CARD_MARGIN + ACCENT_W as i8, right: CARD_MARGIN, top: CARD_MARGIN - 2, bottom: CARD_MARGIN });
     let out = frame.show(ui, |ui| {
@@ -354,7 +354,7 @@ pub fn show_card(ui: &mut egui::Ui, url: &str, card: &Card<'_>) {
     // The coloured bar down the left edge, as on Discord's embeds.
     let r = out.response.rect;
     let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + ACCENT_W, r.max.y));
-    ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, crate::theme::LINK.gamma_multiply(0.7));
+    ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, crate::theme::LINK().gamma_multiply(0.7));
 }
 
 // ------------------------------------------------------------------ tests

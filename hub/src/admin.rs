@@ -37,7 +37,7 @@ fn ok() -> Json<OkResponse> {
     Json(OkResponse { ok: true })
 }
 
-fn forbidden() -> ApiErr {
+pub(crate) fn forbidden() -> ApiErr {
     ApiErr::new(StatusCode::FORBIDDEN, "your role does not allow this")
 }
 
@@ -68,17 +68,30 @@ async fn target_row(s: &AppState, id: UserId) -> Result<UserRow, ApiErr> {
     s.db.call(move |c| db::get_user(c, id)).await?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "user not found"))
 }
 
-/// The target of a person-targeted moderation action: someone else, whose role is below mine.
+/// The hierarchy check of a person-targeted moderation action: someone else, whose fixed role
+/// and highest custom role are both below mine. The caller checks the permission bit itself.
 pub(crate) async fn moderation_target(s: &AppState, me: &Authed, id: UserId) -> Result<UserRow, ApiErr> {
-    if !me.role.can_moderate() {
-        return Err(forbidden());
-    }
     if id == me.user.id {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "not on yourself"));
     }
     let t = target_row(s, id).await?;
-    if !me.role.outranks(t.role(&s.owner())) {
+    // The fixed ladder is above every custom role: only a strictly higher fixed role may touch
+    // another staff member; a plain Membro is fair game for whoever holds the bit.
+    if t.role(&s.owner()) != Role::Member && !me.role.outranks(t.role(&s.owner())) {
         return Err(ApiErr::new(StatusCode::FORBIDDEN, "their role is not below yours"));
+    }
+    // A fixed Admin/Owner sits above every custom position; everybody else is capped by their
+    // own highest custom role (Discord's hierarchy, with our fixed ladder on top of it). A target
+    // with no custom role is at the bottom of the scale, so anybody with the bit reaches them;
+    // an actor with no custom role has nothing below and reaches only those same `@everyone`-only
+    // members.
+    if !me.role.can_admin() {
+        let mine = crate::perms::top_position(s, me.user.id).await.unwrap_or(i64::MIN);
+        if let Some(theirs) = crate::perms::top_position(s, id).await {
+            if theirs >= mine {
+                return Err(ApiErr::new(StatusCode::FORBIDDEN, "o cargo deles não está abaixo do seu"));
+            }
+        }
     }
     Ok(t)
 }
@@ -198,6 +211,9 @@ async fn voice_channels_of(s: &AppState, user: UserId, viewer: UserId) -> Vec<Ch
 /// `POST /api/mod/users/{id}/mute`
 pub async fn mute(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>, body: Result<Json<ModMuteRequest>, JsonRejection>) -> ApiResult<OkResponse> {
     let Json(req) = body?;
+    if !may(&s, &me, perm::MUTE_MEMBERS).await {
+        return Err(forbidden());
+    }
     let t = moderation_target(&s, &me, id).await?;
     let muted = req.muted;
     s.db.call(move |c| db::set_server_muted(c, id, muted)).await?;
@@ -242,6 +258,9 @@ pub(crate) async fn sync_mic_permission(s: &AppState, user: UserId, room: &str) 
 
 /// `POST /api/mod/users/{id}/disconnect`
 pub async fn disconnect(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>) -> ApiResult<OkResponse> {
+    if !may(&s, &me, perm::DISCONNECT).await {
+        return Err(forbidden());
+    }
     let t = moderation_target(&s, &me, id).await?;
     let channels = voice_channels_of(&s, id, me.user.id).await;
     let Some(&ch) = channels.first() else {
@@ -267,6 +286,9 @@ pub async fn disconnect(State(s): State<AppState>, me: Authed, Path(id): Path<Us
 /// `POST /api/mod/users/{id}/move`
 pub async fn move_user(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>, body: Result<Json<ModMoveRequest>, JsonRejection>) -> ApiResult<OkResponse> {
     let Json(req) = body?;
+    if !may(&s, &me, perm::MOVE_MEMBERS).await {
+        return Err(forbidden());
+    }
     let t = moderation_target(&s, &me, id).await?;
     let to = req.channel_id;
     // v0.9: a private channel I may not see is unknown to me; one they may not see, refused.
@@ -306,6 +328,9 @@ pub async fn move_user(State(s): State<AppState>, me: Authed, Path(id): Path<Use
 
 /// `POST /api/mod/users/{id}/stop-stream`
 pub async fn stop_stream(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>) -> ApiResult<OkResponse> {
+    if !may(&s, &me, perm::STOP_STREAMS).await {
+        return Err(forbidden());
+    }
     let t = moderation_target(&s, &me, id).await?;
     let channels = voice_channels_of(&s, id, me.user.id).await;
     let Some(&first) = channels.first() else {
@@ -338,7 +363,7 @@ pub async fn delete_message(State(s): State<AppState>, me: Authed, Path(id): Pat
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "message not found"));
     };
     let own = author == me.user.id;
-    if !own && !me.role.can_moderate() {
+    if !own && !may(&s, &me, perm::DELETE_MESSAGES).await {
         return Err(forbidden());
     }
     let dir = s.attachments.dir.clone();
@@ -490,25 +515,29 @@ pub async fn unban_user(State(s): State<AppState>, me: Authed, Path(id): Path<Us
 
 // ---------------------------------------------------------------- custom roles (v1.1)
 
-/// The permission gate of the custom-role world: the fixed matrix first (Admin and above always
-/// pass), then whatever a custom role granted. This is the ONLY way a plain member ever
-/// gets a power, and it only ever adds.
+/// The permission gate of the custom-role world (v1.2: the full effective mask — fixed ladder,
+/// `@everyone` base and custom roles). This is the ONLY way a plain member ever gets a power.
 async fn may(s: &AppState, me: &Authed, bit: u64) -> bool {
-    if me.role.can_admin() {
-        return true;
-    }
-    let id = me.user.id;
-    s.db.call(move |c| db::custom_allow(c, id)).await.map(|a| a & bit != 0).unwrap_or(false)
+    crate::perms::may(s, &me.user, me.role, bit).await
 }
 
 /// Everything the caller may grant in a role (Discord's rule: nobody gives what they do
-/// not have). Admins pass everything; a member passes only what their own roles gave them.
+/// not have). Admins pass everything; a member passes only what their own mask has.
 async fn grantable_by(s: &AppState, me: &Authed) -> u64 {
+    crate::perms::grantable(s, &me.user, me.role).await
+}
+
+/// The position a non-admin cannot reach (their own highest custom role). `None`: no custom
+/// ceiling (Owner and Admin), so every role is in reach.
+async fn hierarchy_ceiling(s: &AppState, me: &Authed) -> Option<i64> {
+    // Owner and Admin are above every custom position (the fixed ladder is on top in this hub).
     if me.role.can_admin() {
-        return perm::GRANTABLE;
+        None
+    } else {
+        // A member whose only role is `@everyone` has nothing below them, exactly like Discord:
+        // `i64::MIN` is under every position, so every comparison (`>=`) refuses.
+        Some(crate::perms::top_position(s, me.user.id).await.unwrap_or(i64::MIN))
     }
-    let id = me.user.id;
-    s.db.call(move |c| db::custom_allow(c, id)).await.unwrap_or(0) & perm::GRANTABLE
 }
 
 /// One member's `User` with their custom roles filled in (what `UserUpdated` broadcasts).
@@ -533,7 +562,40 @@ fn role_request_check(req: &CustomRoleRequest) -> Result<(), &'static str> {
     if req.allow & !perm::GRANTABLE != 0 {
         return Err("permissões desconhecidas");
     }
+    if let Some(faces) = req.emoji.as_deref() {
+        let faces = faces.trim();
+        let ok = !faces.is_empty()
+            && faces.chars().count() <= 16
+            && !faces.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':' || c == '@');
+        if !ok {
+            return Err("o emoji do cargo precisa ser um emoji só (até 16 caracteres, sem espaços)");
+        }
+    }
     Ok(())
+}
+
+/// `POST /api/admin/everyone-permissions` (v1.2): edits the server-wide base mask. This is the
+/// only write to `@everyone`: the hub composes it with the fixed ladder and the custom roles, so
+/// clearing a bit here really removes it from every plain member (and the roles hand it back).
+pub async fn set_everyone_permissions(State(s): State<AppState>, me: Authed, body: Result<Json<EveryonePermissionsRequest>, JsonRejection>) -> ApiResult<OkResponse> {
+    let Json(req) = body?;
+    if !may(&s, &me, perm::MANAGE_ROLES).await {
+        return Err(forbidden());
+    }
+    if req.allow & !perm::GRANTABLE != 0 {
+        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "permissões desconhecidas"));
+    }
+    // Nobody gives a base permission they do not have either.
+    let allow = req.allow & perm::GRANTABLE;
+    let cap = grantable_by(&s, &me).await;
+    if allow & !cap != 0 {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "você não pode conceder uma permissão que você não tem"));
+    }
+    s.db.call(move |c| db::set_everyone_allow(c, allow)).await?;
+    s.set_everyone_allow(allow);
+    crate::access::reload_roles(&s).await;
+    audit(&s, Some(me.user.id), AUDIT_EVERYONE_PERMISSIONS, None, format!("allow={allow:#x}")).await;
+    Ok(ok())
 }
 
 /// `GET /api/admin/custom-roles` (the editor's list; everybody gets the same list in
@@ -560,11 +622,22 @@ pub async fn create_custom_role(State(s): State<AppState>, me: Authed, body: Res
     if req.allow & !cap != 0 {
         return Err(ApiErr::new(StatusCode::FORBIDDEN, "você não pode conceder uma permissão que você não tem"));
     }
+    // v1.2: the custom-role hierarchy — a role holder creates roles only below their own top.
+    if let Some(ceiling) = hierarchy_ceiling(&s, &me).await {
+        if req.position >= ceiling {
+            return Err(ApiErr::new(StatusCode::FORBIDDEN, "só é possível criar cargos abaixo do seu"));
+        }
+    }
     let name: String = req.name.trim().chars().collect();
     let color = req.color.trim().to_ascii_lowercase();
-    let role = s.db.call(move |c| db::create_custom_role(c, &name, &color, req.position, req.allow & perm::GRANTABLE)).await?;
+    let allow = req.allow & perm::GRANTABLE;
+    let mut req = req;
+    req.name = name;
+    req.color = color;
+    let role = s.db.call(move |c| db::create_custom_role(c, &req, allow)).await?;
     let list = s.db.call(|c| db::list_custom_roles(c)).await?;
     s.set_custom_roles(list);
+    crate::access::reload_roles(&s).await;
     audit(&s, Some(me.user.id), AUDIT_ROLE_CREATE, None, role.name.clone()).await;
     Ok(Json(role))
 }
@@ -585,13 +658,33 @@ pub async fn update_custom_role(State(s): State<AppState>, me: Authed, Path(id):
     if req.allow & !cap != 0 {
         return Err(ApiErr::new(StatusCode::FORBIDDEN, "você não pode conceder uma permissão que você não tem"));
     }
-    let role = CustomRole { id, name: name.clone(), color, position: req.position, allow: req.allow & perm::GRANTABLE };
+    // v1.2: a role holder edits only roles below their own top.
+    if let Some(ceiling) = hierarchy_ceiling(&s, &me).await {
+        let current: Option<i64> = s.db.call(move |c| c.query_row("SELECT position FROM custom_roles WHERE id = ?1", [id], |r| r.get(0)).optional()).await?;
+        let Some(current) = current else {
+            return Err(ApiErr::new(StatusCode::NOT_FOUND, "cargo não encontrado"));
+        };
+        if current >= ceiling || req.position >= ceiling {
+            return Err(ApiErr::new(StatusCode::FORBIDDEN, "esse cargo não está abaixo do seu"));
+        }
+    }
+    let role = CustomRole {
+        id,
+        name: name.clone(),
+        color,
+        position: req.position,
+        allow: req.allow & perm::GRANTABLE,
+        hoist: req.hoist,
+        mentionable: req.mentionable,
+        emoji: req.emoji.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned),
+    };
     let changed = s.db.call(move |c| db::update_custom_role(c, &role)).await?;
     if !changed {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "cargo não encontrado"));
     }
     let list = s.db.call(|c| db::list_custom_roles(c)).await?;
     s.set_custom_roles(list);
+    crate::access::reload_roles(&s).await;
     audit(&s, Some(me.user.id), AUDIT_ROLE_UPDATE, None, name).await;
     Ok(ok())
 }
@@ -600,6 +693,16 @@ pub async fn update_custom_role(State(s): State<AppState>, me: Authed, Path(id):
 pub async fn delete_custom_role(State(s): State<AppState>, me: Authed, Path(id): Path<i64>) -> ApiResult<OkResponse> {
     if !may(&s, &me, perm::MANAGE_ROLES).await {
         return Err(forbidden());
+    }
+    // v1.2: a role holder deletes only roles below their own top.
+    if let Some(ceiling) = hierarchy_ceiling(&s, &me).await {
+        let current: Option<i64> = s.db.call(move |c| c.query_row("SELECT position FROM custom_roles WHERE id = ?1", [id], |r| r.get(0)).optional()).await?;
+        let Some(current) = current else {
+            return Err(ApiErr::new(StatusCode::NOT_FOUND, "cargo não encontrado"));
+        };
+        if current >= ceiling {
+            return Err(ApiErr::new(StatusCode::FORBIDDEN, "esse cargo não está abaixo do seu"));
+        }
     }
     let (name, gone) = s.db.call(move |c| {
         let name: String = c.query_row("SELECT name FROM custom_roles WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or_default();
@@ -610,6 +713,10 @@ pub async fn delete_custom_role(State(s): State<AppState>, me: Authed, Path(id):
     }
     let list = s.db.call(|c| db::list_custom_roles(c)).await?;
     s.set_custom_roles(list);
+    // v1.2: the deleted role's bits must stop applying at once. Without this reload the
+    // in-memory rules keep granting them (and keep private channels visible) until the next
+    // role change, which turns a revocation into a delayed one.
+    crate::access::reload_roles(&s).await;
     audit(&s, Some(me.user.id), AUDIT_ROLE_DELETE, None, name).await;
     Ok(ok())
 }
@@ -621,7 +728,13 @@ pub async fn set_user_custom_roles(State(s): State<AppState>, me: Authed, Path(i
     if !may(&s, &me, perm::MANAGE_ROLES).await {
         return Err(forbidden());
     }
-    let _ = target_row(&s, id).await?;
+    let t = target_row(&s, id).await?;
+    // The same fixed-ladder rule the other person-targeted actions use: a staff member's
+    // custom roles are only touched by somebody strictly above them. On yourself it is always
+    // allowed (the bit cap still bounds what the new set may grant).
+    if id != me.user.id && t.role(&s.owner()) != Role::Member && !me.role.outranks(t.role(&s.owner())) {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "their role is not below yours"));
+    }
     // Every id must be a real role (a stale editor would silently strand assignments).
     let ids = req.role_ids.clone();
     let ids_check = ids.clone();
@@ -638,10 +751,50 @@ pub async fn set_user_custom_roles(State(s): State<AppState>, me: Authed, Path(i
     if !exists {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "um dos cargos não existe mais"));
     }
+    // v1.2: nobody hands out powers they do not have. Create/edit already cap `allow`; an
+    // assignment must too, or somebody with only MANAGE_ROLES could give themselves (or a
+    // friend) a role that carries ADMINISTRATOR.
+    let cap = grantable_by(&s, &me).await;
+    let ids_check = ids.clone();
+    let too_broad = s.db.call(move |c| {
+        let mut allow = 0u64;
+        for &r in &ids_check {
+            let bits: Option<i64> = c.query_row("SELECT allow FROM custom_roles WHERE id = ?1", [r], |x| x.get(0)).optional()?;
+            allow |= bits.unwrap_or(0).max(0) as u64;
+        }
+        Ok(allow & !cap != 0)
+    }).await?;
+    if too_broad {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "você não pode conceder uma permissão que você não tem"));
+    }
+    // v1.2: the hierarchy — a role holder assigns only roles below their own top, and cannot
+    // touch somebody who already holds a role at or above it.
+    if let Some(ceiling) = hierarchy_ceiling(&s, &me).await {
+        let ids_check = ids.clone();
+        let too_high = s.db.call(move |c| {
+            for &r in &ids_check {
+                let pos: Option<i64> = c.query_row("SELECT position FROM custom_roles WHERE id = ?1", [r], |x| x.get(0)).optional()?;
+                if pos.is_some_and(|p| p >= ceiling) {
+                    return Ok(true);
+                }
+            }
+            let current: Option<i64> = c.query_row(
+                "SELECT MAX(r.position) FROM custom_role_members m JOIN custom_roles r ON r.id = m.role_id WHERE m.user_id = ?1",
+                [id],
+                |x| x.get(0),
+            )?;
+            Ok(current.is_some_and(|p| p >= ceiling))
+        }).await?;
+        if too_high {
+            return Err(ApiErr::new(StatusCode::FORBIDDEN, "cargo acima do seu"));
+        }
+    }
     let ids_set = ids.clone();
     s.db.call(move |c| db::set_custom_role_ids(c, id, &ids_set)).await?;
     let user = user_with_roles(&s, id).await?;
     s.update_user(&user);
+    // v1.2: the assignment may have changed a channel view (VIEW_CHANNEL) and every bit.
+    crate::access::reload_roles(&s).await;
     let detail = format!("{} cargos", req.role_ids.len());
     audit(&s, Some(me.user.id), AUDIT_ROLE_ASSIGN, Some(id), detail).await;
     Ok(ok())

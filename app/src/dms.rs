@@ -82,16 +82,52 @@ impl DmCmd {
 }
 
 /// Run one call against the hub (on the backend's runtime).
-pub async fn run(hub: &HubClient, cmd: DmCmd) -> DmEv {
+pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: DmCmd) -> DmEv {
     let err = |e: anyhow::Error| error_text(&e);
     match cmd {
-        DmCmd::List => DmEv::Listed(hub.dms().await),
+        DmCmd::List => {
+            let reply = hub.dms().await;
+            if let DmsReply::Ready(list) = &reply {
+                for c in list.iter().take(64) {
+                    e2ee.set_dm_peer(c.id, c.peer.id);
+                    learn_key(hub, e2ee, c.peer.id).await;
+                }
+            }
+            DmEv::Listed(reply)
+        }
         DmCmd::People => DmEv::People(hub.dm_people().await.map_err(err)),
-        DmCmd::Open(user) => DmEv::Opened(hub.open_dm(user).await.map_err(err)),
-        DmCmd::History { dm, before } => DmEv::History { dm, before, result: hub.dm_messages(dm, before, HISTORY_PAGE).await.map_err(err) },
+        DmCmd::Open(user) => {
+            let result = hub.open_dm(user).await.map_err(err);
+            if let Ok(conv) = &result {
+                e2ee.set_dm_peer(conv.id, conv.peer.id);
+                learn_key(hub, e2ee, conv.peer.id).await;
+            }
+            DmEv::Opened(result)
+        }
+        DmCmd::History { dm, before } => {
+            let result = hub.dm_messages(dm, before, HISTORY_PAGE).await;
+            if let Ok(page) = &result {
+                if let Some(other) = page.iter().map(|m| m.author.id).find(|a| Some(*a) != e2ee.me()) {
+                    e2ee.set_dm_peer(dm, other);
+                    learn_key(hub, e2ee, other).await;
+                }
+            }
+            DmEv::History { dm, before, result: result.map_err(err).map(|page| open_page(page, dm, e2ee)) }
+        }
         DmCmd::Send { dm, content, reply_to } => {
-            let req = vox_proto::DmSendRequest { content: content.clone(), attachments: Vec::new(), reply_to };
-            let result = hub.send_dm_request(dm, &req).await.map_err(err);
+            // Learn the peer's key now if this is the first line (one extra call, once).
+            if let Some(peer) = e2ee.dm_peer(dm) {
+                learn_key(hub, e2ee, peer).await;
+            }
+            let sealed = match e2ee.dm_peer(dm) {
+                Some(peer) if e2ee.can_seal_dm(peer) => e2ee.seal_dm(dm, peer, &content).unwrap_or_else(|_| content.clone()),
+                _ => content.clone(),
+            };
+            let req = vox_proto::DmSendRequest { content: sealed, attachments: Vec::new(), reply_to };
+            let result = hub.send_dm_request(dm, &req).await.map_err(err).map(|mut m| {
+                m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+                m
+            });
             DmEv::Sent { dm, content, result }
         }
         cmd => {
@@ -106,6 +142,34 @@ pub async fn run(hub: &HubClient, cmd: DmCmd) -> DmEv {
             DmEv::Done { cmd, result: result.map_err(err) }
         }
     }
+}
+
+/// The peer's public key, asked for once (a hub without the directory answers 404 and the
+/// conversation simply stays in plain text).
+async fn learn_key(hub: &HubClient, e2ee: &crate::e2ee::E2ee, peer: UserId) {
+    if e2ee.peer_key(peer).is_some() {
+        return;
+    }
+    if let Ok(Some(key)) = hub.e2ee_user_key(peer).await {
+        e2ee.learn_peer_code(peer, &key.key);
+    }
+}
+
+/// One history page, with the peer recorded and every sealed line opened. Messages from before
+/// encryption stay as they are; a line this installation cannot open shows [`LOCKED_TEXT`].
+fn open_page(mut page: Vec<DmMessage>, dm: DmId, e2ee: &crate::e2ee::E2ee) -> Vec<DmMessage> {
+    let me = e2ee.me();
+    // A key announcement is machinery, never a line in the conversation.
+    page.retain(|m| !vox_proto::is_announcement(&m.content));
+    for m in &page {
+        if Some(m.author.id) != me {
+            e2ee.set_dm_peer(dm, m.author.id);
+        }
+    }
+    for m in &mut page {
+        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+    }
+    page
 }
 
 /// A failed DM / call request in words for the user.
@@ -460,6 +524,8 @@ impl App {
             output_device: self.settings.output_device.clone(),
             volume_pct: self.settings.volume_pct,
             ptt: self.ptt_active(),
+            // DM calls have their own room: the server role matrix does not apply there.
+            mute_on_join: false,
             user_audio: self.saved_audio_for_known_users(),
             others_muted: self.voice.others_muted,
             gate: self.gate_voice.clone(),
@@ -945,9 +1011,9 @@ impl App {
             ui.advance_cursor_after_rect(rect);
             if ui.is_rect_visible(rect) {
                 if selected {
-                    ui.painter().rect_filled(rect, crate::theme::radius::ROW, crate::theme::ROW_SELECTED);
+                    ui.painter().rect_filled(rect, crate::theme::radius::ROW, crate::theme::ROW_SELECTED());
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, crate::theme::radius::ROW, crate::theme::ROW_HOVER);
+                    ui.painter().rect_filled(rect, crate::theme::radius::ROW, crate::theme::ROW_HOVER());
                 }
                 let p = ui.painter_at(rect);
                 let center = egui::pos2(rect.left() + 8.0 + ROW_AVATAR / 2.0, rect.center().y);
@@ -961,14 +1027,14 @@ impl App {
                 let layout = super::notify::row_layout(rect, tx, count_w, false, if calling { 16.0 } else { 0.0 });
                 let w = layout.name.width().max(1.0);
                 let strong = (c.unread > 0 && !c.blocked) || selected || resp.hovered();
-                let name_color = if strong { crate::theme::GIZ } else { crate::theme::NEVOA };
+                let name_color = if strong { crate::theme::GIZ() } else { crate::theme::NEVOA() };
                 let name_font = if c.unread > 0 && !c.blocked { crate::theme::semibold(14.0) } else { crate::theme::body(14.0) };
                 let mut name = c.peer.shown_name().to_string();
                 if c.blocked {
                     name.push_str(" (bloqueado)");
                 }
                 let mut drawn = super::notify::DrawnRow { label: name.clone(), layout, text_right: tx, elided: false, selected };
-                let preview_color = crate::theme::NEVOA.gamma_multiply(0.85);
+                let preview_color = crate::theme::NEVOA().gamma_multiply(0.85);
                 for (i, (text, font, color, dy)) in [(name, name_font, name_color, 3.0), (preview_text(&c, me), crate::theme::body(11.5), preview_color, 21.0)].into_iter().enumerate() {
                     let g = super::notify::fit_name(&p, &text, font, color, w);
                     if i == 0 {
@@ -1118,15 +1184,15 @@ impl App {
                 ui.set_width(RING_W);
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(RichText::new(format!("{}  Chamada recebida", ph::PHONE_INCOMING)).font(theme::semibold(12.5)).color(theme::NEVOA));
+                    ui.label(RichText::new(format!("{}  Chamada recebida", ph::PHONE_INCOMING)).font(theme::semibold(12.5)).color(theme::NEVOA()));
                     ui.add_space(space::M);
                     let pic = crate::avatars::avatar_widget(&mut self.avatars.store, ui, &caller, 72.0, crate::avatars::Surface::Chat);
                     // A chalk ring: somebody wants to talk (drawn once, it does not pulse; the lamp's ring
                     // is only for whoever speaks).
-                    ui_kit::paint_ring(ui.painter(), pic.rect.center(), 36.0, theme::PAREDE, theme::GIZ);
+                    ui_kit::paint_ring(ui.painter(), pic.rect.center(), 36.0, theme::PAREDE(), theme::GIZ());
                     ui.add_space(space::M);
-                    ui.add(egui::Label::new(RichText::new(caller.shown_name()).font(theme::display(19.0)).color(theme::GIZ)).truncate().selectable(false));
-                    ui.label(RichText::new("está ligando para você · chamada de voz privada").font(theme::body(12.5)).color(theme::NEVOA));
+                    ui.add(egui::Label::new(RichText::new(caller.shown_name()).font(theme::display(19.0)).color(theme::GIZ())).truncate().selectable(false));
+                    ui.label(RichText::new("está ligando para você · chamada de voz privada").font(theme::body(12.5)).color(theme::NEVOA()));
                     ui.add_space(space::XL);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::M;
@@ -1154,16 +1220,16 @@ impl App {
         use crate::theme;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
         if resp.hovered() || first {
-            ui.painter().rect_filled(rect, theme::radius::ROW, if resp.hovered() { theme::MOVEL_HOVER } else { theme::ROW_HOVER });
+            ui.painter().rect_filled(rect, theme::radius::ROW, if resp.hovered() { theme::MOVEL_HOVER() } else { theme::ROW_HOVER() });
         }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
         row.spacing_mut().item_spacing.x = 10.0;
         crate::avatars::avatar_widget(&mut self.avatars.store, &mut row, u, 28.0, crate::avatars::Surface::Online);
         row.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new(u.shown_name()).font(theme::semibold(13.5)).color(theme::GIZ));
+            ui.label(RichText::new(u.shown_name()).font(theme::semibold(13.5)).color(theme::GIZ()));
             if u.has_display_name() {
-                ui.label(RichText::new(format!("@{}", u.username)).font(theme::body(12.0)).color(theme::NEVOA));
+                ui.label(RichText::new(format!("@{}", u.username)).font(theme::body(12.0)).color(theme::NEVOA()));
             }
         });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, u.shown_name()));

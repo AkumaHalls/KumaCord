@@ -1,5 +1,169 @@
 # Changelog
 
+## [1.9.0] — 2026-11-30
+
+### Adicionado (criptografia de ponta a ponta)
+
+- **Mensagens de canal e DM seladas no cliente**: identidade X25519 por instalação (segredo
+  protegido pelo DPAPI em `keys.json`), HKDF-SHA256 + ChaCha20-Poly1305 (`ring`) e envelope
+  `kc1.` em base64url, com o autor e a conversa amarrados no AAD. O hub guarda o envelope,
+  nunca o texto.
+- **Chave do servidor distribuída por membro**: a chave do hub (32 bytes) é enrolada para a
+  chave pública de cada pessoa (código manual `kc1s.`) pelas rotas `/api/e2ee/*`; trocar a
+  chave pública apaga o enrolamento antigo, e um hub antigo (404) faz o cliente voltar a texto
+  puro em vez de quebrar.
+- **Voz e Go Live com a mesma chave**: `E2eeOptions` do LiveKit com AES-GCM. Canal com
+  criptografia ligada e sem a chave local recusa entrar na voz (nada de downgrade); DM sem a
+  chave do par segue em claro.
+- **Página "Criptografia"** nas Configurações: ligar, distribuir, copiar/importar o código
+  `kc1s.` e remover a chave com confirmação em dois passos; cadeado no cabeçalho do canal, da
+  DM e do palco (verde quando selado, vermelho quando falta a chave).
+
+### Adicionado (tema claro e escala da interface)
+
+- **Tema claro de verdade**: "Aparência" → "Tema" (Escuro/Claro) troca a paleta em tempo real,
+  sem reiniciar. Os tokens de cor passaram a ser lidos de uma paleta ativa (escura ou clara);
+  textos, ícones, campos, menus, barras e as páginas das Configurações seguem a mesma tabela. As
+  cores de texto dos acentos (verde/vermelho/ausente) e dos cargos da equipe ganharam versões
+  próprias para o fundo claro, com contraste AA medido por teste.
+- **Zoom da interface corrigido**: o slider de "Tamanho" não pula mais entre os extremos — o
+  `pixels_per_point` só é aplicado quando o botão é solto, em vez de a cada quadro do arrasto (o
+  que movia o trilho sob o ponteiro e realimentava o arrasto).
+
+### Mudado (privacidade e instância única)
+
+- **O endereço do hub é um nome, nunca um IP**: `HOME_URL` virou
+  `https://kumacord.akuma-labs.duckdns.org`; o IP antigo é canonicalizado no load (servidor
+  salvo, endereços alternativos e tokens de dispositivo) e não aparece mais na interface.
+- **Logs sem endereço**: o `vox-log` mascara IPv4/IPv6 (inclusive `ip:porta`) no arquivo e no
+  console, preservando versões, horários e caminhos Rust.
+- **Uma instância por sessão do Windows**: mutex nomeado; a segunda execução traz a janela
+  existente para a frente e sai. Autotestes e `--settings-dir` ficam de fora da trava.
+
+### Corrigido
+
+- **TLS do app**: o rustls 0.23 carrega dois provedores compilados (AWS-LC via LiveKit, ring
+  via WebSocket/hub) e se recusava a escolher; o app instala o ring no start, antes de qualquer
+  conexão HTTPS.
+- **Sino de entrada na voz com "Não perturbe"**: DND silencia notificações, não o feedback das
+  suas próprias ações — entrar/sair da voz, mute e deafen voltam a tocar.
+- **Teste do endereço oficial** atualizado para o domínio https.
+
+## [1.8.0] — 2026-11-19
+
+### Adicionado (cargos e emojis com paridade funcional, não só visual)
+
+- **Cargos customizados de verdade**: criar, editar (nome, cor, ordem e a matriz de
+  permissões), apagar e dar a cada membro. Os cargos **somam** poder em cima da escada fixa
+  (Membro → Moderador → Admin → Dono), como no Discord; entre customizados vale a `position`,
+  e o nome de quem tem cargo usa a cor do **cargo mais alto** no chat, na lista de membros, no
+  card de perfil e no menu da pessoa.
+- **`@everyone` editável**: a base do servidor virou uma máscara de verdade. Limpar
+  `Enviar mensagens`, `Reagir`, `Anexar` ou `Conectar` tira o poder de todo mundo que não tenha
+  um cargo que devolva o bit — e o app mostra o canal em modo somente-leitura, esconde o
+  anexo, entra mudo e bloqueia a câmera sem esperar um 403.
+- **O hub passou a aplicar a matriz** (antes ela era só desenho da UI): `POST` de mensagem,
+  `SendMessage` do WebSocket, reações, upload de anexo, entrada na voz e remoção de
+  avatar/banner/perfil agora checam o bit efetivo e respondem `403` com o motivo em português.
+- **Voz obediente à matriz**: o token do LiveKit nasce com `canPublishSources` limitado ao que
+  o cargo permite — sem `SPEAK` não há microfone, sem `VIDEO` não há câmera, sem `STREAM` não
+  há Go Live; sem `CONNECT` nem token. *(O compartilhamento de tela em si segue intocado.)*
+- **Emojis do servidor**: aba "Emojis" nas configurações para enviar (qualquer imagem vira um
+  PNG 128×128), renomear e excluir; `:nome:` no texto e nas mensagens; e a aba **"Servidor"**
+  no seletor de emoji do chat **e** no de reação. A lista e as imagens chegam no `Ready` e são
+  atualizadas ao vivo por `EmojisChanged`.
+- **Reagir com emoji do servidor**: `:nome:` é aceito como reação (o hub valida contra a lista
+  e recusa nome inexistente), e a pílula da reação desenha o PNG em vez do token.
+
+### Adicionado (paridade visual das Configurações)
+
+- **A janela de Configurações virou a do cliente**: tela cheia com a trilha de ícones (72 px), a
+  coluna de navegação (218 px) e a página em `#313338`; título de 20 px semibold e o `ESC` + `✕`
+  fixos no cabeçalho. As treze páginas estão agrupadas como no Discord (Conta, Aplicativo, Voz,
+  Texto, Avançado).
+- **Controles do cliente**: interruptor de pílula 40 × 24 no lugar das caixas de seleção,
+  sliders com trilho de 8 px, preenchimento blurple e botão branco, e selects escuros. O rótulo
+  fica na coluna da esquerda e o controle encosta na direita da página, como nas linhas do
+  Discord.
+- **Páginas que faltavam**: Perfis, Privacidade e segurança, Dispositivos, Idioma e Sobre; o
+  soundboard passou para Voz. "Escala da interface" (80–150%) e "Reduzir animações" agora têm
+  efeito de verdade e ficam salvos no `settings.json`.
+
+### Adicionado na v1.3 (engenharia reversa do cliente Discord)
+
+- **Fonte**: o renderer do Discord instalado não está no `_app.asar` (que é o splash) — está no
+  cache do Chromium (`%APPDATA%\discord\Cache\Cache_Data\f_00029a`). A tabela de 53 permissões,
+  o shape do cargo e o `PermissionStore` saíram de lá (ferramentas e recortes em `scratch/`).
+  O documento `docs/varredura-discord-paridade.md` (seção 13) registra fonte, algoritmo e
+  divergências.
+- **`@todos` agora é permissão, não escada**: o hub exige `MENTION_EVERYONE` (o bit que o
+  `@everyone` do Discord traz por padrão). Limpar o bit no `@everyone` cala o `@todos` de todo
+  membro; um cargo pode devolvê-lo. Antes bastava ser Moderador.
+- **Menção de cargo**: `@NomeDoCargo` no texto notifica os membros do cargo. Vale para cargos
+  `mentionable` (qualquer pessoa) ou para quem tem `MANAGE_ROLES`; o hub expande na hora do
+  envio, com o mesmo teto e as mesmas checagens de visibilidade das menções de pessoa.
+- **Cargo com a forma do Discord**: `hoist` (grupo próprio na lista de membros), `mentionable`
+  e emoji unicode (`unicode_emoji`), todos opcionais no protocolo para não quebrar hub/app
+  antigos. A lista de membros agrupa por cargo hoisted, com o emoji e a cor; o editor ganhou os
+  três campos.
+- **Lista `@` e chips de cargo**: a lista do chat separa "Cargos" de "Membros" e pinta o nome
+  do cargo na cor dele; a mensagem desenha `@Cargo` como pílula na cor do cargo.
+- **Criar emoji é um bit próprio**: upload aceita `CREATE_EMOJIS` **ou** `MANAGE_EMOJIS`
+  (como `CREATE_GUILD_EXPRESSIONS`/`MANAGE_GUILD_EXPRESSIONS`); renomear e excluir continuam
+  exigindo `MANAGE_EMOJIS`. O `@everyone` padrão **não** inclui `CREATE_EMOJIS` — é poder de
+  staff, como no Discord.
+- **Bits novos em 22/23** (`CREATE_EMOJIS`, `MENTION_EVERYONE`), sem renumerar as máscaras já
+  gravadas; a matriz do editor passa a ter 24 linhas.
+
+### Corrigido
+
+- **Reação com emoji custom era recusada com 400**: `clean_reaction_emoji` rejeitava qualquer
+  texto ASCII, então o token `:nome:` nunca passava. Agora há `clean_custom_emoji_token` (a
+  mesma forma que o upload aceita) e a checagem de existência no hub.
+- **O teste da matriz de permissões** ficou devendo os bits novos: 24 linhas (`MANAGE_EMOJIS`,
+  `CREATE_EMOJIS`, `MENTION_EVERYONE`).
+- **A união dos cargos somava em vez de combinar**: dois cargos com o mesmo bit (`SEND_MESSAGES`,
+  por exemplo) viravam o bit seguinte (`SUM` = carry), então dois cargos podiam render um poder
+  que ninguém concedeu — inclusive furando o teto de quem atribui. `custom_allow` e
+  `custom_allow_all` agora fazem OR, com teste de regressão no `db.rs`.
+
+### Segurança (auditoria da superfície nova)
+
+- **Apagar um cargo não revogava o poder na hora**: as regras em memória continuavam com os
+  bits do cargo excluído (e com os canais privados que ele abria) até a próxima mudança de
+  cargo ou um reinício. `delete_custom_role` agora recarrega as regras e expulsa quem perdeu
+  acesso a uma sala de voz privada.
+- **Dava para conceder um cargo com poderes que o autor não tem**: `set_user_custom_roles` só
+  olhava a hierarquia de posição. Quem recebesse `MANAGE_ROLES` (pelo `@everyone`, por exemplo)
+  podia se dar um cargo com `ADMINISTRATOR`. A atribuição agora passa pela mesma regra de
+  criar/editar: `allow` do cargo tem de caber na máscara de quem concede.
+- **`@everyone` protegido pela mesma regra**: com só `MANAGE_ROLES`, ninguém consegue pôr
+  `ADMINISTRATOR` na base (nem em cargo nenhum).
+- **Quem não tem cargo nenhum mandava em todos**: o teto de hierarquia devolvia "sem limite"
+  para quem só tinha `@everyone`, então quem recebesse `MANAGE_ROLES` pela base podia editar,
+  apagar e atribuir qualquer cargo — inclusive um que carrega `ADMINISTRATOR` — e mexer nos
+  cargos de um Admin. Agora esse caso equivale a "nada está abaixo de mim" (como no Discord),
+  Admin/Dono seguem fora da escala, a atribuição ganhou a checagem de escalão fixo das outras
+  ações sobre pessoas, e o app só oferece criar/editar/apagar dentro do teto real.
+- **Admin/Dono presos pela posição de um cargo custom**: o teto usava a maior `position` mesmo
+  para a escada fixa; Admin e Dono agora alcançam todos os cargos, como a escada fixa manda.
+
+### Testes
+
+- `hub/tests/parity.rs`: seis testes ponta a ponta com hub real — (1) `@everyone` vazio +
+  cargo que devolve o bit, mensagem por HTTP e WebSocket, reação, anexo, `CONNECT`, e o
+  `canPublishSources` do JWT lido e conferido; (2) upload/listagem/imagem 128×128/`:nome:` em
+  mensagem e reação/rename/delete, com `EmojisChanged` e `EveryonePermissionsChanged`;
+  (3) **apagar o cargo revoga o bit na requisição seguinte**, sem reiniciar; (4) **ninguém
+  concede o que não tem** — inclusive contra si mesmo — e a regra vale para `@everyone`;
+  (5) `CREATE_EMOJIS` abre só o upload, rename/delete seguem `MANAGE_EMOJIS`; (6) `@todos`
+  segue o bit e `@cargo` mentionable notifica os membros (não mentionable cala para membro,
+  mas funciona para `MANAGE_ROLES`).
+- `vox-proto`: `clean_custom_emoji_token`; app: cor do cargo mais alto, `:nome:` no texto e a
+  máscara da UI batendo com a composição do hub; proto/db: round-trip de `hoist`,
+  `mentionable` e `emoji`.
+- `voxhub-server` 170 + 6 de paridade verdes; `voxhub-app` 362; `vox-proto` 78.
+
 ## [1.7.2] — 2026-11-15
 
 ### Corrigido (o tile do jogo finalmente desenha)

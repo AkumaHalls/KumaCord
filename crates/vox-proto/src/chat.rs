@@ -179,6 +179,22 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.' || c == '-'
 }
 
+/// A custom emoji token (`:name:`) as a reaction (v1.3). The shape is the one
+/// `POST /api/emojis` accepts — 2-32 lowercase letters, digits and `_` between colons — and the
+/// hub checks the name against the server's list before storing it. Returned normalised
+/// (lowercase, exactly one colon on each side), so two spellings of one name are one reaction.
+pub fn clean_custom_emoji_token(raw: &str) -> Option<String> {
+    let e = raw.trim();
+    let n = e.chars().count();
+    if !(4..=34).contains(&n) || !e.starts_with(':') || !e.ends_with(':') {
+        return None;
+    }
+    let name = &e[1..e.len() - 1];
+    let ok = (2..=32).contains(&name.chars().count())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    ok.then(|| format!(":{name}:"))
+}
+
 /// Where `@name` appears in `text` as a mention (any case; not inside a word or an e-mail address,
 /// not followed by more of a name): the byte ranges of `@name`.
 pub fn find_mention(text: &str, name: &str) -> Vec<std::ops::Range<usize>> {
@@ -218,8 +234,12 @@ pub fn has_everyone_mention(text: &str) -> bool {
     !find_mention(text, MENTION_EVERYONE).is_empty()
 }
 
-/// The one-line excerpt of a quoted message (whitespace collapsed, cut with "…").
+/// The one-line excerpt of a quoted message (whitespace collapsed, cut with "…"). A sealed
+/// message has no readable excerpt: the hub quotes a lock instead of ciphertext (v1.9).
 pub fn reply_excerpt(caption: &str) -> String {
+    if crate::is_sealed(caption) {
+        return crate::SEALED_EXCERPT.to_string();
+    }
     let text = caption.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= REPLY_EXCERPT_MAX_CHARS {
         return text;
@@ -280,6 +300,20 @@ mod tests {
         for bad in ["", " ", "a", "ok", "👍👍", "👍a", "😀😀😀", "🇧🇷🇧", "🇧🇷🇧🇷", "\u{200B}👍", "👍\u{200D}", "1", "é", "🎉 🎉", long.as_str()] {
             assert!(clean_reaction_emoji(bad).is_none(), "{bad:?}");
         }
+    }
+
+    /// v1.3: a reaction may also be one of the server's own emojis, written as `:name:` — the
+    /// exact shape `POST /api/emojis` accepts, normalised so two spellings are one reaction.
+    #[test]
+    fn custom_emoji_tokens_match_the_upload_shape() {
+        assert_eq!(clean_custom_emoji_token(" :kuma_hi: ").as_deref(), Some(":kuma_hi:"));
+        assert_eq!(clean_custom_emoji_token(":party:").as_deref(), Some(":party:"));
+        assert_eq!(clean_custom_emoji_token(":a1:").as_deref(), Some(":a1:"));
+        for bad in ["party", ":party", "party:", "::", ":a:", ":Party:", ":no-way:", ":a b:", ":😀:"] {
+            assert!(clean_custom_emoji_token(bad).is_none(), "{bad:?}");
+        }
+        let long = format!(":{}:", "x".repeat(33));
+        assert!(clean_custom_emoji_token(&long).is_none(), "33 characters");
     }
 
     #[test]
@@ -347,7 +381,7 @@ mod tests {
         let line = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![] };
         assert_eq!(serde_json::to_string(&line).unwrap(), r#"{"id":1,"dm_id":2,"author":{"id":3,"username":"a"},"content":"oi","created_at_ms":4}"#);
         assert_eq!(
-            serde_json::to_string(&crate::ClientEvent::SendMessage { channel_id: ChannelId(1), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false }).unwrap(),
+            serde_json::to_string(&crate::ClientEvent::SendMessage { channel_id: ChannelId(1), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).unwrap(),
             r#"{"type":"send_message","channel_id":1,"content":"oi"}"#
         );
         assert_eq!(serde_json::to_string(&crate::SendMessageRequest { content: "oi".into(), ..Default::default() }).unwrap(), r#"{"content":"oi"}"#);
@@ -431,7 +465,7 @@ mod tests {
             r#"{"type":"reaction_changed","channel_id":1,"message_id":2,"emoji":"🎉","user_id":3,"added":true}"#
         );
         // `Ready` with the feature flags still parses in the old shape.
-        let ready = ServerEvent::Ready { user: User::new(UserId(1), "a"), channels: vec![], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None };
+        let ready = ServerEvent::Ready { user: User::new(UserId(1), "a"), channels: vec![], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None };
         let json = serde_json::to_string(&ready).unwrap();
         assert!(json.contains(r#""chat":{"mentions":true,"replies":true,"reactions":true,"private_channels":true}"#), "{json}");
         assert!(matches!(serde_json::from_str::<v070::ServerEvent>(&json), Ok(v070::ServerEvent::Ready { .. })));

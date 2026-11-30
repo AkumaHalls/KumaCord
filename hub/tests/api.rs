@@ -268,7 +268,7 @@ async fn websocket_chat_presence_and_voice() {
     wa.expect_quiet().await;
 
     // Chat: Ana sends, Beto receives (and Ana gets her own copy).
-    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "  olá, mundo  ".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "  olá, mundo  ".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     for w in [&mut wb, &mut wa] {
         let ServerEvent::MessageCreated { message } = w.expect().await else { panic!("expected MessageCreated") };
         assert_eq!(message.content, "olá, mundo");
@@ -278,11 +278,11 @@ async fn websocket_chat_presence_and_voice() {
     assert!(matches!(wb2.expect().await, ServerEvent::MessageCreated { .. }));
 
     // Validation errors go only to the sender.
-    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "   ".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "   ".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     assert!(matches!(wa.expect().await, ServerEvent::Error { .. }));
-    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "x".repeat(4001), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    wa.send(&ClientEvent::SendMessage { channel_id: text, content: "x".repeat(4001), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     assert!(matches!(wa.expect().await, ServerEvent::Error { .. }));
-    wa.send(&ClientEvent::SendMessage { channel_id: room, content: "voz".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    wa.send(&ClientEvent::SendMessage { channel_id: room, content: "voz".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     assert!(matches!(wa.expect().await, ServerEvent::Error { .. }));
     wa.send(&ClientEvent::Ping { nonce: 7 }).await;
     assert!(matches!(wa.expect().await, ServerEvent::Pong { nonce: 7 }));
@@ -332,7 +332,7 @@ async fn chat_rate_limit() {
     let ServerEvent::Ready { channels, .. } = w.expect().await else { panic!() };
     let text = channel_id(&channels, "geral");
     for i in 0..20 {
-        w.send(&ClientEvent::SendMessage { channel_id: text, content: format!("m{i}"), mentions: vec![], reply_to: None, reply_mention: false }).await;
+        w.send(&ClientEvent::SendMessage { channel_id: text, content: format!("m{i}"), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     }
     let (mut created, mut limited) = (0, 0);
     for _ in 0..20 {

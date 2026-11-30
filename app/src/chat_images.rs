@@ -152,7 +152,7 @@ pub fn error_text(e: &anyhow::Error) -> String {
 }
 
 /// Run one call against the hub (on the backend's runtime); `emit` sends answers to the UI.
-pub async fn run(hub: &HubClient, cmd: ImageCmd, emit: impl Fn(ImageEv)) {
+pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit: impl Fn(ImageEv)) {
     match cmd {
         ImageCmd::Limits => emit(ImageEv::Limits(hub.attachment_limits().await)),
         ImageCmd::Fetch { key, thumb } => {
@@ -178,12 +178,36 @@ pub async fn run(hub: &HubClient, cmd: ImageCmd, emit: impl Fn(ImageEv)) {
             }
             let result = match target {
                 Target::Channel(ch) => {
-                    let req = vox_proto::SendMessageRequest { content: caption, attachments: ids, mentions: extras.mentions, reply_to: extras.reply_to.map(vox_proto::MessageId), reply_mention: extras.reply_mention };
-                    hub.send_channel_request(ch, &req).await.map(|m| SentMessage::Channel(Box::new(m)))
+                    let content = match e2ee.seal_channel(ch, &caption) {
+                        Ok(c) => c,
+                        Err(msg) => {
+                            emit(ImageEv::Sent { token, target, result: Err(msg) });
+                            return;
+                        }
+                    };
+                    let req = vox_proto::SendMessageRequest {
+                        content,
+                        attachments: ids,
+                        mentions: extras.mentions,
+                        reply_to: extras.reply_to.map(vox_proto::MessageId),
+                        reply_mention: extras.reply_mention,
+                        mention_everyone: extras.mention_everyone,
+                    };
+                    hub.send_channel_request(ch, &req).await.map(|mut m| {
+                        m.content = e2ee.open_channel(ch, m.author.id, &m.content, m.attachments.len());
+                        SentMessage::Channel(Box::new(m))
+                    })
                 }
                 Target::Dm(dm) => {
-                    let req = vox_proto::DmSendRequest { content: caption, attachments: ids, reply_to: extras.reply_to.map(vox_proto::DmMessageId) };
-                    hub.send_dm_request(dm, &req).await.map(|m| SentMessage::Dm(Box::new(m)))
+                    let content = match e2ee.dm_peer(dm) {
+                        Some(peer) if e2ee.can_seal_dm(peer) => e2ee.seal_dm(dm, peer, &caption).unwrap_or_else(|_| caption.clone()),
+                        _ => caption.clone(),
+                    };
+                    let req = vox_proto::DmSendRequest { content, attachments: ids, reply_to: extras.reply_to.map(vox_proto::DmMessageId) };
+                    hub.send_dm_request(dm, &req).await.map(|mut m| {
+                        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+                        SentMessage::Dm(Box::new(m))
+                    })
                 }
             };
             emit(ImageEv::Sent { token, target, result: result.map_err(|e| error_text(&e)) });
@@ -708,7 +732,7 @@ impl App {
                                 }
                                 (PendingState::Failed(_), _) => {
                                     ui.painter().rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
-                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ph::WARNING, egui::FontId::proportional(28.0), crate::theme::AVISO);
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ph::WARNING, egui::FontId::proportional(28.0), crate::theme::AVISO());
                                 }
                                 _ => {
                                     ui.painter().rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
@@ -732,7 +756,7 @@ impl App {
                             let line = match &p.state {
                                 PendingState::Compressing => size_line("Comprimindo…", None, weak),
                                 PendingState::Ready(c) => size_line(&human_size(c.original_bytes), Some(&human_size(c.bytes.len() as u64)), weak),
-                                PendingState::Failed(_) => size_line("Falhou", None, crate::theme::AVISO),
+                                PendingState::Failed(_) => size_line("Falhou", None, crate::theme::AVISO()),
                             };
                             let tip = match &p.state {
                                 PendingState::Ready(c) => format!(
@@ -915,11 +939,11 @@ impl App {
             child.spacing_mut().item_spacing.x = crate::theme::space::M;
             if v.items.len() > 1 {
                 prev |= child.add_enabled_ui(v.index > 0, |ui| ui_kit::icon_button(ui, ph::CARET_LEFT, "Anterior", IconState::Normal)).inner.clicked();
-                child.label(RichText::new(format!("{} / {}", v.index + 1, v.items.len())).color(crate::theme::GIZ));
+                child.label(RichText::new(format!("{} / {}", v.index + 1, v.items.len())).color(crate::theme::GIZ()));
                 next |= child.add_enabled_ui(v.index + 1 < v.items.len(), |ui| ui_kit::icon_button(ui, ph::CARET_RIGHT, "Próxima", IconState::Normal)).inner.clicked();
                 child.add_space(12.0);
             }
-            child.label(RichText::new(format!("{}x{} · {}{}", a.width, a.height, human_size(a.size), if a.animated { " · animada" } else { "" })).color(crate::theme::NEVOA));
+            child.label(RichText::new(format!("{}x{} · {}{}", a.width, a.height, human_size(a.size), if a.animated { " · animada" } else { "" })).color(crate::theme::NEVOA()));
             child.add_space(12.0);
             let loaded = self.images.store.full_bytes(id).is_some();
             let can_save = loaded && self.images.save_rx.is_none();
@@ -930,14 +954,14 @@ impl App {
                     v.zoom = 1.0;
                     v.pan = Vec2::ZERO;
                 }
-                child.label(RichText::new(format!("{:.0}%", scale * v.zoom * 100.0)).color(crate::theme::NEVOA));
+                child.label(RichText::new(format!("{:.0}%", scale * v.zoom * 100.0)).color(crate::theme::NEVOA()));
             }
             if let Some((ok, m)) = &v.msg {
-                child.label(RichText::new(m).color(if *ok { crate::app::GREEN } else { crate::theme::AVISO }));
+                child.label(RichText::new(m).color(if *ok { crate::theme::ONLINE_TINTA() } else { crate::theme::AVISO() }));
             }
             child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close |= ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::X), "Fechar").on_hover_text("Esc").clicked();
-                ui.label(RichText::new("roda: zoom · arrastar: mover · duplo clique: 100%").small().color(crate::theme::NEVOA));
+                ui.label(RichText::new("roda: zoom · arrastar: mover · duplo clique: 100%").small().color(crate::theme::NEVOA()));
             });
         });
         if prev && v.index > 0 {

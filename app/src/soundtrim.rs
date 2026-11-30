@@ -262,10 +262,7 @@ fn grab_at(x: f32, x_start: f32, x_end: f32, t: f64, sel: Selection) -> Drag {
 
 /// The waveform outside the selection (quiet), inside it (chalk), the selection's band and its
 /// handles. The lamp stays out of it: it is kept for who speaks and the main action.
-const WAVE_OUT: Color32 = theme::DESLIGADO;
-const WAVE_IN: Color32 = theme::GIZ;
 const BAND: Color32 = Color32::from_rgba_premultiplied(23, 24, 24, 24);
-const HANDLE: Color32 = theme::GIZ;
 
 impl TrimEditor {
     /// The editor's widgets. Returns true when "Ouvir trecho" was pressed.
@@ -273,7 +270,7 @@ impl TrimEditor {
         let dur = self.duration();
         let (rate, channels) = self.overview.as_ref().map_or((0, 0), |o| (o.rate, o.channels));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(ph::WAVEFORM).font(theme::body(15.0)).color(theme::NEVOA));
+            ui.label(RichText::new(ph::WAVEFORM).font(theme::body(15.0)).color(theme::NEVOA()));
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
@@ -283,7 +280,7 @@ impl TrimEditor {
                         if channels >= 2 { "estéreo" } else { "mono" }
                     ))
                     .size(size::SMALL + 0.5)
-                    .color(theme::NEVOA),
+                    .color(theme::NEVOA()),
                 )
                 .wrap(),
             );
@@ -295,13 +292,13 @@ impl TrimEditor {
             ui.add_space(space::S);
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 28.0;
-                ui.label(RichText::new("Início").color(theme::NEVOA));
+                ui.label(RichText::new("Início").color(theme::NEVOA()));
                 let mut start = self.sel.start;
                 if ui.add(egui::DragValue::new(&mut start).speed(0.01).range(0.0..=dur).fixed_decimals(2).suffix(" s")).changed() {
                     self.sel = self.sel.with_start(start, dur);
                 }
                 ui.add_space(space::S);
-                ui.label(RichText::new("Fim").color(theme::NEVOA));
+                ui.label(RichText::new("Fim").color(theme::NEVOA()));
                 let mut end = self.sel.end;
                 if ui.add(egui::DragValue::new(&mut end).speed(0.01).range(0.0..=dur).fixed_decimals(2).suffix(" s")).changed() {
                     self.sel = self.sel.with_end(end, dur);
@@ -309,7 +306,7 @@ impl TrimEditor {
                 ui.add_space(space::S);
                 let len = self.sel.len();
                 let text = format!("Trecho de {len:.2} s (máx. {} s)", MAX_SELECTION as u32);
-                let color = if len >= MAX_SELECTION - 0.005 { theme::GIZ } else { theme::NEVOA };
+                let color = if len >= MAX_SELECTION - 0.005 { theme::GIZ() } else { theme::NEVOA() };
                 ui.label(RichText::new(text).color(color));
             });
             ui.horizontal(|ui| {
@@ -332,7 +329,7 @@ impl TrimEditor {
             });
         });
         if let Some(e) = &self.preview_error {
-            ui.label(RichText::new(format!("{} {e}", ph::WARNING)).color(theme::AO_VIVO));
+            ui.label(RichText::new(format!("{} {e}", ph::WARNING)).color(theme::AO_VIVO_TINTA()));
         }
         if let Some(t) = self.preview_until {
             if Instant::now() < t {
@@ -430,7 +427,7 @@ impl TrimEditor {
         let span = (v1 - v0).max(1e-6);
         let x_of = |t: f64| rect.left() + ((t - v0) / span) as f32 * rect.width();
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, radius::BUTTON, theme::FUNDO);
+        painter.rect_filled(rect, radius::BUTTON, theme::FUNDO());
         let (xs, xe) = (x_of(self.sel.start), x_of(self.sel.end));
         let band = Rect::from_min_max(Pos2::new(xs.max(rect.left()), rect.top()), Pos2::new(xe.min(rect.right()), rect.bottom()));
         if band.width() > 0.0 {
@@ -441,26 +438,26 @@ impl TrimEditor {
         let scale = ov.peak().max(0.05);
         let (mid, half) = (rect.center().y, rect.height() / 2.0 - 5.0);
         let cw = rect.width() / n as f32;
-        painter.line_segment([Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)], Stroke::new(1.0, theme::RISCO));
+        painter.line_segment([Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)], Stroke::new(1.0, theme::RISCO()));
         for (i, &(lo, hi)) in cols.iter().enumerate() {
             let x = rect.left() + (i as f32 + 0.5) * cw;
             let (top, bottom) = (mid - hi / scale * half, mid - lo / scale * half);
             let bottom = bottom.max(top + 1.0);
-            let color = if x >= xs && x <= xe { WAVE_IN } else { WAVE_OUT };
+            let color = if x >= xs && x <= xe { theme::GIZ() } else { theme::DESLIGADO() };
             painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], Stroke::new(cw.max(1.0), color));
         }
         for (x, label_right) in [(xs, false), (xe, true)] {
             if x >= rect.left() - 1.0 && x <= rect.right() + 1.0 {
                 let x = x.clamp(rect.left() + 1.0, rect.right() - 1.0);
-                painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, HANDLE));
+                painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, theme::GIZ()));
                 let grip = Rect::from_center_size(Pos2::new(x, rect.top() + 9.0), Vec2::new(8.0, 16.0));
-                painter.rect_filled(grip, 2.0, HANDLE);
+                painter.rect_filled(grip, 2.0, theme::GIZ());
                 let _ = label_right;
             }
         }
         let small = FontId::proportional(10.5);
-        painter.text(rect.left_bottom() + Vec2::new(6.0, -3.0), Align2::LEFT_BOTTOM, format_time(v0), small.clone(), theme::NEVOA);
-        painter.text(rect.right_bottom() + Vec2::new(-6.0, -3.0), Align2::RIGHT_BOTTOM, format_time(v1), small, theme::NEVOA);
+        painter.text(rect.left_bottom() + Vec2::new(6.0, -3.0), Align2::LEFT_BOTTOM, format_time(v0), small.clone(), theme::NEVOA());
+        painter.text(rect.right_bottom() + Vec2::new(-6.0, -3.0), Align2::RIGHT_BOTTOM, format_time(v1), small, theme::NEVOA());
     }
 }
 
@@ -509,16 +506,16 @@ impl App {
 pub fn loading_ui(ui: &mut egui::Ui, ed: &TrimEditor) {
     ui.horizontal(|ui| {
         ui.spinner();
-        ui.label(RichText::new(format!("Lendo o áudio... {}%", (ed.progress() * 100.0) as u32)).color(theme::TEXTO));
+        ui.label(RichText::new(format!("Lendo o áudio... {}%", (ed.progress() * 100.0) as u32)).color(theme::TEXTO()));
     });
     // A thin chalk bar on the night rail (like the level meter).
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(420.0), 6.0), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, theme::FUNDO);
+    ui.painter().rect_filled(rect, 3.0, theme::FUNDO());
     let done = Rect::from_min_size(rect.min, Vec2::new(rect.width() * ed.progress().clamp(0.0, 1.0), rect.height()));
     if done.width() >= 1.0 {
-        ui.painter().rect_filled(done, 3.0, theme::GIZ);
+        ui.painter().rect_filled(done, 3.0, theme::GIZ());
     }
-    ui.label(RichText::new(format!("Aceita até {} minutos de áudio.", MAX_EDIT_SECS / 60)).size(size::SMALL + 0.5).color(theme::NEVOA));
+    ui.label(RichText::new(format!("Aceita até {} minutos de áudio.", MAX_EDIT_SECS / 60)).size(size::SMALL + 0.5).color(theme::NEVOA()));
 }
 
 #[cfg(test)]

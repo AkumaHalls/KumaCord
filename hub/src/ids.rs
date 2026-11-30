@@ -37,10 +37,11 @@ pub enum Seq {
     AuditLog,
     CustomRoles,
     Categories,
+    CustomEmojis,
 }
 
 impl Seq {
-    pub const ALL: [Seq; 10] = [Seq::Channels, Seq::Messages, Seq::Attachments, Seq::DmConversations, Seq::DmMessages, Seq::Sounds, Seq::Invites, Seq::AuditLog, Seq::CustomRoles, Seq::Categories];
+    pub const ALL: [Seq; 11] = [Seq::Channels, Seq::Messages, Seq::Attachments, Seq::DmConversations, Seq::DmMessages, Seq::Sounds, Seq::Invites, Seq::AuditLog, Seq::CustomRoles, Seq::Categories, Seq::CustomEmojis];
 
     pub fn table(self) -> &'static str {
         match self {
@@ -54,6 +55,7 @@ impl Seq {
             Seq::AuditLog => "audit_log",
             Seq::CustomRoles => "custom_roles",
             Seq::Categories => "categories",
+            Seq::CustomEmojis => "custom_emojis",
         }
     }
 

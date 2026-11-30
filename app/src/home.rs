@@ -43,7 +43,7 @@ impl App {
             // The card takes the room: a quiet line under it instead of the big headline.
             let y = (card_top + 470.0).min(full.bottom() - 34.0);
             let mut foot = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(margin, y), Vec2::new(full.width() - 2.0 * margin, 24.0))));
-            foot.label(RichText::new("Voz, tela e chat da comunidade AkumaLabs.").font(theme::body(12.5)).color(theme::NEVOA.gamma_multiply(0.8)));
+            foot.label(RichText::new("Voz, tela e chat da comunidade AkumaLabs.").font(theme::body(12.5)).color(theme::NEVOA().gamma_multiply(0.8)));
         }
     }
 
@@ -53,7 +53,7 @@ impl App {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(area));
         brand::wordmark(&mut ui, if wide { 34.0 } else { 28.0 }, if wide { 27.0 } else { 23.0 });
         ui.add_space(2.0);
-        ui.label(RichText::new("A comunidade da AkumaLabs, em voz e tela.").font(theme::body(12.5)).color(theme::NEVOA));
+        ui.label(RichText::new("A comunidade da AkumaLabs, em voz e tela.").font(theme::body(12.5)).color(theme::NEVOA()));
     }
 
     /// Top right: the movie's sound, and "Pular" while it plays.
@@ -91,13 +91,13 @@ impl App {
         let eyebrow = egui::Color32::from_rgb(0xC4, 0xB5, 0xFD).gamma_multiply(fade);
         ui.label(RichText::new("VOZ  ·  TELA  ·  CHAT").font(theme::semibold(11.5)).color(eyebrow));
         let big = (full.height() * 0.062).clamp(34.0, 52.0);
-        ui.label(RichText::new("Sua comunidade.").font(theme::display(big)).color(theme::GIZ.gamma_multiply(fade)));
+        ui.label(RichText::new("Sua comunidade.").font(theme::display(big)).color(theme::GIZ().gamma_multiply(fade)));
         ui.label(RichText::new("Uma só chamada.").font(theme::display(big)).color(ACCENT_HOVER.gamma_multiply(fade)));
         ui.add_space(2.0);
         ui.label(
             RichText::new("Entre no servidor oficial da AkumaLabs e encontre a galera: conversa, voz e tela compartilhada em tempo real.")
                 .font(theme::body(14.0))
-                .color(theme::TEXTO.gamma_multiply(fade * 0.92)),
+                .color(theme::TEXTO().gamma_multiply(fade * 0.92)),
         );
     }
 
@@ -134,10 +134,10 @@ impl App {
     fn card_body(&mut self, ui: &mut egui::Ui, width: f32) {
         let fade = self.intro_reveal(0.05);
         ui.add_space(2.0);
-        ui.label(RichText::new("ACESSO AO SERVIDOR").font(theme::semibold(10.5)).color(theme::NEVOA.gamma_multiply(fade)));
+        ui.label(RichText::new("ACESSO AO SERVIDOR").font(theme::semibold(10.5)).color(theme::NEVOA().gamma_multiply(fade)));
         ui.add_space(2.0);
-        ui.label(RichText::new("Bem-vindo de volta").font(theme::display(26.0)).color(theme::GIZ.gamma_multiply(fade)));
-        ui.label(RichText::new("Use o nome pelo qual a galera te conhece.").font(theme::body(13.0)).color(theme::NEVOA.gamma_multiply(fade)));
+        ui.label(RichText::new("Bem-vindo de volta").font(theme::display(26.0)).color(theme::GIZ().gamma_multiply(fade)));
+        ui.label(RichText::new("Use o nome pelo qual a galera te conhece.").font(theme::body(13.0)).color(theme::NEVOA().gamma_multiply(fade)));
         ui.add_space(14.0);
         self.server_strip(ui, width);
         ui.add_space(14.0);
@@ -145,7 +145,7 @@ impl App {
         let mut submit = false;
         let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-        ui.label(RichText::new("Seu nome").font(theme::semibold(12.5)).color(theme::NEVOA));
+        ui.label(RichText::new("Seu nome").font(theme::semibold(12.5)).color(theme::NEVOA()));
         let name = ui.add(ui_kit::field(&mut self.form.user).hint_text("como os outros vão ver você").desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 40.0)));
         submit |= enter(ui, &name);
 
@@ -153,7 +153,7 @@ impl App {
         // saying so, or a saved entry that lost it) and not while an invite is being used.
         if self.show_password() {
             ui.add_space(8.0);
-            ui.label(RichText::new("Senha do servidor").font(theme::semibold(12.5)).color(theme::NEVOA));
+            ui.label(RichText::new("Senha do servidor").font(theme::semibold(12.5)).color(theme::NEVOA()));
             let revealed = self.form.reveal_password;
             let mut pw: Option<egui::Response> = None;
             ui.horizontal(|ui| {
@@ -183,7 +183,7 @@ impl App {
         // Item 12: only once the server says this name is protected.
         if self.form.need_personal {
             ui.add_space(8.0);
-            ui.label(RichText::new("Senha pessoal").font(theme::semibold(12.5)).color(theme::NEVOA));
+            ui.label(RichText::new("Senha pessoal").font(theme::semibold(12.5)).color(theme::NEVOA()));
             let personal = ui.add(
                 ui_kit::field(&mut self.form.personal)
                     .password(true)
@@ -200,7 +200,7 @@ impl App {
             ui.add_space(10.0);
             ui_kit::notice_frame(ui_kit::Notice::Error).show(ui, |ui| {
                 ui.set_max_width(width - 26.0);
-                ui.label(RichText::new(err).font(theme::body(12.5)).color(theme::GIZ));
+                ui.label(RichText::new(err).font(theme::body(12.5)).color(theme::GIZ()));
             });
         }
 
@@ -213,7 +213,7 @@ impl App {
 
         ui.add_space(10.0);
         if self.form.show_invite {
-            ui.label(RichText::new("Convite").font(theme::semibold(12.5)).color(theme::NEVOA));
+            ui.label(RichText::new("Convite").font(theme::semibold(12.5)).color(theme::NEVOA()));
             let invite = ui.add(
                 ui_kit::field(&mut self.form.url)
                     .hint_text("vox1-... (um convite entra sem a senha do servidor)")
@@ -243,7 +243,7 @@ impl App {
         ui.label(
             RichText::new("Servidor oficial da AkumaLabs. Ao entrar, você concorda com as regras da comunidade.")
                 .font(theme::body(11.5))
-                .color(theme::NEVOA.gamma_multiply(0.75)),
+                .color(theme::NEVOA().gamma_multiply(0.75)),
         );
     }
 
@@ -261,9 +261,9 @@ impl App {
         p.rect_filled(icon, 10, egui::Color32::from_rgb(0x1B, 0x18, 0x2E));
         brand::paint_logo(p, ui.ctx(), icon.center(), 30.0);
         let text_x = icon.right() + 12.0;
-        p.text(Pos2::new(text_x, rect.top() + 15.0), egui::Align2::LEFT_TOP, "AkumaLabs", theme::semibold(15.5), theme::GIZ);
+        p.text(Pos2::new(text_x, rect.top() + 15.0), egui::Align2::LEFT_TOP, "AkumaLabs", theme::semibold(15.5), theme::GIZ());
         // Never the address: the launcher picks the server for the user.
-        p.text(Pos2::new(text_x, rect.top() + 36.0), egui::Align2::LEFT_TOP, "Servidor oficial da comunidade", theme::body(11.5), theme::NEVOA);
+        p.text(Pos2::new(text_x, rect.top() + 36.0), egui::Align2::LEFT_TOP, "Servidor oficial da comunidade", theme::body(11.5), theme::NEVOA());
         // "OFICIAL" on the right.
         let text = "OFICIAL";
         let g = p.layout_no_wrap(text.to_owned(), theme::semibold(9.5), egui::Color32::from_rgb(0xE7, 0xDE, 0xFF));

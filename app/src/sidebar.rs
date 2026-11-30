@@ -28,7 +28,7 @@ use crate::ui_kit::{self, IconState, Kind, Size};
 /// The bottom panels' background: the sidebar's own grey. Was a hard-coded `#17222D`, a
 /// leftover of the v1.0 night-lamp navy that no token in `theme` carried any more — so the
 /// "você" and voice panels read as a blue slab under a grey list.
-const PANEL_BG: Color32 = theme::PAINEL;
+
 /// A person in a voice room.
 const MEMBER_H: f32 = 28.0;
 const MEMBER_INDENT: f32 = 30.0;
@@ -367,7 +367,7 @@ pub(crate) fn collapsed_counts_of(
 /// unread (a mention or a plain unread line), the category's own colour when everything is read.
 pub(crate) fn badge_name_color(badge: Option<CollapsedBadge>, own: Color32) -> Color32 {
     match badge {
-        Some(_) => theme::TEXTO,
+        Some(_) => theme::TEXTO(),
         None => own,
     }
 }
@@ -383,14 +383,14 @@ pub(crate) fn paint_collapsed_badge(painter: &egui::Painter, header: Rect, badge
         return None;
     }
     let text = badge.mentions.to_string();
-    let galley = painter.layout_no_wrap(text, theme::semibold(11.0), theme::NOITE);
+    let galley = painter.layout_no_wrap(text, theme::semibold(11.0), theme::NOITE());
     let pad = Vec2::new(7.0, 2.0);
     let size = galley.size() + pad * 2.0;
     // Right edge, then the "+"'s room, then a gap — never over the label and never over the button.
     let right = header.right() - plus_w - 4.0;
     let rect = Rect::from_min_size(Pos2::new(right - size.x, header.center().y - size.y / 2.0), size);
-    painter.rect_filled(rect, radius::PILL, theme::TEXTO);
-    painter.galley(Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0), galley, theme::NOITE);
+    painter.rect_filled(rect, radius::PILL, theme::TEXTO());
+    painter.galley(Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0), galley, theme::NOITE());
     Some(rect.left())
 }
 
@@ -407,10 +407,10 @@ impl App {
         egui::Panel::top("server_head").resizable(false)
             .frame(egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }))
             .show(ui, |ui| self.server_header(ui));
-        egui::Panel::bottom("me_panel").resizable(false).frame(egui::Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(8, 8))).show(ui, |ui| self.me_panel(ui));
+        egui::Panel::bottom("me_panel").resizable(false).frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin::symmetric(8, 8))).show(ui, |ui| self.me_panel(ui));
         if self.voice.channel.is_some() || self.voice.joining.is_some() || self.voice.error.is_some() {
             egui::Panel::bottom("voice_panel").resizable(false)
-                .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(Margin { left: 12, right: 8, top: 10, bottom: 8 }))
+                .frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin { left: 12, right: 8, top: 10, bottom: 8 }))
                 .show(ui, |ui| self.voice_panel(ui));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -519,14 +519,14 @@ impl App {
         let header_resp = ui.interact(header_rect, egui::Id::new(("sidebar_category_header", cat.id)), sense);
         ui.advance_cursor_after_rect(header_rect);
         if header_resp.hovered() {
-            ui.painter().rect_filled(header_rect, radius::ROW, theme::ROW_HOVER);
+            ui.painter().rect_filled(header_rect, radius::ROW, theme::ROW_HOVER());
         }
         if header_resp.clicked() {
             // Remembered across sessions, like Discord's `CategoryCollapseStore`.
             self.set_category_collapsed(cat.id, is_open);
         }
         // Unread inside a closed category brightens the name, exactly like a channel row.
-        let own = Color32::from_hex(cat.color.get(1..).unwrap_or("5865F2")).unwrap_or(theme::NEVOA);
+        let own = Color32::from_hex(cat.color.get(1..).unwrap_or("5865F2")).unwrap_or(theme::NEVOA());
         let color = badge_name_color(badge, own);
         // The pill is painted before the label so its exact width is known: the name truncates to
         // the room that is left, never running under the badge.
@@ -548,9 +548,9 @@ impl App {
                 Vec2::splat(18.0),
             );
             let plus_resp = ui.interact(plus, egui::Id::new(("category_plus", cat.id)), Sense::click());
-            let plus_color = if plus_resp.hovered() { theme::GIZ } else { theme::NEVOA };
+            let plus_color = if plus_resp.hovered() { theme::GIZ() } else { theme::NEVOA() };
             if plus_resp.hovered() {
-                ui.painter().rect_filled(plus, radius::ROW, theme::ROW_HOVER);
+                ui.painter().rect_filled(plus, radius::ROW, theme::ROW_HOVER());
             }
             ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, ph::PLUS, theme::semibold(13.0), plus_color);
             let plus_resp = plus_resp.on_hover_text("Criar um canal nesta categoria").on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -738,11 +738,11 @@ impl App {
             SidebarDrag::Category(id) => self.categories.iter().find(|c| c.id == id).map(|c| c.name.clone()),
         };
         let Some(name) = ghost else { return };
-        let text = painter.layout_no_wrap(name, theme::semibold(13.0), theme::GIZ);
+        let text = painter.layout_no_wrap(name, theme::semibold(13.0), theme::GIZ());
         let pad = Vec2::new(10.0, 5.0);
         let rect = Rect::from_min_size(pos + Vec2::new(6.0, 4.0), text.size() + pad * 2.0);
-        painter.rect_filled(rect, radius::ROW, theme::MOVEL);
-        painter.galley(rect.min + pad, text, theme::GIZ);
+        painter.rect_filled(rect, radius::ROW, theme::MOVEL());
+        painter.galley(rect.min + pad, text, theme::GIZ());
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         // The ghost follows the pointer: it must keep up even when nothing else moves.
         ui.ctx().request_repaint();
@@ -831,34 +831,44 @@ impl App {
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             if resp.hovered() {
-                p.rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+                p.rect_filled(rect, radius::ROW, theme::ROW_HOVER());
             }
             let x = rect.left() + 8.0;
-            let caret = p.layout_no_wrap(ph::CARET_DOWN.to_owned(), theme::body(15.0), theme::NEVOA);
-            let name = crate::app::notify::fit_name(p, &self.server_name, theme::display(theme::size::HEADING), theme::GIZ, rect.width() - 24.0 - caret.size().x);
+            let caret = p.layout_no_wrap(ph::CARET_DOWN.to_owned(), theme::body(15.0), theme::NEVOA());
+            let name = crate::app::notify::fit_name(p, &self.server_name, theme::display(theme::size::HEADING), theme::GIZ(), rect.width() - 24.0 - caret.size().x);
             let name_h = name.size().y;
-            p.galley(Pos2::new(x, rect.top() + 6.0), name, theme::GIZ);
-            p.galley(Pos2::new(rect.right() - 8.0 - caret.size().x, rect.top() + 6.0 + (name_h - caret.size().y) / 2.0), caret, theme::NEVOA);
-            p.text(Pos2::new(x, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, &sub, theme::body(12.0), if no_owner { theme::AVISO } else { theme::NEVOA });
+            p.galley(Pos2::new(x, rect.top() + 6.0), name, theme::GIZ());
+            p.galley(Pos2::new(rect.right() - 8.0 - caret.size().x, rect.top() + 6.0 + (name_h - caret.size().y) / 2.0), caret, theme::NEVOA());
+            p.text(Pos2::new(x, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, &sub, theme::body(12.0), if no_owner { theme::AVISO() } else { theme::NEVOA() });
         }
         let resp = resp.on_hover_text("Menu do servidor");
         egui::Popup::menu(&resp).frame(ui_kit::popup_frame(ui.style())).show(|ui| self.server_header_menu(ui));
     }
 
     /// Everything that is about the server (and leaving it): the old header buttons live here.
+    /// The order is the client's own: invite and server settings first, then the quick create,
+    /// then the personal items.
     fn server_header_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(230.0);
         let admin = self.roles.supported && self.my_role().can_admin();
-        let mut any = false;
         if admin {
-            any = true;
+            if ui_kit::menu_row(ui, ph::ENVELOPE_SIMPLE, "Convidar pessoas", false).on_hover_text("Criar um código de convite para este servidor").clicked() {
+                self.open_server_settings();
+                self.roles.tab = crate::roles::ServerTab::Invites;
+                ui.close();
+            }
+            if ui_kit::menu_row(ui, ph::WRENCH, "Configurações do servidor", false).on_hover_text("Membros, cargos, convites e o registro de moderação").clicked() {
+                self.open_server_settings();
+                ui.close();
+            }
+            ui_kit::menu_separator(ui);
             // v1.2: Discord's quick create, from the sidebar. Both open the same form the server
             // window has, already set up (a standalone channel / an empty category name).
-            if ui_kit::menu_row(ui, ph::PLUS, "Criar canal...", false).on_hover_text("Um canal de texto ou de voz, solto no topo (escolha a categoria no formulário)").clicked() {
+            if ui_kit::menu_row(ui, ph::PLUS, "Criar canal", false).on_hover_text("Um canal de texto ou de voz, solto no topo (escolha a categoria no formulário)").clicked() {
                 self.create_channel_in(None, false);
                 ui.close();
             }
-            if ui_kit::menu_row(ui, ph::FOLDER_OPEN, "Criar categoria...", false).on_hover_text("Uma categoria nova para organizar os canais").clicked() {
+            if ui_kit::menu_row(ui, ph::FOLDER_OPEN, "Criar categoria", false).on_hover_text("Uma categoria nova para organizar os canais").clicked() {
                 self.roles.tab = crate::roles::ServerTab::Channels;
                 self.roles.new_category.clear();
                 self.roles.new_category_color.clear();
@@ -866,35 +876,19 @@ impl App {
                 ui.close();
             }
             ui_kit::menu_separator(ui);
-            if ui_kit::menu_row(ui, ph::WRENCH, "Configurações do servidor", false).on_hover_text("Membros, cargos, convites e o registro de moderação").clicked() {
-                self.open_server_settings();
-                ui.close();
-            }
         }
         if self.host.runner.is_some() {
-            any = true;
             if ui_kit::menu_row(ui, ph::HARD_DRIVES, "Meu servidor", false).on_hover_text("Status, portas e convites do servidor que você hospeda").clicked() {
                 self.host.panel_open = true;
                 ui.close();
             }
-        } else if admin {
-            any = true;
-            if ui_kit::menu_row(ui, ph::ENVELOPE_SIMPLE, "Convidar", false).on_hover_text("Criar um código de convite para este servidor").clicked() {
-                self.open_server_settings();
-                self.roles.tab = crate::roles::ServerTab::Invites;
-                ui.close();
-            }
         }
         if self.roles.supported && self.roles.account.is_some_and(|a| a.no_owner) {
-            any = true;
             if ui_kit::menu_row(ui, ph::CROWN, "Reivindicar servidor (sem dono)", false).on_hover_text("Este servidor ainda não tem dono. Clique para reivindicar.").clicked() {
                 self.roles.claim_open = true;
                 self.roles.claim_msg = None;
                 ui.close();
             }
-        }
-        if any {
-            ui_kit::menu_separator(ui);
         }
         // Discord's `CATEGORY_COLLAPSE_ALL` / `CATEGORY_EXPAND_ALL`: a server with a dozen
         // categories should not need a dozen clicks to get out of the way.
@@ -906,6 +900,7 @@ impl App {
                 ui.close();
             }
         }
+        ui_kit::menu_separator(ui);
         if ui_kit::menu_row(ui, ph::GEAR_SIX, "Configurações", false).clicked() {
             self.open_settings();
             ui.close();
@@ -953,13 +948,13 @@ impl App {
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);
         if resp.hovered() {
-            painter.rect_filled(rect, radius::ROW, theme::ROW_HOVER);
+            painter.rect_filled(rect, radius::ROW, theme::ROW_HOVER());
         }
         let cy = rect.center().y;
         let center = Pos2::new(rect.left() + MEMBER_INDENT + MEMBER_AVATAR / 2.0, cy);
         crate::avatars::draw_avatar(&mut self.avatars.store, &painter, &ctx, center, MEMBER_AVATAR / 2.0, &m.user, crate::avatars::Surface::Sidebar);
         if speaking {
-            ui_kit::paint_speaking_ring(&painter, center, MEMBER_AVATAR / 2.0, if resp.hovered() { theme::ROW_HOVER } else { theme::PAINEL });
+            ui_kit::paint_speaking_ring(&painter, center, MEMBER_AVATAR / 2.0, if resp.hovered() { theme::ROW_HOVER() } else { theme::PAINEL() });
         }
         // Right to left: the live tag, then the small icons.
         let mut x = rect.right() - 6.0;
@@ -971,20 +966,20 @@ impl App {
             live_rect = Some(r);
             x = r.left() - 5.0;
             if audio_only {
-                icon_at(&painter, &mut x, cy, super::AUDIO_ONLY_ICON, theme::NEVOA);
+                icon_at(&painter, &mut x, cy, super::AUDIO_ONLY_ICON, theme::NEVOA());
             }
         }
         let mut viewers_rect = None;
         if m.streaming && self.viewers_supported {
             let n = self.viewers_of(m.user.id).len();
-            let g = painter.layout_no_wrap(format!("{} {n}", ph::EYE), theme::body(12.0), theme::NEVOA);
+            let g = painter.layout_no_wrap(format!("{} {n}", ph::EYE), theme::body(12.0), theme::NEVOA());
             let r = Rect::from_min_size(Pos2::new(x - g.size().x, cy - g.size().y / 2.0), g.size());
-            painter.galley(r.min, g, theme::NEVOA);
+            painter.galley(r.min, g, theme::NEVOA());
             viewers_rect = Some(r);
             x = r.left() - 6.0;
         }
         if self.camera_flag_of(m) {
-            icon_at(&painter, &mut x, cy, ph::VIDEO_CAMERA, theme::NEVOA);
+            icon_at(&painter, &mut x, cy, ph::VIDEO_CAMERA, theme::NEVOA());
         }
         if m.deafened {
             icon_at(&painter, &mut x, cy, super::ICON_DEAF, theme::AO_VIVO);
@@ -992,15 +987,15 @@ impl App {
         if m.server_muted {
             icon_at(&painter, &mut x, cy, super::ICON_MUTED, theme::AO_VIVO);
         } else if m.muted {
-            icon_at(&painter, &mut x, cy, super::ICON_MUTED, theme::NEVOA);
+            icon_at(&painter, &mut x, cy, super::ICON_MUTED, theme::NEVOA());
         }
         let mut local_rect = None;
         if !me && same_channel {
             let pref = self.settings.user_audio(&m.user.username);
             if pref.muted {
-                local_rect = Some((icon_at(&painter, &mut x, cy, super::ICON_SPEAKER_OFF, theme::GIZ), "Silenciado só para você".to_string()));
+                local_rect = Some((icon_at(&painter, &mut x, cy, super::ICON_SPEAKER_OFF, theme::GIZ()), "Silenciado só para você".to_string()));
             } else if pref.volume_pct != 100 {
-                local_rect = Some((icon_at(&painter, &mut x, cy, super::ICON_VOL, theme::GIZ), format!("Volume ajustado só para você: {}%", pref.volume_pct)));
+                local_rect = Some((icon_at(&painter, &mut x, cy, super::ICON_VOL, theme::GIZ()), format!("Volume ajustado só para você: {}%", pref.volume_pct)));
             }
         }
         let role = if self.roles.supported { m.user.role } else { Default::default() };
@@ -1012,22 +1007,22 @@ impl App {
         // v1.6: the game's own tile left of the two lines when a game is on; the text moves right.
         let game = act_line.as_ref().and_then(|_| self.activity_of(m.user.id)).map(|a| a.name.clone());
         let text_left = if game.is_some() { name_left + crate::game_icons::TILE + 5.0 } else { name_left };
-        let color = match crate::roles::role_color(role) {
+        let color = match crate::roles::role_color(role).or_else(|| crate::roles::custom_color(&m.user, &self.roles.custom)) {
             Some(c) => c,
-            None if speaking => theme::GIZ,
-            None => theme::NEVOA,
+            None if speaking => theme::GIZ(),
+            None => theme::NEVOA(),
         };
         let name = crate::app::notify::fit_name(&painter, m.user.shown_name(), theme::body(13.5), color, x - text_left - 2.0);
         let name_h = name.size().y;
         // v1.2: "Jogando X" under the name — both lines centered as one block inside the row
         // (the row was sized for them above); `fit_name` ends a long game with "…".
         if let Some(line) = &act_line {
-            let act = crate::app::notify::fit_name(&painter, line, theme::body(10.5), theme::NEVOA, x - text_left - 2.0);
+            let act = crate::app::notify::fit_name(&painter, line, theme::body(10.5), theme::NEVOA(), x - text_left - 2.0);
             let act_h = act.size().y;
             let top = cy - (name_h + act_h) / 2.0;
             painter.galley(Pos2::new(text_left, top), name, color);
             let act_top = top + name_h;
-            painter.galley(Pos2::new(text_left, act_top), act, theme::NEVOA);
+            painter.galley(Pos2::new(text_left, act_top), act, theme::NEVOA());
             // v1.6: the tile vertically centered on the activity line.
             if let Some(g) = &game {
                 let tile_rect = Rect::from_center_size(Pos2::new(name_left + crate::game_icons::TILE / 2.0, act_top + act_h / 2.0), Vec2::splat(crate::game_icons::TILE));
@@ -1087,7 +1082,7 @@ impl App {
             id.and_then(|i| app.channels.iter().find(|c| c.id == i)).map(|c| c.name.clone()).unwrap_or_default()
         };
         if let Some(err) = self.voice.error.clone() {
-            ui.label(RichText::new(err).font(theme::body(12.5)).color(theme::AO_VIVO));
+            ui.label(RichText::new(err).font(theme::body(12.5)).color(theme::AO_VIVO_TINTA()));
             ui.horizontal(|ui| {
                 if let Some(ch) = self.voice.retry {
                     if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Tentar de novo").clicked() {
@@ -1106,8 +1101,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new("Conectando à voz...").font(theme::semibold(13.0)).color(theme::AVISO));
-                    ui.label(RichText::new(format!("{} · {secs} s", room(self, Some(j)))).font(theme::body(12.0)).color(theme::NEVOA));
+                    ui.label(RichText::new("Conectando à voz...").font(theme::semibold(13.0)).color(theme::AVISO()));
+                    ui.label(RichText::new(format!("{} · {secs} s", room(self, Some(j)))).font(theme::body(12.0)).color(theme::NEVOA()));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui_kit::icon_button(ui, ph::X, "Cancelar", IconState::Normal).clicked() {
@@ -1118,8 +1113,8 @@ impl App {
             return;
         }
         let (state, color) = match self.voice.link {
-            super::Link::Up => ("Voz conectada", theme::ONLINE),
-            super::Link::Reconnecting => ("Voz: reconectando...", theme::AVISO),
+            super::Link::Up => ("Voz conectada", theme::ONLINE_TINTA()),
+            super::Link::Reconnecting => ("Voz: reconectando...", theme::AVISO()),
         };
         let name = room(self, self.voice.channel);
         ui.horizontal(|ui| {
@@ -1134,7 +1129,7 @@ impl App {
                         self.voice.conn_open = true;
                         self.voice.conn_ping_at = None;
                     }
-                    let r = ui.add(egui::Label::new(RichText::new(&name).font(theme::body(12.0)).color(theme::NEVOA)).truncate().sense(Sense::click()));
+                    let r = ui.add(egui::Label::new(RichText::new(&name).font(theme::body(12.0)).color(theme::NEVOA())).truncate().sense(Sense::click()));
                     if r.on_hover_text("Abrir a sala").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.show_call();
                     }
@@ -1152,7 +1147,7 @@ impl App {
             });
         });
         if let Some(w) = self.voice.warning.clone() {
-            ui.label(RichText::new(format!("{}  {w}", super::ICON_WARN)).font(theme::body(12.0)).color(theme::AVISO));
+            ui.label(RichText::new(format!("{}  {w}", super::ICON_WARN)).font(theme::body(12.0)).color(theme::AVISO()));
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1199,7 +1194,7 @@ impl App {
             let pic = crate::avatars::avatar_widget(&mut self.avatars.store, ui, &me, 32.0, crate::avatars::Surface::Sidebar);
             if self.profile.supported == Some(true) {
                 let presence = self.my_presence();
-                ui.painter().circle(pic.rect.right_bottom() - Vec2::splat(3.0), 5.0, crate::profile::presence_color(presence), egui::Stroke::new(2.0, PANEL_BG));
+                ui.painter().circle(pic.rect.right_bottom() - Vec2::splat(3.0), 5.0, crate::profile::presence_color(presence), egui::Stroke::new(2.0, theme::PAINEL()));
             }
             let pic = self.profile_hit(ui, pic, &me);
             self.menu_hit(&pic, &me, Origin::Sidebar, Lead::None);
@@ -1216,7 +1211,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let name = ui.add(egui::Label::new(RichText::new(me.shown_name()).font(theme::semibold(13.5)).color(theme::GIZ)).truncate().sense(Sense::click()));
+                    let name = ui.add(egui::Label::new(RichText::new(me.shown_name()).font(theme::semibold(13.5)).color(theme::GIZ())).truncate().sense(Sense::click()));
                     let name = self.profile_hit(ui, name, &me);
                     self.menu_hit(&name, &me, Origin::Sidebar, Lead::None);
                     if self.roles.supported {
@@ -1245,9 +1240,9 @@ impl App {
             } else {
                 format!("na {}", self.channels.iter().find(|c| c.id == ch).map(|c| c.name.as_str()).unwrap_or("voz"))
             };
-            ui.add(egui::Label::new(RichText::new(text).font(font).color(theme::ONLINE)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(text).font(font).color(theme::ONLINE_TINTA())).truncate().selectable(false));
         } else if self.profile.supported != Some(true) {
-            ui.label(RichText::new("online").font(font).color(theme::ONLINE));
+            ui.label(RichText::new("online").font(font).color(theme::ONLINE_TINTA()));
         } else {
             let current = self.my_presence();
             let r = ui.add(egui::Label::new(RichText::new(format!("{} {}", crate::profile::presence_label(current), ph::CARET_DOWN)).font(font).color(presence_text_color(current))).sense(Sense::click()));
@@ -1280,7 +1275,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(crate::game_icons::TILE), Sense::hover());
                     crate::game_icons::tile(ui.ctx(), &ui.painter_at(r), &mut self.game_icons, &mut self.emoji_textures, &a.name, r);
-                    ui.add(egui::Label::new(RichText::new(line.clone()).font(theme::body(11.0)).color(theme::NEVOA)).truncate().selectable(false))
+                    ui.add(egui::Label::new(RichText::new(line.clone()).font(theme::body(11.0)).color(theme::NEVOA())).truncate().selectable(false))
                         .on_hover_text(line);
                 });
             }
@@ -1361,7 +1356,7 @@ impl App {
         let with_me = self.voice.channel.is_some() && self.my_id() != Some(u.id) && self.voice_members.get(&u.id).is_some_and(|m| m.channel_id == self.voice.channel);
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);
-        let bg = if resp.hovered() { theme::ROW_HOVER } else { theme::PAINEL };
+        let bg = if resp.hovered() { theme::ROW_HOVER() } else { theme::PAINEL() };
         if resp.hovered() {
             painter.rect_filled(rect, radius::ROW, bg);
         }
@@ -1374,22 +1369,22 @@ impl App {
         let mut x = rect.right() - 8.0;
         let mut voice_rect = None;
         if in_voice {
-            voice_rect = Some(icon_at(&painter, &mut x, cy, super::ICON_VOICE, theme::NEVOA));
+            voice_rect = Some(icon_at(&painter, &mut x, cy, super::ICON_VOICE, theme::NEVOA()));
         }
         let mut local = None;
         if with_me {
             let pref = self.settings.user_audio(&u.username);
             if pref.muted {
-                local = Some((icon_at(&painter, &mut x, cy, super::ICON_SPEAKER_OFF, theme::GIZ), "Silenciado só para você".to_string()));
+                local = Some((icon_at(&painter, &mut x, cy, super::ICON_SPEAKER_OFF, theme::GIZ()), "Silenciado só para você".to_string()));
             } else if pref.volume_pct != 100 {
-                local = Some((icon_at(&painter, &mut x, cy, super::ICON_VOL, theme::GIZ), format!("Volume ajustado só para você: {}%", pref.volume_pct)));
+                local = Some((icon_at(&painter, &mut x, cy, super::ICON_VOL, theme::GIZ()), format!("Volume ajustado só para você: {}%", pref.volume_pct)));
             }
         }
         let status = self.status_of(u.id);
         let mut status_rect = None;
         if let Some(st) = &status {
             let e = if st.emoji.is_empty() { ph::CHAT_CENTERED_TEXT } else { st.emoji.as_str() };
-            status_rect = Some(icon_at(&painter, &mut x, cy, e, theme::GIZ));
+            status_rect = Some(icon_at(&painter, &mut x, cy, e, theme::GIZ()));
         }
         let role = if self.roles.supported { u.role } else { Default::default() };
         let role_rect = match (crate::roles::role_icon(role), crate::roles::role_color(role)) {
@@ -1401,19 +1396,21 @@ impl App {
         // v1.6: the game's own tile left of the two lines when a game is on; the text moves right.
         let game = act_line.as_ref().and_then(|_| self.activity_of(u.id)).map(|a| a.name.clone());
         let text_left = if game.is_some() { name_left + crate::game_icons::TILE + 5.0 } else { name_left };
-        let color = crate::roles::role_color(role).unwrap_or(if resp.hovered() { theme::GIZ } else { theme::TEXTO });
+        let color = crate::roles::role_color(role)
+            .or_else(|| crate::roles::custom_color(u, &self.roles.custom))
+            .unwrap_or(if resp.hovered() { theme::GIZ() } else { theme::TEXTO() });
         let name = crate::app::notify::fit_name(&painter, u.shown_name(), theme::body(14.0), color, x - text_left - 2.0);
         let name_h = name.size().y;
         // v1.2: "Jogando X" on its own line under the name, as on Discord's member list. The two
         // lines are centered as one block — drawn from the middle down, the second line fell past
         // the row's bottom and was clipped by `painter_at(rect)`.
         if let Some(line) = &act_line {
-            let act = crate::app::notify::fit_name(&painter, line, theme::body(11.0), theme::NEVOA, x - text_left - 2.0);
+            let act = crate::app::notify::fit_name(&painter, line, theme::body(11.0), theme::NEVOA(), x - text_left - 2.0);
             let act_h = act.size().y;
             let top = cy - (name_h + act_h + 1.0) / 2.0;
             painter.galley(Pos2::new(text_left, top), name, color);
             let act_top = top + name_h + 1.0;
-            painter.galley(Pos2::new(text_left, act_top), act, theme::NEVOA);
+            painter.galley(Pos2::new(text_left, act_top), act, theme::NEVOA());
             // v1.6: the tile vertically centered on the activity line.
             if let Some(g) = &game {
                 let tile_rect = Rect::from_center_size(Pos2::new(name_left + crate::game_icons::TILE / 2.0, act_top + act_h / 2.0), Vec2::splat(crate::game_icons::TILE));
@@ -1445,11 +1442,12 @@ impl App {
 /// The colour of the presence line under my name: the dot's colour, but readable (the switched-off
 /// grey of "Invisível" is for dots, too dark for text).
 fn presence_text_color(p: vox_proto::Presence) -> Color32 {
-    let c = crate::profile::presence_color(p);
-    if c == crate::profile::OFFLINE_COLOR {
-        theme::NEVOA
-    } else {
-        c
+    match p {
+        // The switched-off grey of "Invisível" and the idle amber are dot colours, too pale for
+        // text on the light theme; the palette carries the text inks.
+        vox_proto::Presence::Invisible => theme::NEVOA(),
+        vox_proto::Presence::Away => theme::AUSENTE_TEXTO(),
+        _ => crate::profile::presence_color(p),
     }
 }
 
@@ -1809,8 +1807,8 @@ mod tests {
     fn the_name_is_bright_only_when_something_is_waiting() {
         let own = Color32::from_rgb(0x58, 0x65, 0xF2);
         assert_eq!(badge_name_color(None, own), own, "tudo lido: a cor da categoria");
-        assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 0, unread: true }), own), theme::TEXTO);
-        assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 2, unread: true }), own), theme::TEXTO);
+        assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 0, unread: true }), own), theme::TEXTO());
+        assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 2, unread: true }), own), theme::TEXTO());
     }
 }
 

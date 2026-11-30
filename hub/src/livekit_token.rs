@@ -32,6 +32,23 @@ pub fn publish_sources(server_muted: bool) -> &'static [&'static str] {
     if server_muted { &SOURCES_WITHOUT_MIC } else { &MEMBER_SOURCES }
 }
 
+/// v1.3: what `mask` may publish. `SPEAK` gives the microphone, `VIDEO` the camera, `STREAM` the
+/// screen (and its audio). `None`: nothing at all — the person may still join and listen.
+pub fn sources_for(mask: u64, server_muted: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if mask & vox_proto::perm::SPEAK != 0 && !server_muted {
+        out.push("microphone");
+    }
+    if mask & vox_proto::perm::VIDEO != 0 {
+        out.push("camera");
+    }
+    if mask & vox_proto::perm::STREAM != 0 {
+        out.push("screen_share");
+        out.push("screen_share_audio");
+    }
+    out
+}
+
 fn sign(api_secret: &str, claims: &Value) -> String {
     let header = json!({ "alg": "HS256", "typ": "JWT" });
     let signing = format!(
@@ -46,6 +63,30 @@ fn sign(api_secret: &str, claims: &Value) -> String {
 
 pub fn join_token(api_key: &str, api_secret: &str, room: &str, identity: &str, name: &str, now_secs: i64) -> String {
     join_token_with(api_key, api_secret, room, identity, name, now_secs, false)
+}
+
+/// v1.3: a join token limited by the account's effective permissions. `canPublish` is only true
+/// when at least one source is allowed, and `canPublishSources` lists exactly those — LiveKit
+/// refuses any other track, so the hub's matrix is enforced by the media server too.
+pub fn join_token_masked(api_key: &str, api_secret: &str, room: &str, identity: &str, name: &str, now_secs: i64, mask: u64, server_muted: bool) -> String {
+    let sources = sources_for(mask, server_muted);
+    let video = json!({
+        "room": room,
+        "roomJoin": true,
+        "canPublish": !sources.is_empty(),
+        "canSubscribe": true,
+        "canPublishData": true,
+        "canPublishSources": sources,
+    });
+    let claims = json!({
+        "iss": api_key,
+        "sub": identity,
+        "name": name,
+        "nbf": now_secs - 10,
+        "exp": now_secs + TOKEN_TTL_SECS,
+        "video": video,
+    });
+    sign(api_secret, &claims)
 }
 
 /// A join token: the four sources the app publishes ([`MEMBER_SOURCES`]); `server_muted` leaves

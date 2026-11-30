@@ -16,6 +16,7 @@ mod conn_info;
 mod chat_images;
 mod clipboard;
 mod context_menu;
+mod e2ee;
 mod filedlg;
 mod forms;
 mod game_icons;
@@ -118,8 +119,52 @@ fn parse_args() -> Args {
     a
 }
 
+/// v1.9: a single KumaCord per Windows session. A second launch brings the open window forward
+/// and leaves; the autotests (several at once) and `--settings-dir` runs skip the gate.
+#[cfg(windows)]
+fn focus_running_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+
+    let name: Vec<u16> = "Local\\AkumaLabs.KumaCord\0".encode_utf16().collect();
+    // The handle is never closed: it lives as long as the process, and Windows releases it at
+    // exit — exactly when the next launch may take it.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // No mutex at all: never block the user because of this.
+        return false;
+    }
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return false;
+    }
+    let title: Vec<u16> = format!("{}\0", brand::APP_NAME).encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn focus_running_instance() -> bool {
+    false
+}
+
 fn main() {
+    // The hub lives behind https now, and rustls 0.23 has two providers compiled into this
+    // process (AWS-LC through LiveKit, ring through the WebSocket/E2EE/hub). Pick ring once,
+    // before any thread opens a TLS connection; without this the first HTTPS request panics.
+    vox_client_core::install_crypto_provider();
     let args = parse_args();
+    if args.autotest.is_none() && args.settings_dir.is_none() && focus_running_instance() {
+        return;
+    }
     if args.autotest.is_some() {
         // Autotests never take the foreground (`vox_client_core::testmode`). Set before any thread
         // starts, and before anything reads it.
@@ -303,7 +348,9 @@ fn main() {
         options,
         Box::new(move |cc| {
             rp.set(cc.egui_ctx.clone());
-            // v1.0: the night-room theme, its fonts and the icon font (`theme.rs`).
+            // v1.0: the night-room theme, its fonts and the icon font (`theme.rs`). v1.5: the
+            // palette is the one saved in "Aparência" (dark unless the light theme was chosen).
+            theme::set_mode(settings.theme);
             theme::apply(&cc.egui_ctx);
             if zoom != 1.0 {
                 cc.egui_ctx.set_zoom_factor(zoom);

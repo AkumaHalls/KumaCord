@@ -607,7 +607,7 @@ async fn message_deletion_rules() {
     let mut ids = Vec::new();
     for (first, text) in [(true, "da mem"), (false, "da mem2"), (false, "outra da mem2")] {
         let w = if first { &mut w_mem } else { &mut w_mem2 };
-        w.send(&ClientEvent::SendMessage { channel_id: geral, content: text.into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+        w.send(&ClientEvent::SendMessage { channel_id: geral, content: text.into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
         let ev = w.wait_for("MessageCreated", |e| matches!(e, ServerEvent::MessageCreated { message } if message.content == text)).await;
         let ServerEvent::MessageCreated { message } = ev else { unreachable!() };
         ids.push(message.id);
@@ -637,7 +637,7 @@ async fn message_deletion_rules() {
     let mut own = Vec::new();
     for (w, text) in [(&mut w_owner, "do dono"), (&mut w_mem, "da mem, respondendo")] {
         let reply_to = own.first().copied();
-        w.send(&ClientEvent::SendMessage { channel_id: geral, content: text.into(), mentions: vec![], reply_to, reply_mention: false }).await;
+        w.send(&ClientEvent::SendMessage { channel_id: geral, content: text.into(), mentions: vec![], reply_to, reply_mention: false, mention_everyone: false }).await;
         let ev = w.wait_for("MessageCreated", |e| matches!(e, ServerEvent::MessageCreated { message } if message.content == text)).await;
         let ServerEvent::MessageCreated { message } = ev else { unreachable!() };
         own.push(message.id);
@@ -719,7 +719,7 @@ async fn channel_management() {
     // Its messages go with a text channel; the last text channel stays.
     let mut w3 = env.ws(&s.mem2).await;
     w3.ready().await;
-    w3.send(&ClientEvent::SendMessage { channel_id: avisos.id, content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false }).await;
+    w3.send(&ClientEvent::SendMessage { channel_id: avisos.id, content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).await;
     w3.wait_for("message", |e| matches!(e, ServerEvent::MessageCreated { .. })).await;
     assert_eq!(env.status(&s.admin, &format!("/api/admin/channels/{}/delete", avisos.id), json!({})).await, StatusCode::OK);
     assert_eq!(env.get(&s.mem, &format!("/api/channels/{}/messages", avisos.id)).await.status(), StatusCode::NOT_FOUND);
