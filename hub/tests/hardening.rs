@@ -152,6 +152,39 @@ async fn the_listener_does_not_wait_forever() {
     assert_eq!(r.status(), StatusCode::OK);
 }
 
+/// The event socket takes the session token in the `Authorization` header (v1.9.2), so it never
+/// lands in a URL, in a proxy log or in a `Referer`. The query parameter stays as the fallback for
+/// an older app; no token at all is still refused.
+#[tokio::test]
+async fn websocket_token_travels_in_the_authorization_header() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header;
+
+    let (_server, base, _dir) = hub(Limits::default()).await;
+    let http = reqwest::Client::new();
+    let l: LoginResponse = http.post(format!("http://{base}/api/login")).json(&login_req("ana", None)).send().await.unwrap().json().await.unwrap();
+
+    let mut req = format!("ws://{base}/ws").into_client_request().unwrap();
+    req.headers_mut().insert(header::AUTHORIZATION, format!("Bearer {}", l.token).parse().unwrap());
+    assert!(!req.uri().to_string().contains("token="), "the URL carries no token");
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+    assert!(matches!(first, Some(Ok(_))), "the socket is authenticated and sends the snapshot");
+    drop(ws);
+
+    // The old app's `?token=` still works.
+    let (mut old, _) = tokio_tungstenite::connect_async(format!("ws://{base}/ws?token={}", l.token)).await.unwrap();
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), old.next()).await.unwrap(), Some(Ok(_))));
+    drop(old);
+
+    // Neither one: refused.
+    match tokio_tungstenite::connect_async(format!("ws://{base}/ws")).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 401),
+        other => panic!("expected 401, got {:?}", other.map(|_| ())),
+    }
+}
+
 /// One person cannot open WebSockets without end.
 #[tokio::test]
 async fn websockets_per_person_are_capped() {

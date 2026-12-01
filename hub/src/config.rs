@@ -60,6 +60,11 @@ pub struct LiveKitConfig {
     pub api_secret: String,
     /// Signal (HTTP/WebSocket) port.
     pub signal_port: u16,
+    /// The address clients use for signaling when it is not `ws://<hub host>:<signal_port>` —
+    /// normally a `wss://` name in front of a TLS terminator. Empty (the usual case) keeps the
+    /// derived `ws://` URL, which means the LiveKit token travels unencrypted: only leave it empty
+    /// on a LAN or behind a tunnel that encrypts the whole path.
+    pub public_signal: String,
     /// RTC over TCP (fallback when UDP is blocked).
     pub rtc_tcp_port: u16,
     /// RTC over UDP, single-port mux.
@@ -91,6 +96,7 @@ impl Default for LiveKitConfig {
             api_key: String::new(),
             api_secret: String::new(),
             signal_port: 7880,
+            public_signal: String::new(),
             rtc_tcp_port: 7881,
             rtc_udp_port: 7882,
             use_external_ip: false,
@@ -198,6 +204,10 @@ attachment_retention_days = 0
 api_key = "API{key}"
 api_secret = "{secret}"
 signal_port = 7880
+# The address clients use for voice signaling when it is not ws://<this host>:<signal_port>.
+# Set it to a wss:// name when a TLS proxy sits in front of LiveKit: without TLS the LiveKit
+# token (which lets somebody enter the call) travels unencrypted. Empty = the derived ws:// URL.
+public_signal = ""
 rtc_tcp_port = 7881
 rtc_udp_port = 7882
 # Set to true so LiveKit advertises your public IP (needed for friends outside your LAN).

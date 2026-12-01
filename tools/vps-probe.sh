@@ -1,10 +1,14 @@
 #!/bin/sh
-# Read-only probe of the KumaCord hub on the production VPS (147.15.124.229).
+# Read-only probe of the KumaCord hub on the production VPS.
+# The address (and the key path) come from the environment, so no machine address
+# is written down in the repository:
+#   KUMA_HOST=... KUMA_KEY=/path/to/key ./tools/vps-probe.sh
 # Prints: repo commit, tag, dirty files, container age, and whether the running
 # hub answers /api/admin/structure (404 = old build, 405/400/401/200 = new build).
 set -u
-KEY=/c/Users/Administrator/Documents/ssh-key-2026-03-23.key
-SSH="ssh -i $KEY -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -o LogLevel=ERROR ubuntu@147.15.124.229"
+: "${KUMA_HOST:?set KUMA_HOST to the VPS address}"
+KEY=${KUMA_KEY:-$HOME/.ssh/id_ed25519}
+SSH="ssh -i $KEY -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -o LogLevel=ERROR ubuntu@$KUMA_HOST"
 
 echo "=== repo ==="
 $SSH 'cd /home/ubuntu/KumaCord && git log --oneline -1 && git describe --tags 2>/dev/null; git status --short | head -5'

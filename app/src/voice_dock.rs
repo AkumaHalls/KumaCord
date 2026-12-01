@@ -394,6 +394,9 @@ impl App {
                 self.voice.conn_open = true;
                 self.voice.conn_ping_at = None;
             }
+            if let (true, true) = self.voice_e2ee() {
+                ui_kit::pulse_lock(ui, theme::ONLINE, true, "Chamada criptografada de ponta a ponta: o áudio e o vídeo desta sala não passam legíveis pelo servidor.");
+            }
             if self.voice.warning.is_some() {
                 ui.label(RichText::new(ph::WARNING).color(theme::AVISO()));
             }

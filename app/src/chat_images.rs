@@ -32,7 +32,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2};
-use vox_client_core::hub::{AttachmentsReply, HttpStatusError, HubClient};
+use vox_client_core::hub::{AttachmentsReply, HttpStatusError, HubClient, SealedUpload};
 use vox_client_core::images::{self as imgs, Compressed, Quality};
 use vox_proto::{Attachment, AttachmentId, AttachmentLimits, ChannelId, DmId, DmMessage, Message, ATTACHMENT_MAX_PER_MESSAGE, ERR_ATTACHMENT_DAILY};
 
@@ -76,11 +76,23 @@ pub struct ImgKey {
     pub id: AttachmentId,
     /// [`content_tag`] of the attachment's hash.
     pub content: u64,
+    /// v1.9.1: the file is sealed end to end.
+    pub sealed: bool,
+    /// The salt of the sealed file (all zeroes when it is not sealed).
+    pub nonce: [u8; 12],
+    /// The hub key generation the file was sealed with.
+    pub key_id: u64,
 }
 
 impl ImgKey {
     pub fn of(a: &Attachment) -> ImgKey {
-        ImgKey { id: a.id, content: content_tag(&a.hash) }
+        ImgKey {
+            id: a.id,
+            content: content_tag(&a.hash),
+            sealed: a.sealed,
+            nonce: if a.sealed { vox_client_core::crypto::parse_attachment_nonce(&a.nonce).unwrap_or_default() } else { [0; 12] },
+            key_id: a.key_id,
+        }
     }
 }
 
@@ -156,17 +168,84 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit:
     match cmd {
         ImageCmd::Limits => emit(ImageEv::Limits(hub.attachment_limits().await)),
         ImageCmd::Fetch { key, thumb } => {
+            let part: &[u8] = if thumb { b"thumb" } else { b"main" };
             let result = hub.attachment_file(key.id, thumb).await.map_err(|e| match e.downcast_ref::<HttpStatusError>() {
                 Some(s) if s.status == 404 => FetchError::Gone,
-                _ => FetchError::Failed(format!("{e:#}")),
+                _ => FetchError::Failed(vox_log::scrub_ips(&format!("{e:#}"))),
+            });
+            let result = result.and_then(|bytes| {
+                if !key.sealed {
+                    return Ok(bytes);
+                }
+                e2ee.open_image(key.key_id, &key.nonce, part, &bytes).ok_or_else(|| {
+                    FetchError::Failed("A imagem está selada e a chave deste servidor ainda não chegou neste computador. O app busca a chave sozinho; se não abrir, peça a um admin para distribuir a chave.".into())
+                })
             });
             emit(ImageEv::Fetched { key, thumb, result });
         }
         ImageCmd::Send { token, target, caption, images, extras } => {
+            // Seal the caption (or refuse it) before uploading anything: a message that cannot be
+            // sealed must not leave the pictures on the hub, and a direct message with no peer key
+            // must not fall back to plain text (the same rule as `dms.rs`; only a hub without the
+            // key directory, where sealing is impossible for everybody, keeps the old text).
+            let content = match target {
+                Target::Channel(ch) => match e2ee.seal_channel(ch, &caption) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        emit(ImageEv::Sent { token, target, result: Err(msg) });
+                        return;
+                    }
+                },
+                Target::Dm(dm) => match e2ee.dm_peer(dm) {
+                    Some(peer) if e2ee.can_seal_dm(peer) => match e2ee.seal_dm(dm, peer, &caption) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            emit(ImageEv::Sent {
+                                token,
+                                target,
+                                result: Err("Com a criptografia ligada, a legenda fica grande demais para uma linha. Divida em duas.".into()),
+                            });
+                            return;
+                        }
+                    },
+                    _ if e2ee.is_supported() => {
+                        emit(ImageEv::Sent {
+                            token,
+                            target,
+                            result: Err("A chave da outra pessoa ainda nao chegou neste computador. O app busca sozinho a cada 15 segundos; se ela usa uma versao antiga, peca para atualizar o app dela.".into()),
+                        });
+                        return;
+                    }
+                    _ => caption.clone(),
+                },
+            };
             let total = images.len();
             let mut ids = Vec::with_capacity(total);
             for (i, c) in images.iter().enumerate() {
-                match hub.upload_attachment(&c.bytes, c.thumb.as_deref()).await {
+                // Seal the file (and its thumbnail) before it leaves this computer. With the
+                // encryption on and no key here, the upload is refused: a picture must not go in
+                // the clear just because the key has not arrived.
+                let sealed = match e2ee.seal_image(&c.bytes, c.thumb.as_deref()) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        emit(ImageEv::Sent { token, target, result: Err(msg) });
+                        return;
+                    }
+                };
+                let meta = sealed.as_ref().map(|s| SealedUpload {
+                    nonce: s.nonce.clone(),
+                    key_id: s.key_id,
+                    width: c.width,
+                    height: c.height,
+                    thumb_w: c.thumb_w,
+                    thumb_h: c.thumb_h,
+                    animated: c.animated,
+                });
+                let (main, thumb) = match &sealed {
+                    Some(s) => (s.main.as_slice(), s.thumb.as_deref()),
+                    None => (c.bytes.as_slice(), c.thumb.as_deref()),
+                };
+                match hub.upload_attachment(main, thumb, meta.as_ref()).await {
                     Ok(a) => ids.push(a.id),
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "image upload failed");
@@ -178,13 +257,6 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit:
             }
             let result = match target {
                 Target::Channel(ch) => {
-                    let content = match e2ee.seal_channel(ch, &caption) {
-                        Ok(c) => c,
-                        Err(msg) => {
-                            emit(ImageEv::Sent { token, target, result: Err(msg) });
-                            return;
-                        }
-                    };
                     let req = vox_proto::SendMessageRequest {
                         content,
                         attachments: ids,
@@ -199,10 +271,6 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit:
                     })
                 }
                 Target::Dm(dm) => {
-                    let content = match e2ee.dm_peer(dm) {
-                        Some(peer) if e2ee.can_seal_dm(peer) => e2ee.seal_dm(dm, peer, &caption).unwrap_or_else(|_| caption.clone()),
-                        _ => caption.clone(),
-                    };
                     let req = vox_proto::DmSendRequest { content, attachments: ids, reply_to: extras.reply_to.map(vox_proto::DmMessageId) };
                     hub.send_dm_request(dm, &req).await.map(|mut m| {
                         m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
@@ -1358,9 +1426,17 @@ impl ImageStore {
     }
 }
 
-/// Decode a thumbnail (small; anything bigger than the hub promises is refused).
+/// Decode a thumbnail (small; anything bigger than the hub promises is refused). The header is
+/// checked before any pixel buffer is allocated: a sealed image comes from another member, so the
+/// hub could not have checked it for us (v1.9.1).
 pub fn decode_thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMB_SIDE);
+    limits.max_image_height = Some(MAX_THUMB_SIDE);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     if img.width() == 0 || img.height() == 0 || img.width() > MAX_THUMB_SIDE || img.height() > MAX_THUMB_SIDE {
         return None;
     }
@@ -1374,8 +1450,11 @@ pub fn decode_full(bytes: &[u8]) -> Result<Vec<(image::RgbaImage, u32)>, String>
     use image::AnimationDecoder;
     let fmt = image::guess_format(bytes).map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    // The app compresses to this side before uploading; a sealed file comes from another member,
+    // so anything bigger is not a picture this app made (v1.9.1).
+    limits.max_image_width = Some(vox_proto::ATTACHMENT_MAX_SIDE);
+    limits.max_image_height = Some(vox_proto::ATTACHMENT_MAX_SIDE);
+    limits.max_alloc = Some(MAX_VIEWER_DECODED);
     let frames = match fmt {
         image::ImageFormat::Gif => {
             let mut d = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -1467,7 +1546,7 @@ mod tests {
 
     /// A key for id `id` of content `c`.
     fn k(id: AttachmentId) -> ImgKey {
-        ImgKey { id, content: 0xab00 + id.into_inner() as u64 }
+        ImgKey { id, content: 0xab00 + id.into_inner() as u64, sealed: false, nonce: [0; 12], key_id: 0 }
     }
 
     #[test]
@@ -1506,7 +1585,7 @@ mod tests {
     fn a_reused_id_with_other_content_is_a_different_image() {
         let mut s = ImageStore::default();
         let t0 = Instant::now();
-        let old = Attachment { id: AttachmentId(7), mime: "image/webp".into(), width: 10, height: 10, size: 1, thumb_w: 10, thumb_h: 10, animated: false, hash: "00000000000000aa".into() };
+        let old = Attachment { id: AttachmentId(7), mime: "image/webp".into(), width: 10, height: 10, size: 1, thumb_w: 10, thumb_h: 10, animated: false, hash: "00000000000000aa".into(), sealed: false, nonce: String::new(), key_id: 0 };
         let new = Attachment { hash: "00000000000000bb".into(), ..old.clone() };
         let (ko, kn) = (ImgKey::of(&old), ImgKey::of(&new));
         assert_ne!(ko, kn);

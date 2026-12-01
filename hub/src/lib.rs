@@ -177,14 +177,15 @@ pub async fn start_tuned(opts: Options, previews: linkpreview::PreviewConfig, tu
     let server_muted = db.call(|c| db::server_muted_ids(c)).await?;
 
     let bind = opts.bind_override.as_deref().unwrap_or(&cfg.bind);
-    let bound = listen::bind(&listen::plan(bind, cfg.ipv6)).await.with_context(|| format!("binding {bind}"))?;
+    let bound = listen::bind(&listen::plan(bind, cfg.ipv6)).await.context("binding the listener")?;
     let (addr, addrs, dual_stack) = (bound.addrs[0], bound.addrs.clone(), bound.dual_stack);
 
     tracing::info!(
         server = %cfg.server_name,
-        %addr,
-        listening = %bound.describe(),
-        public_host = %cfg.public_host,
+        port = addr.port(),
+        sockets = addrs.len(),
+        dual_stack,
+        public_host = %crate::util::host_kind(&cfg.public_host),
         password = !cfg.server_password.is_empty(),
         livekit = !opts.no_livekit,
         signal_port = cfg.livekit.signal_port,
@@ -196,6 +197,15 @@ pub async fn start_tuned(opts: Options, previews: linkpreview::PreviewConfig, tu
     );
     if cfg.public_host == "127.0.0.1" {
         tracing::warn!("public_host is 127.0.0.1: only this PC can join voice; set it in config.toml");
+    } else if cfg.livekit.public_signal.trim().is_empty()
+        && (cfg.livekit.use_external_ip || crate::util::host_kind(&cfg.public_host) == "nome")
+    {
+        // The app opens the signaling WebSocket with the address the hub hands it; over `ws://`
+        // the join token (good for entering the room) crosses the network in clear.
+        tracing::warn!(
+            "livekit.public_signal is empty: voice signaling is ws:// and the join token is not encrypted; \
+             put LiveKit behind TLS and set livekit.public_signal = \"wss://...\""
+        );
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();

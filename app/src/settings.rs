@@ -389,53 +389,7 @@ impl Settings {
         if s.merge_legacy_server(crate::app::now_ms()) {
             info!(entries = s.servers.servers.len(), "server list: the saved server of an older version joined the list");
         }
-        if s.migrate_home_address() {
-            info!("settings: the home server moved from its address to its name");
-        }
         s
-    }
-
-    /// v1.9: the home server used to be saved as an address. The last server, the saved entries
-    /// and the keys of remembered devices move to the brand's name, so neither settings.json nor
-    /// anything the interface shows carries the machine's address. Returns true when it changed.
-    fn migrate_home_address(&mut self) -> bool {
-        use crate::brand;
-        let mut changed = false;
-        if brand::is_legacy_home(&self.server) {
-            self.server = brand::HOME_URL.to_string();
-            changed = true;
-        }
-        for s in &mut self.servers.servers {
-            if let Some(home) = brand::canonical_url(&s.url) {
-                if s.url != home {
-                    s.url = home.to_string();
-                    changed = true;
-                }
-            }
-            for a in &mut s.alt_addrs {
-                if let crate::servers::AltAddr::Public { ip } = a {
-                    if ip.to_string() == brand::LEGACY_HOME {
-                        *a = crate::servers::AltAddr::Host { name: brand::HOME_HOST.to_string() };
-                        changed = true;
-                    }
-                }
-            }
-        }
-        for map in [&mut self.device_tokens, &mut self.device_token_servers] {
-            if !map.keys().any(|k| k.split_once('|').is_some_and(|(url, _)| brand::is_legacy_home(url))) {
-                continue;
-            }
-            let old = std::mem::take(map);
-            for (key, value) in old {
-                let key = match key.split_once('|') {
-                    Some((url, user)) if brand::is_legacy_home(url) => format!("{}|{user}", brand::HOME_URL),
-                    _ => key,
-                };
-                map.insert(key, value);
-            }
-            changed = true;
-        }
-        changed
     }
 
     pub fn save(&self) {

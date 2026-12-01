@@ -118,6 +118,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             thumb_w INTEGER NOT NULL,
             thumb_h INTEGER NOT NULL,
             animated INTEGER NOT NULL DEFAULT 0,
+            sealed INTEGER NOT NULL DEFAULT 0,
+            nonce TEXT NOT NULL DEFAULT '',
+            key_id INTEGER NOT NULL DEFAULT 0,
             message_id INTEGER,
             dm_message_id INTEGER,
             position INTEGER NOT NULL DEFAULT 0,
@@ -134,7 +137,14 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             bytes INTEGER NOT NULL,
             PRIMARY KEY (user_id, day)
         );",
-    )
+    )?;
+    // v1.9.1: sealed images. A database created before these columns exists gets them here;
+    // `ALTER TABLE` answers "duplicate column name" on a database that already has them, which is
+    // exactly the state we want, so the error is ignored.
+    let _ = conn.execute("ALTER TABLE attachments ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE attachments ADD COLUMN nonce TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE attachments ADD COLUMN key_id INTEGER NOT NULL DEFAULT 0", []);
+    Ok(())
 }
 
 /// Keep image rows tied to their messages whichever hub deletes a message (run after the
@@ -182,15 +192,25 @@ pub struct Row {
     pub thumb_w: u32,
     pub thumb_h: u32,
     pub animated: bool,
+    /// `Some` when the stored bytes are ciphertext (v1.9.1): the hub cannot read or check them.
+    pub seal: Option<Seal>,
     pub message_id: Option<MessageId>,
     pub dm_message_id: Option<DmMessageId>,
     pub created_at_ms: i64,
 }
 
-const COLS: &str = "id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, message_id, dm_message_id, created_at_ms";
+/// The metadata of a sealed file: the salt its key is derived from and the hub key generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seal {
+    pub nonce: String,
+    pub key_id: u64,
+}
+
+const COLS: &str = "id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, message_id, dm_message_id, created_at_ms";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| -> rusqlite::Result<u32> { Ok(r.get::<_, i64>(i)?.clamp(0, i64::from(u32::MAX)) as u32) };
+    let sealed = r.get::<_, i64>(11)? != 0;
     Ok(Row {
         id: r.get(0)?,
         uploader: r.get(1)?,
@@ -203,9 +223,10 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         thumb_w: n(8)?,
         thumb_h: n(9)?,
         animated: r.get::<_, i64>(10)? != 0,
-        message_id: r.get(11)?,
-        dm_message_id: r.get(12)?,
-        created_at_ms: r.get(13)?,
+        seal: if sealed { Some(Seal { nonce: r.get(12)?, key_id: r.get::<_, i64>(13)? as u64 }) } else { None },
+        message_id: r.get(14)?,
+        dm_message_id: r.get(15)?,
+        created_at_ms: r.get(16)?,
     })
 }
 
@@ -221,6 +242,9 @@ impl Row {
             thumb_h: self.thumb_h,
             animated: self.animated,
             hash: self.blob_hash.chars().take(SHORT_HASH).collect(),
+            sealed: self.seal.is_some(),
+            nonce: self.seal.as_ref().map(|s| s.nonce.clone()).unwrap_or_default(),
+            key_id: self.seal.as_ref().map_or(0, |s| s.key_id),
         }
     }
 
@@ -393,6 +417,8 @@ pub fn uploaded_today(conn: &Connection, user: UserId, now_ms: i64) -> rusqlite:
 pub struct Upload {
     pub main: validate::Clean,
     pub thumb: Option<validate::Clean>,
+    /// `Some` for a sealed image (v1.9.1): the bytes stay opaque.
+    pub seal: Option<Seal>,
 }
 
 impl Upload {
@@ -505,9 +531,25 @@ pub fn store_upload(conn: &mut Connection, dir: &Path, user: UserId, up: &Upload
         // A fresh id: a deleted image's id never comes back (the apps cache thumbnails).
         let id = crate::ids::insert_with(&tx, crate::ids::Seq::Attachments, |id| {
             tx.execute(
-                "INSERT INTO attachments (id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, user, main_hash, thumb_hash, up.main.kind.mime(), up.main.bytes.len() as i64, up.main.width, up.main.height, tw, th, up.main.animated as i64, now],
+                "INSERT INTO attachments (id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    user,
+                    main_hash,
+                    thumb_hash,
+                    up.main.kind.mime(),
+                    up.main.bytes.len() as i64,
+                    up.main.width,
+                    up.main.height,
+                    tw,
+                    th,
+                    up.main.animated as i64,
+                    up.seal.is_some() as i64,
+                    up.seal.as_ref().map_or("", |s| s.nonce.as_str()),
+                    up.seal.as_ref().map_or(0, |s| s.key_id) as i64,
+                    now
+                ],
             )?;
             Ok(id)
         })?;
@@ -621,10 +663,60 @@ pub async fn limits(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiRes
     }))
 }
 
-#[derive(Deserialize)]
-pub struct UploadQuery {
-    #[serde(default)]
+#[derive(Deserialize, Clone)]
+pub struct UploadQuery {    #[serde(default)]
     thumb_len: usize,
+    /// v1.9.1: the body is sealed ciphertext (opaque to the hub).
+    #[serde(default)]
+    sealed: bool,
+    /// The attachment's salt (base64url, 12 bytes).
+    #[serde(default)]
+    nonce: String,
+    /// The hub key generation the file was sealed with.
+    #[serde(default)]
+    key_id: u64,
+    /// What the sender says the picture measures (layout only; the hub cannot check ciphertext).
+    #[serde(default)]
+    w: u32,
+    #[serde(default)]
+    h: u32,
+    #[serde(default)]
+    thumb_w: u32,
+    #[serde(default)]
+    thumb_h: u32,
+    #[serde(default)]
+    animated: bool,
+}
+
+/// Check a sealed upload: no decoding (the hub has no key and must not look inside), only the
+/// sizes and the declared shape. The client sealed exactly the bytes it compressed.
+pub fn check_sealed(body: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Upload, Refusal> {
+    use base64::Engine as _;
+    let ok_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(q.nonce.trim())
+        .is_ok_and(|n| n.len() == 12);
+    if !ok_nonce || q.key_id == 0 {
+        return Err(Refusal::Unsupported);
+    }
+    if q.w == 0 || q.h == 0 || q.w > ATTACHMENT_MAX_SIDE || q.h > ATTACHMENT_MAX_SIDE {
+        return Err(Refusal::Dimensions);
+    }
+    let (main_raw, thumb_raw) = body.split_at(body.len() - thumb_len);
+    let cap = if q.animated { ATTACHMENT_MAX_ANIMATED_BYTES } else { ATTACHMENT_MAX_BYTES };
+    if main_raw.len() > cap + 64 || main_raw.len() < 17 {
+        return Err(Refusal::TooBig { animated: q.animated });
+    }
+    if thumb_len > ATTACHMENT_MAX_THUMB_BYTES + 64 {
+        return Err(Refusal::BadThumb);
+    }
+    if thumb_len > 0 && (q.thumb_w == 0 || q.thumb_h == 0 || q.thumb_w > ATTACHMENT_MAX_SIDE || q.thumb_h > ATTACHMENT_MAX_SIDE) {
+        return Err(Refusal::BadThumb);
+    }
+    Ok(Upload {
+        main: validate::Clean { bytes: main_raw.to_vec(), kind: Kind::Sealed, width: q.w, height: q.h, animated: q.animated },
+        thumb: (thumb_len > 0).then(|| validate::Clean { bytes: thumb_raw.to_vec(), kind: Kind::Sealed, width: q.thumb_w, height: q.thumb_h, animated: false }),
+        seal: Some(Seal { nonce: q.nonce.trim().to_string(), key_id: q.key_id }),
+    })
 }
 
 /// Check an upload (image + optional thumbnail); the hub makes the thumbnail when the app sent
@@ -639,7 +731,7 @@ pub fn check_upload(body: &[u8], thumb_len: usize) -> Result<Upload, Refusal> {
     } else {
         None
     };
-    Ok(Upload { main, thumb })
+    Ok(Upload { main, thumb, seal: None })
 }
 
 fn body_rejection(e: BytesRejection) -> ApiErr {
@@ -660,7 +752,7 @@ pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, 
     if bits & (vox_proto::perm::ATTACH | vox_proto::perm::SEND_MESSAGES) != (vox_proto::perm::ATTACH | vox_proto::perm::SEND_MESSAGES) {
         return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_ATTACH));
     }
-    if body.is_empty() || q.thumb_len >= body.len() || q.thumb_len > ATTACHMENT_MAX_THUMB_BYTES {
+    if body.is_empty() || q.thumb_len >= body.len() || q.thumb_len > ATTACHMENT_MAX_THUMB_BYTES + if q.sealed { 64 } else { 0 } {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "expected an image (and a thumbnail no bigger than 256 KB)"));
     }
     let a = &s.attachments;
@@ -680,7 +772,15 @@ pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, 
     // free it while the decode still runs.
     let slot = a.uploads.decodes.clone().acquire_owned().await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let thumb_len = q.thumb_len;
-    let checked = crate::util::spawn_blocking_with(slot, move || check_upload(&body, thumb_len)).await.map_err(|_| refusal(Refusal::Damaged))?;
+    let checked = crate::util::spawn_blocking_with(slot, move || {
+        if q.sealed {
+            check_sealed(&body, thumb_len, &q)
+        } else {
+            check_upload(&body, thumb_len)
+        }
+    })
+    .await
+    .map_err(|_| refusal(Refusal::Damaged))?;
     let up = checked.map_err(|r| {
         tracing::info!(user = %me.username, len, ?r, "image refused");
         refusal(r)
@@ -796,7 +896,7 @@ mod tests {
     }
 
     fn upload_of(bytes: Vec<u8>) -> Upload {
-        Upload { main: validate::Clean { bytes, kind: Kind::Jpeg, width: 10, height: 10, animated: false }, thumb: None }
+        Upload { main: validate::Clean { bytes, kind: Kind::Jpeg, width: 10, height: 10, animated: false }, thumb: None, seal: None }
     }
 
     const BIG: Policy = Policy { storage_cap: 1 << 40, daily_bytes: 1 << 40, may_evict: false };
@@ -819,6 +919,40 @@ mod tests {
         assert_eq!(collect_garbage(&c, dir.path()).unwrap(), 1);
         assert!(!path.exists());
         assert_eq!(usage(&c).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_sealed_upload_is_stored_opaque_and_echoes_its_nonce_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = mem();
+        let q = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 16_231_981_675_403_381_550, w: 1280, h: 720, thumb_w: 0, thumb_h: 0, animated: false };
+        let up = check_sealed(&vec![7u8; 100], 0, &q).unwrap();
+        assert_eq!(up.main.kind, Kind::Sealed);
+        let r = store_upload(&mut c, dir.path(), UserId(1), &up, BIG, 1000).unwrap();
+        assert_eq!(r.mime, "application/octet-stream");
+        assert_eq!(blob_path(dir.path(), &r.blob_hash, &r.mime).extension().unwrap(), "bin");
+        let wire = r.to_wire();
+        assert!(wire.sealed);
+        assert_eq!((wire.nonce.as_str(), wire.key_id), ("AAAAAAAAAAAAAAAA", 16_231_981_675_403_381_550));
+        assert_eq!((wire.width, wire.height, wire.size, wire.mime.as_str()), (1280, 720, 100, "application/octet-stream"));
+        // A thumbnail sealed with the same nonce comes back too.
+        let thumb = vec![8u8; 33];
+        let mut body = vec![7u8; 100];
+        body.extend_from_slice(&thumb);
+        let q = UploadQuery { thumb_len: thumb.len(), thumb_w: 400, thumb_h: 225, ..q };
+        let up = check_sealed(&body, thumb.len(), &q).unwrap();
+        assert_eq!(up.thumb.as_ref().map(|t| t.width), Some(400));
+    }
+
+    #[test]
+    fn a_sealed_upload_without_a_valid_nonce_or_shape_is_refused() {
+        let base = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 9, w: 10, h: 10, thumb_w: 0, thumb_h: 0, animated: false };
+        let body = vec![7u8; 100];
+        assert_eq!(check_sealed(&body, 0, &base).is_ok(), true);
+        assert_eq!(check_sealed(&body, 0, &UploadQuery { nonce: "curto".into(), ..base.clone() }).unwrap_err(), Refusal::Unsupported);
+        assert_eq!(check_sealed(&body, 0, &UploadQuery { key_id: 0, ..base.clone() }).unwrap_err(), Refusal::Unsupported);
+        assert_eq!(check_sealed(&body, 0, &UploadQuery { w: 0, ..base.clone() }).unwrap_err(), Refusal::Dimensions);
+        assert_eq!(check_sealed(&body, 0, &UploadQuery { h: ATTACHMENT_MAX_SIDE + 1, ..base }).unwrap_err(), Refusal::Dimensions);
     }
 
     #[test]

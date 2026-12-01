@@ -218,11 +218,14 @@ fn badge_of(phase: &Phase) -> Option<BadgeState> {
     }
 }
 
-/// A largura que o cabeçalho do centro ocupa à direita — os botões de modo e o de membros.
-/// O badge do canto **não pode** cobri-los: a skill de UI/UX chisa isso de "não empilhar
-/// elementos fixos descuidadamente", e foi exatamente a reclamação (o badge tapava 4
-/// botões). Se o cabeçalho ganhar outro botão, este número tem de crescer junto.
-const HEADER_TOOLS_W: f32 = 150.0;
+/// A largura que o cabeçalho do centro ocupa à direita — os botões de modo, o de membros e as
+/// ferramentas do palco (tela cheia e "mostrar ocultos"). O badge do canto **não pode** cobri-los:
+/// a skill de UI/UX chama isso de "não empilhar elementos fixos descuidadamente", e foi
+/// exatamente a reclamação (o badge tapava 4 botões). De fora para dentro: três modos (3×30 +
+/// espaçamento ≈ 106), 10 de respiro, tela cheia (30) e "mostrar ocultos" (≈ 70 quando há cards
+/// escondidos) — ≈ 232 com o padding. 250 deixa o pill inteiro à esquerda deles, sem encostar.
+/// Se o cabeçalho ganhar outro botão, este número tem de crescer junto.
+const HEADER_TOOLS_W: f32 = 250.0;
 
 impl App {
     // ------------------------------------------------------------ acessores (o Sobre usa)
@@ -647,9 +650,13 @@ impl App {
             return;
         }
         let _ = notes_len;
+        // O cartão é largo e fica centralizado: na largura mínima da janela o lado direito caía
+        // sobre os botões do cabeçalho (a mesma reclamação do pill). Deslocado meia largura dos
+        // botões para a esquerda, ele termina antes deles em qualquer largura.
+        let dx = if matches!(self.screen, crate::app::Screen::Main) { -HEADER_TOOLS_W / 2.0 } else { 0.0 };
         egui::Area::new(egui::Id::new("update_notice"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(dx, 8.0))
             .show(ctx, |ui| {
                 // The mirror of Discord's "update ready" pill: a quiet dark card, the
                 // sparkle, the version arrow and one action. No stripe, no glow.
@@ -1041,7 +1048,15 @@ fn check_thread(tx: Sender<Msg>) {
 fn install_thread(tx: Sender<Msg>, manifest: Manifest) {
     let result = (|| -> Result<(), String> {
         // Baixa para o temp, conferindo o hash na stream.
-        let dest = std::env::temp_dir().join(format!("KumaCord-{}-setup.exe", manifest.version));
+        // A versão vem do feed (texto remoto) e vira nome de arquivo: só o que não é caminho
+        // entra nele, para `..\` no feed não escrever fora do temp antes da conferência.
+        let safe: String = manifest
+            .version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let safe = if safe.is_empty() { "update".to_string() } else { safe };
+        let dest = std::env::temp_dir().join(format!("KumaCord-{safe}-setup.exe"));
         let mut rsp = http_get(&manifest.url, SETUP_TIMEOUT).map_err(|e| format!("o download não começou ({e})"))?;
         let total = rsp.content_length();
         let mut file = std::fs::File::create(&dest).map_err(|e| format!("não deu para criar o arquivo temporário ({e})"))?;

@@ -36,6 +36,9 @@ pub enum Kind {
     Png,
     Gif,
     WebP,
+    /// v1.9.1: opaque bytes (a sealed image). The hub stores them without decoding or cleaning;
+    /// only the members holding the hub key can open them.
+    Sealed,
 }
 
 impl Kind {
@@ -45,11 +48,12 @@ impl Kind {
             Kind::Png => "image/png",
             Kind::Gif => "image/gif",
             Kind::WebP => "image/webp",
+            Kind::Sealed => "application/octet-stream",
         }
     }
 
     pub fn from_mime(m: &str) -> Option<Kind> {
-        [Kind::Jpeg, Kind::Png, Kind::Gif, Kind::WebP].into_iter().find(|k| k.mime() == m)
+        [Kind::Jpeg, Kind::Png, Kind::Gif, Kind::WebP, Kind::Sealed].into_iter().find(|k| k.mime() == m)
     }
 
     pub fn ext(self) -> &'static str {
@@ -58,6 +62,7 @@ impl Kind {
             Kind::Png => "png",
             Kind::Gif => "gif",
             Kind::WebP => "webp",
+            Kind::Sealed => "bin",
         }
     }
 }
@@ -252,6 +257,8 @@ pub fn strip(kind: Kind, b: &[u8]) -> Option<(Vec<u8>, bool)> {
         Kind::Png => strip_png(b).map(|v| (v, false)),
         Kind::Gif => strip_gif(b).map(|(v, frames)| (v, frames > 1)),
         Kind::WebP => strip_webp(b),
+        // Never sniffed; sealed bytes are not a container the hub reads.
+        Kind::Sealed => None,
     }
 }
 

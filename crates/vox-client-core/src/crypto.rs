@@ -88,6 +88,20 @@ pub fn server_code(key: &[u8; 32]) -> String {
     format!("{SERVER_CODE_PREFIX}{}", URL_SAFE_NO_PAD.encode(key))
 }
 
+/// The fingerprint the hub advertises for a hub key (`E2eeStatus::key_id`): the first 8 bytes of
+/// its SHA-256 in big-endian order. It is not a secret and not a MAC — it only lets a client that
+/// opened a wrap check that the key inside is the one the hub says the server is on, so a member
+/// who holds the key cannot hand out a different one under the server's name. `0` is never
+/// produced (it means "unknown" on the wire).
+pub fn key_id(key: &[u8; 32]) -> u64 {
+    let digest = ring::digest::digest(&ring::digest::SHA256, key);
+    let mut id = u64::from_be_bytes(digest.as_ref()[..8].try_into().expect("8 bytes"));
+    if id == 0 {
+        id = 1;
+    }
+    id
+}
+
 /// Accepts the code as shown (with spaces or line breaks around it).
 pub fn parse_server_code(code: &str) -> Option<[u8; 32]> {
     let rest: String = code.chars().filter(|c| !c.is_whitespace()).collect();
@@ -194,6 +208,67 @@ pub fn dm_aad(dm: i64, author: i64) -> Vec<u8> {
     format!("kc1|dm|{dm}|{author}").into_bytes()
 }
 
+// ------------------------------------------------------------ attachments (v1.9.1)
+
+/// A fresh salt for one attachment (image and thumbnail share it). Not a secret.
+pub fn new_attachment_nonce() -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
+    SystemRandom::new().fill(&mut nonce).expect("OS randomness");
+    nonce
+}
+
+/// The nonce of an [`crate::Attachment`] as bytes (`nonce` is base64url text on the wire).
+pub fn parse_attachment_nonce(text: &str) -> Option<[u8; NONCE_LEN]> {
+    URL_SAFE_NO_PAD.decode(text.trim()).ok()?.try_into().ok()
+}
+
+pub fn attachment_nonce_code(nonce: &[u8; NONCE_LEN]) -> String {
+    URL_SAFE_NO_PAD.encode(nonce)
+}
+
+fn attachment_aad(part: &[u8]) -> Vec<u8> {
+    let mut aad = b"kc1|attachment|".to_vec();
+    aad.extend_from_slice(part);
+    aad
+}
+
+/// The key of one part of one attachment. The salt is the attachment's nonce and the info names
+/// the part, so the image key and the thumbnail key differ and another file's key never opens
+/// this one.
+fn attachment_key(hub_key: &[u8; 32], nonce: &[u8; NONCE_LEN], part: &[u8]) -> [u8; 32] {
+    let mut info = b"kumacord attachment v1|".to_vec();
+    info.extend_from_slice(part);
+    derive(hub_key, nonce, &info)
+}
+
+/// Seal a file (or its thumbnail) with the hub key under `nonce`. Format:
+/// `version(1) | ciphertext+tag`; the nonce and the part are the associated data.
+pub fn seal_attachment(hub_key: &[u8; 32], nonce: &[u8; NONCE_LEN], part: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let key = attachment_key(hub_key, nonce, part);
+    let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).expect("32-byte key");
+    let key = aead::LessSafeKey::new(unbound);
+    let mut body = plaintext.to_vec();
+    key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(*nonce), aead::Aad::from(attachment_aad(part)), &mut body)
+        .expect("seal");
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(VERSION);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Open a sealed file part. `None` for a wrong key, a tampered body or another part/file.
+pub fn open_attachment(hub_key: &[u8; 32], nonce: &[u8; NONCE_LEN], part: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() < 1 + TAG_LEN || body[0] != VERSION {
+        return None;
+    }
+    let key = attachment_key(hub_key, nonce, part);
+    let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).ok()?;
+    let key = aead::LessSafeKey::new(unbound);
+    let mut data = body[1..].to_vec();
+    let plain = key.open_in_place(aead::Nonce::assume_unique_for_key(*nonce), aead::Aad::from(attachment_aad(part)), &mut data).ok()?;
+    Some(plain.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,9 +326,45 @@ mod tests {
         assert_eq!(parse_server_code("kc1s.nao"), None);
     }
 
+    /// The fingerprint the hub advertises: deterministic, different for a different key, never the
+    /// `0` that means "unknown" on the wire.
     #[test]
-    fn an_announcement_round_trips_and_is_hidden() {
-        let id = Identity::generate();
+    fn the_key_fingerprint_is_stable_and_never_zero() {
+        let key = new_server_key();
+        assert_eq!(key_id(&key), key_id(&key));
+        assert_ne!(key_id(&key), 0);
+        assert_ne!(key_id(&key), key_id(&new_server_key()));
+    }
+
+    #[test]
+    fn a_sealed_image_and_its_thumbnail_round_trip() {
+        let key = new_server_key();
+        let nonce = new_attachment_nonce();
+        let main = seal_attachment(&key, &nonce, b"main", b"\x89PNG pretend");
+        let thumb = seal_attachment(&key, &nonce, b"thumb", b"small");
+        assert_ne!(main, b"\x89PNG pretend");
+        assert_eq!(open_attachment(&key, &nonce, b"main", &main).as_deref(), Some(&b"\x89PNG pretend"[..]));
+        assert_eq!(open_attachment(&key, &nonce, b"thumb", &thumb).as_deref(), Some(&b"small"[..]));
+        assert_eq!(parse_attachment_nonce(&attachment_nonce_code(&nonce)), Some(nonce));
+        assert_eq!(parse_attachment_nonce("curto"), None);
+    }
+
+    #[test]
+    fn a_sealed_image_does_not_open_with_another_key_part_file_or_body() {
+        let key = new_server_key();
+        let nonce = new_attachment_nonce();
+        let main = seal_attachment(&key, &nonce, b"main", b"foto");
+        assert_eq!(open_attachment(&new_server_key(), &nonce, b"main", &main), None, "another hub key");
+        assert_eq!(open_attachment(&key, &nonce, b"thumb", &main), None, "main as thumb");
+        assert_eq!(open_attachment(&key, &new_attachment_nonce(), b"main", &main), None, "another file");
+        let mut tampered = main.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(open_attachment(&key, &nonce, b"main", &tampered), None, "tampered");
+    }
+
+    #[test]
+    fn an_announcement_round_trips_and_is_hidden() {        let id = Identity::generate();
         let line = id.announcement();
         assert!(is_announcement(&line));
         assert!(!is_sealed(&line));

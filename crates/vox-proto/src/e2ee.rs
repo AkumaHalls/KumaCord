@@ -16,6 +16,8 @@
 //!   caller's own wrap (the owner/admin starts it; `409` if already on).
 //! - `PUT  /api/e2ee/share/{id}` ([`E2eeWrapped`]) -> wraps the hub key for another member. Only a
 //!   caller who already holds a wrap may hand one out.
+//! - `PUT  /api/e2ee/rotate` ([`E2eeWrapped`]) -> a new hub key generation (an administrator's
+//!   call): every wrap is dropped and the caller's own wrap starts the new one.
 //! - `GET  /api/e2ee/pending` -> [`E2eePending`] members with a public key but no wrap yet (the
 //!   caller wraps for them; `403` without [`crate::perm::ADMINISTRATOR`]).
 //! - `GET  /api/e2ee/keys` -> [`E2eeKeys`] every published public key (public data by definition:
@@ -35,6 +37,19 @@ pub struct E2eeStatus {
     pub enabled: bool,
     /// My identity has a wrap: this installation can read (and write) the sealed messages.
     pub has_share: bool,
+    /// Which key the hub is on: a random number drawn when encryption was turned on. A client
+    /// that holds a key from an older generation (the hub's database was reset and a new key
+    /// created) drops the stale copy and asks for the new wrap instead of sealing into the void.
+    /// `0` on a hub older than this field: nothing to compare, the local key is kept.
+    #[serde(default)]
+    pub epoch: u64,
+    /// The first 8 bytes of the SHA-256 of the hub key, as the member who created it reported it.
+    /// The hub stores it but cannot verify it (it never sees the key); a client that opens a wrap
+    /// checks that the key it got really is the one the hub advertises, so a member who holds the
+    /// key cannot hand a *different* key to somebody and pass it off as the server's. `0` on an
+    /// older hub or one whose key predates this field.
+    #[serde(default)]
+    pub key_id: u64,
 }
 
 /// `PUT /api/e2ee/me`: the public half of this installation's identity key.
@@ -59,10 +74,16 @@ pub struct E2eeShare {
     pub wrapped: String,
 }
 
-/// `PUT /api/e2ee/enable` and `PUT /api/e2ee/share/{id}`: one sealed copy of the hub key.
+/// `PUT /api/e2ee/enable`, `PUT /api/e2ee/share/{id}` and `PUT /api/e2ee/rotate`: one sealed copy
+/// of the hub key.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eeWrapped {
     pub wrapped: String,
+    /// The fingerprint of the key inside `wrapped` (see [`E2eeStatus::key_id`]). The hub compares
+    /// it with the one the creator registered, so a different key cannot be handed out under the
+    /// server's name; the recipient checks it again after opening the wrap.
+    #[serde(default)]
+    pub key_id: u64,
 }
 
 /// `GET /api/e2ee/pending`.

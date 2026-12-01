@@ -32,9 +32,9 @@ fn header_title(ui: &mut egui::Ui, icon: &str, name: &str) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(name).font(theme::semibold(16.0)).color(theme::GIZ())).truncate().selectable(false))
 }
 
-/// The small end-to-end lock of a header: green when this installation holds the key, red when
-/// the conversation is sealed but the key is missing. `None` draws nothing. A click opens
-/// Configurações → Criptografia.
+/// The small end-to-end lock of a header: green and pulsing while this installation holds the key,
+/// still and red when the conversation is sealed but the key is missing. `None` draws nothing. A
+/// click opens Configurações → Criptografia.
 fn e2ee_lock(ui: &mut egui::Ui, sealed: bool, key: bool, dm: bool) -> bool {
     if !sealed {
         return false;
@@ -46,13 +46,11 @@ fn e2ee_lock(ui: &mut egui::Ui, sealed: bool, key: bool, dm: bool) -> bool {
             "As mensagens e a voz deste canal são criptografadas de ponta a ponta: o servidor não lê."
         })
     } else if dm {
-        (theme::AO_VIVO, "A outra pessoa ainda não abriu esta versão: esta conversa vai em texto puro.")
+        (theme::AO_VIVO, "A chave pública desta pessoa ainda não chegou neste computador: a mensagem fica retida até ela chegar (o app busca sozinho a cada 15 segundos). Se ela usa uma versão antiga, peça para atualizar.")
     } else {
-        (theme::AO_VIVO, "Criptografia ligada, mas a chave não está neste computador.")
+        (theme::AO_VIVO, "Criptografia ligada, mas a chave não está neste computador: a mensagem fica retida até ela chegar.")
     };
-    ui.add(egui::Label::new(RichText::new(ph::LOCK_SIMPLE).font(theme::body(14.0)).color(color)).sense(egui::Sense::click()))
-        .on_hover_text(format!("{hover}\nClique para abrir Configurações → Criptografia."))
-        .clicked()
+    ui_kit::pulse_lock(ui, color, key, &format!("{hover}\nClique para abrir Configurações → Criptografia.")).clicked()
 }
 
 impl App {
@@ -352,12 +350,7 @@ impl App {
                         ui.label(RichText::new(meta).font(theme::body(13.0)).color(theme::NEVOA()));
                     }
                     let dm = self.in_dm_call();
-                    let (sealed, key) = if dm {
-                        let known = self.dms.voice_dm.and_then(|d| self.dms.conv(d)).is_some_and(|c| self.e2ee.peers.contains(&c.peer.id));
-                        (self.e2ee.dms, known)
-                    } else {
-                        (self.e2ee.enabled, self.e2ee.has_key)
-                    };
+                    let (sealed, key) = self.voice_e2ee();
                     if e2ee_lock(ui, sealed, key, dm) {
                         self.open_settings_at(crate::app::settings_ui::SettingsPage::Encryption);
                     }

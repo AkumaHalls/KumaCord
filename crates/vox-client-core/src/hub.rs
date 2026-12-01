@@ -24,7 +24,7 @@ mod dms;
 mod invites;
 mod profile;
 mod sounds;
-pub use attachments::{AttachmentsReply, MAX_ATTACHMENT_DOWNLOAD_BYTES};
+pub use attachments::{AttachmentsReply, SealedUpload, MAX_ATTACHMENT_DOWNLOAD_BYTES};
 pub use dms::DmsReply;
 pub use profile::ProfileReply;
 pub use sounds::{HttpStatusError, SoundsReply, MAX_SOUND_DOWNLOAD_BYTES};
@@ -219,13 +219,21 @@ impl HubClient {
     }
 
     /// `PUT /api/e2ee/enable`
-    pub async fn e2ee_enable(&self, wrapped: &str) -> Result<Option<E2eeStatus>> {
-        self.put_opt("e2ee enable", "api/e2ee/enable", &E2eeWrapped { wrapped: wrapped.to_string() }).await
+    pub async fn e2ee_enable(&self, wrapped: &str, key_id: u64) -> Result<Option<E2eeStatus>> {
+        let body = E2eeWrapped { wrapped: wrapped.to_string(), key_id };
+        self.put_opt("e2ee enable", "api/e2ee/enable", &body).await
+    }
+
+    /// `PUT /api/e2ee/rotate`: a new key generation (drops every wrap; the caller's starts it).
+    pub async fn e2ee_rotate(&self, wrapped: &str, key_id: u64) -> Result<Option<E2eeStatus>> {
+        let body = E2eeWrapped { wrapped: wrapped.to_string(), key_id };
+        self.put_opt("e2ee rotate", "api/e2ee/rotate", &body).await
     }
 
     /// `PUT /api/e2ee/share/{id}`
-    pub async fn e2ee_put_share(&self, user: UserId, wrapped: &str) -> Result<Option<E2eeStatus>> {
-        self.put_opt("e2ee share", &format!("api/e2ee/share/{}", user.0), &E2eeWrapped { wrapped: wrapped.to_string() }).await
+    pub async fn e2ee_put_share(&self, user: UserId, wrapped: &str, key_id: u64) -> Result<Option<E2eeStatus>> {
+        let body = E2eeWrapped { wrapped: wrapped.to_string(), key_id };
+        self.put_opt("e2ee share", &format!("api/e2ee/share/{}", user.0), &body).await
     }
 
     /// `GET /api/e2ee/pending` (`None` without permission or on an older hub).
@@ -622,23 +630,38 @@ impl HubClient {
         Self::parse("voice join", resp).await
     }
 
-    /// `ws(s)://host/ws?token=...`
+    /// `ws(s)://host/ws` — no query string. The session token goes in the opening handshake's
+    /// `Authorization` header (see [`HubClient::ws_request`]), so it never lands in a URL, a
+    /// proxy access log or a `Referer`.
     pub fn ws_url(&self) -> Result<Url> {
-        let token = self.token().ok_or_else(|| anyhow!("not logged in"))?;
+        self.token().ok_or_else(|| anyhow!("not logged in"))?;
         let mut url = self.url("ws")?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme).map_err(|_| anyhow!("cannot convert hub url to websocket url"))?;
-        url.query_pairs_mut().clear().append_pair("token", &token);
+        url.set_query(None);
         Ok(url)
+    }
+
+    /// The WebSocket opening handshake: [`HubClient::ws_url`] plus
+    /// `Authorization: Bearer <session token>`.
+    pub fn ws_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+        let token = self.token().ok_or_else(|| anyhow!("not logged in"))?;
+        let mut req = self.ws_url()?.as_str().into_client_request()?;
+        let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow!("session token has characters a header cannot carry"))?;
+        req.headers_mut().insert(header::AUTHORIZATION, bearer);
+        Ok(req)
     }
 
     /// Start the event WebSocket (reconnects with exponential backoff until the returned
     /// receiver or sender is dropped).
     pub fn connect_events(&self) -> Result<(HubSender, mpsc::Receiver<HubEvent>)> {
-        let url = self.ws_url()?;
+        let req = self.ws_request()?;
         let (out_tx, out_rx) = mpsc::channel::<ClientEvent>(64);
         let (ev_tx, ev_rx) = mpsc::channel::<HubEvent>(256);
-        tokio::spawn(ws_loop(url, out_rx, ev_tx));
+        tokio::spawn(ws_loop(req, out_rx, ev_tx));
         Ok((HubSender { tx: out_tx }, ev_rx))
     }
 }
@@ -706,16 +729,22 @@ impl Backoff {
 const PING_EVERY: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 
-async fn ws_loop(url: Url, mut out_rx: mpsc::Receiver<ClientEvent>, ev_tx: mpsc::Sender<HubEvent>) {
+async fn ws_loop(
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+    mut out_rx: mpsc::Receiver<ClientEvent>,
+    ev_tx: mpsc::Sender<HubEvent>,
+) {
     let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
     let safe_url = {
-        let mut u = url.clone();
-        u.set_query(None);
-        u.to_string()
+        let mut u = req.uri().to_string();
+        if let Some(i) = u.find('?') {
+            u.truncate(i);
+        }
+        u
     };
     loop {
         let attempt = tokio::select! {
-            r = tokio_tungstenite::connect_async(url.as_str()) => r,
+            r = tokio_tungstenite::connect_async(req.clone()) => r,
             _ = ev_tx.closed() => return,
         };
         match attempt {
@@ -852,14 +881,18 @@ mod tests {
     }
 
     #[test]
-    fn ws_url_carries_token_and_scheme() {
+    fn the_websocket_token_travels_in_the_header_not_the_url() {
         let c = HubClient::new("http://127.0.0.1:7890").unwrap();
         assert!(c.ws_url().is_err());
         c.set_token(Some("abc def".into()));
-        assert_eq!(c.ws_url().unwrap().as_str(), "ws://127.0.0.1:7890/ws?token=abc+def");
+        assert_eq!(c.ws_url().unwrap().as_str(), "ws://127.0.0.1:7890/ws");
+        let req = c.ws_request().unwrap();
+        assert_eq!(req.uri().to_string(), "ws://127.0.0.1:7890/ws", "no token in the URL");
+        assert_eq!(req.headers()["authorization"], "Bearer abc def");
         let c = HubClient::new("https://hub.example/base").unwrap();
         c.set_token(Some("t".into()));
-        assert_eq!(c.ws_url().unwrap().as_str(), "wss://hub.example/base/ws?token=t");
+        assert_eq!(c.ws_url().unwrap().as_str(), "wss://hub.example/base/ws");
+        assert_eq!(c.ws_request().unwrap().headers()["authorization"], "Bearer t");
     }
 
     /// A one-connection-per-request HTTP server that answers every request with `raw`.

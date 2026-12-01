@@ -15,6 +15,15 @@ services:
       - "7880:7880"       # LiveKit: sinalização
       - "7881:7881"       # LiveKit: mídia via TCP (fallback)
       - "7882:7882/udp"   # LiveKit: mídia via UDP (o caminho bom)
+    # TLS: estas portas falam HTTP/ws:// puro. Para uso fora de uma rede confiável,
+    # ponha o hub e o LiveKit atrás de um proxy TLS (Caddy, Traefik, nginx):
+    #   - hub:     wss://seu-nome/  ->  127.0.0.1:7890
+    #   - LiveKit: wss://livekit.seu-nome/  ->  127.0.0.1:7880
+    # e grave o endereço público em data/config.toml:
+    #   [livekit]
+    #   public_signal = "wss://livekit.seu-nome"
+    # Sem isso, o token de entrada da chamada viaja sem cifra (o áudio em si vai
+    # selado de ponta a ponta pelo app, mas quem ouvir a rede pode entrar na sala).
     volumes:
       - ./data:/data
     # environment:

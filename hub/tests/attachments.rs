@@ -279,6 +279,41 @@ async fn uploads_are_checked_cleaned_and_thumbnailed() {
 }
 
 #[tokio::test]
+async fn a_sealed_image_is_stored_opaque_and_comes_back_exactly_as_it_arrived() {
+    let env = setup().await;
+    let ana = env.who("Ana").await;
+    let bia = env.who("Bia").await;
+    // The hub must not look inside: any bytes over the minimum (version + tag) pass, and the
+    // nonce/key generation travel with the message.
+    let main: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    let thumb: Vec<u8> = (0..333u32).map(|i| (i % 199) as u8).collect();
+    let mut body = main.clone();
+    body.extend_from_slice(&thumb);
+    let q = format!("/api/attachments?sealed=true&nonce=AAAAAAAAAAAAAAAA&key_id=42&w=1920&h=1080&thumb_len={}&thumb_w=400&thumb_h=225", thumb.len());
+    let r = env.http.post(env.url(&q)).bearer_auth(&ana.token).body(body).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let a: Attachment = r.json().await.unwrap();
+    assert!(a.sealed);
+    assert_eq!((a.nonce.as_str(), a.key_id, a.mime.as_str()), ("AAAAAAAAAAAAAAAA", 42, "application/octet-stream"));
+    assert_eq!((a.width, a.height, a.thumb_w, a.thumb_h, a.mime.as_str()), (1920, 1080, 400, 225, "application/octet-stream"));
+    assert_eq!(a.size, main.len() as u64);
+    // A member who may see the channel gets the ciphertext, byte for byte (and cannot open it
+    // without the key — the hub only stores it).
+    let ch = env.geral(&ana).await;
+    assert_eq!(env.say(&ana, ch, "", &[a.id]).await.status(), StatusCode::OK);
+    let r = env.get(&bia, &format!("/api/attachments/{}", a.id)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), main.as_slice());
+    let r = env.get(&ana, &format!("/api/attachments/{}/thumb", a.id)).await;
+    assert_eq!(r.bytes().await.unwrap().as_ref(), thumb.as_slice());
+    // Without a valid salt or generation, the metadata is refused.
+    for bad in ["nonce=curto&key_id=42", "nonce=AAAAAAAAAAAAAAAA&key_id=0", "nonce=AAAAAAAAAAAAAAAA&key_id=42&w=0&h=10"] {
+        let r = env.http.post(env.url(&format!("/api/attachments?sealed=true&thumb_len=0&{bad}"))).bearer_auth(&ana.token).body(vec![1u8; 64]).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn channel_messages_carry_images_for_everybody_and_old_apps_see_a_marker() {
     let env = setup().await;
     let (ana, bia) = (env.who("Ana").await, env.who("Bia").await);

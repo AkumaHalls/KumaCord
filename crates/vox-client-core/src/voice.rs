@@ -236,22 +236,49 @@ async fn join_failed(step: JoinStep, started: Instant, source: anyhow::Error, ur
         step = %step,
         elapsed_ms = elapsed.as_millis() as u64,
         ice_tcp_port_probe = %tcp_probe,
-        error = %format!("{source:#}"),
+        error = %redact_host(&format!("{source:#}"), url),
         "voice join: FAILED"
     );
     anyhow::Error::new(JoinError { step, elapsed, source })
 }
 
 /// TCP connect to the host of `url` at its port plus `port_offset`; returns the time it took.
+/// The messages carry the port, never the address (the app never shows the machine's IP).
 async fn probe_tcp(url: &str, port_offset: u16, limit: Duration) -> Result<u64> {
-    let u = Url::parse(url).with_context(|| format!("invalid LiveKit url {url:?}"))?;
-    let host = u.host_str().ok_or_else(|| anyhow!("LiveKit url {url:?} has no host"))?.trim_matches(|c| c == '[' || c == ']').to_string();
-    let port = u.port_or_known_default().ok_or_else(|| anyhow!("LiveKit url {url:?} has no port"))?.saturating_add(port_offset);
+    let u = Url::parse(url).context("invalid LiveKit url")?;
+    let host = u.host_str().ok_or_else(|| anyhow!("LiveKit url has no host"))?.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = u.port_or_known_default().ok_or_else(|| anyhow!("LiveKit url has no port"))?.saturating_add(port_offset);
     let started = Instant::now();
     match tokio::time::timeout(limit, tokio::net::TcpStream::connect((host.as_str(), port))).await {
         Ok(Ok(_)) => Ok(started.elapsed().as_millis() as u64),
-        Ok(Err(e)) => Err(anyhow!("tcp connect to {host}:{port} failed: {e}")),
-        Err(_) => Err(anyhow!("tcp connect to {host}:{port} timed out after {} s", limit.as_secs())),
+        Ok(Err(e)) => Err(anyhow!("tcp connect to port {port} failed: {e}")),
+        Err(_) => Err(anyhow!("tcp connect to port {port} timed out after {} s", limit.as_secs())),
+    }
+}
+
+/// A LiveKit URL as it may appear in a log or in an error chain: a host name stays, a bare IP is
+/// replaced by a label (the UI already hides it this way). `redact_host` does the same for text
+/// that came from the SDK and may still carry the raw address.
+fn log_url(url: &str) -> String {
+    let Ok(u) = Url::parse(url) else { return "servidor".into() };
+    let label = match u.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => "este computador",
+        Some(url::Host::Ipv4(ip)) if ip.is_private() || ip.is_link_local() => "rede local",
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => "servidor",
+        _ => return url.to_string(),
+    };
+    match u.port() {
+        Some(p) => format!("{}://{label}:{p}", u.scheme()),
+        None => format!("{}://{label}", u.scheme()),
+    }
+}
+
+fn redact_host(text: &str, url: &str) -> String {
+    let Ok(u) = Url::parse(url) else { return text.to_string() };
+    match u.host() {
+        Some(url::Host::Ipv4(ip)) => text.replace(&ip.to_string(), "servidor"),
+        Some(url::Host::Ipv6(ip)) => text.replace(&ip.to_string(), "servidor"),
+        _ => text.to_string(),
     }
 }
 
@@ -516,7 +543,7 @@ impl VoiceSession {
     /// Every step is logged with its timing, and a failure logs the full error chain.
     pub async fn connect(url: &str, token: &str, cfg: VoiceConfig) -> Result<(VoiceSession, mpsc::UnboundedReceiver<VoiceEvent>)> {
         let t0 = Instant::now();
-        info!(url, mic = cfg.mic, playback = cfg.playback, "voice join: start");
+        info!(url = %log_url(url), mic = cfg.mic, playback = cfg.playback, "voice join: start");
 
         // ---- step 1: can we even reach the signal port?
         let signal_ms = match probe_tcp(url, 0, SIGNAL_PROBE_TIMEOUT).await {
@@ -551,7 +578,7 @@ impl VoiceSession {
             Ok(Ok(Ok(c))) => c,
             Ok(Ok(Err(e))) => {
                 let step = if e.to_string().contains("signal failure") { JoinStep::Signal } else { JoinStep::Media };
-                let e = anyhow::Error::new(e).context(format!("connect to LiveKit at {url}"));
+                let e = anyhow::Error::new(e).context(format!("connect to LiveKit at {}", log_url(url)));
                 return Err(join_failed(step, t0, e, url).await);
             }
             Ok(Err(e)) => return Err(join_failed(JoinStep::Media, t0, anyhow!("connect task failed: {e}"), url).await),
@@ -565,7 +592,7 @@ impl VoiceSession {
         let room_ms = t0.elapsed().as_millis() as u64;
         let identity = room.local_participant().identity().0.clone();
         let room_name = room.name();
-        info!(room = %room_name, identity = %identity, url, signal_ms, room_ms, "voice join: room connected");
+        info!(room = %room_name, identity = %identity, url = %log_url(url), signal_ms, room_ms, "voice join: room connected");
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (viewer_tx, viewer_rx) = mpsc::unbounded_channel();
@@ -2615,6 +2642,17 @@ mod tests {
 
     fn facts(items: &[(TrackSource, &str, bool)]) -> Vec<PubFacts> {
         items.iter().map(|(s, n, m)| (*s, n.to_string(), *m)).collect()
+    }
+
+    /// The voice stack may name a host in a log, never its address.
+    #[test]
+    fn a_voice_log_never_carries_the_server_address() {
+        assert_eq!(log_url("wss://203.0.113.7:7880"), "wss://servidor:7880");
+        assert_eq!(log_url("ws://192.168.0.10:7880"), "ws://rede local:7880");
+        assert_eq!(log_url("ws://127.0.0.1:7880"), "ws://este computador:7880");
+        assert_eq!(log_url("wss://kumacord.akuma-labs.duckdns.org:7880"), "wss://kumacord.akuma-labs.duckdns.org:7880");
+        assert!(!redact_host("failed at 203.0.113.7: timeout", "wss://203.0.113.7:7880").contains("203.0.113.7"));
+        assert!(redact_host("failed at 203.0.113.7: timeout", "wss://203.0.113.7:7880").contains("servidor"));
     }
 
     #[test]

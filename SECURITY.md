@@ -9,17 +9,25 @@ Para **grupos e comunidades que confiam entre si**. Nesta distribuição o servi
 client); não há campo de endereço nem hospedagem pelo app. Os limites de confiança abaixo
 continham valendo.
 
-## A conexão ainda não é criptografada
+## Transporte e criptografia
 
-- Entre o app e o servidor **não há HTTPS/TLS**. Senhas, códigos de convite, logins lembrados e
-  mensagens passam pela rede sem criptografia. Alguém na mesma rede (Wi-Fi de café, faculdade,
-  um roteador invadido) poderia ler esse tráfego. O áudio e o vídeo das chamadas vão
-  criptografados; o resto, não.
-- **Use uma senha de servidor forte e exclusiva**, e uma senha pessoal que você não usa em
-  nenhum outro lugar.
-- **Uma VPN (Tailscale ou ZeroTier) é a forma mais segura de conectar**: só quem está na sua
-  VPN alcança a VPS, e o tráfego vai criptografado por ela. Se a comunidade conecta direto pelo
-  IP público, aceite o risco acima e ao menos proteja nomes de Admin/Dono com senha pessoal.
+- **TLS na frente do hub e do LiveKit.** O app fala `https://`/`wss://` com o servidor oficial, e as
+  portas do `docker-compose.yml` ficam atrás de um proxy TLS (Caddy, Traefik, nginx). Se você
+  hospeda por conta própria, configure `public_host` com um nome (não um IP) e
+  `[livekit] public_signal = "wss://..."`; sem isso, o token de entrada da chamada viaja sem cifra
+  — o hub avisa no log. Áudio e vídeo das chamadas vão em SRTP/DTLS por cima.
+- **Mensagens, voz e anexos são selados de ponta a ponta.** O servidor guarda texto cifrado e
+  distribui a chave do servidor em pacotes selados para a chave pública de cada membro (AES-GCM). O
+  hub não tem a chave: nem Admin nem Dono leem o conteúdo pelo banco. O cadeado no cabeçalho da
+  conversa mostra quando aquele par está selado; sem a chave do par, a conversa privada e a chamada
+  ficam bloqueadas, não caem para texto claro. Fotos e arquivos sobem já cifrados
+  (ChaCha20-Poly1305 com chave derivada por HKDF da chave do servidor; nonce aleatório por arquivo)
+  — o hub armazena bytes opacos, não decodifica a imagem e não gera miniatura.
+- **Nada de IP na interface nem nos logs.** O app e o hub passam tudo o que escrevem por um filtro
+  que apaga IPv4/IPv6; endereços aparecem como `servidor`, `rede local` ou `este computador`.
+- **Use uma senha pessoal que você não usa em nenhum outro lugar**, e uma senha de servidor forte
+  se o servidor for fechado. **Uma VPN (Tailscale ou ZeroTier) continua sendo a camada extra mais
+  simples** para o painel administrativo.
 - Na VPS, abra **só** as portas do KumaCord no firewall/security group do provedor
   (TCP 7890, 7880 e 7881, UDP 7882) — não exponha a máquina inteira.
 - Servidor Windows nativo (sem Docker): permita o `kumacord-server.exe` e o `livekit-server.exe`
@@ -54,9 +62,10 @@ continham valendo.
   deste computador ficam criptografados para o seu usuário do Windows, em
   `%APPDATA%\AkumaLabs\` (no macOS, no Keychain, serviço `AkumaLabs`). Os logs ficam em
   `%LOCALAPPDATA%\AkumaLabs\logs`.
-- **Quem hospeda guarda os dados.** Mensagens, inclusive as diretas, e imagens ficam no banco de
-  dados da VPS. O app não deixa ninguém (nem Admin, nem Dono) ler as mensagens diretas dos
-  outros, mas quem tem acesso ao arquivo do banco consegue.
+- **Quem hospeda guarda os dados.** O banco da VPS guarda as mensagens **cifradas** (o texto claro
+  existe só nos computadores dos membros, durante a sessão) e as imagens e arquivos **também
+  cifrados** (o hub armazena bytes opacos). O app não deixa ninguém (nem Admin, nem Dono) ler as
+  conversas privadas dos outros; quem tem o arquivo do banco vê texto e anexos cifrados.
 
 ## Canais privados
 

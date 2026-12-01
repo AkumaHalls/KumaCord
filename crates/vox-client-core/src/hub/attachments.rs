@@ -22,6 +22,22 @@ pub enum AttachmentsReply {
     Failed(String),
 }
 
+/// The metadata of a sealed upload (v1.9.1): what the hub needs to store opaque bytes and to hand
+/// them back with the message. The hub never sees the picture or the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedUpload {
+    /// The attachment's salt (base64url, 12 bytes), shared by image and thumbnail.
+    pub nonce: String,
+    /// Fingerprint of the hub key generation the file was sealed with.
+    pub key_id: u64,
+    /// What the sender says the picture measures (layout only).
+    pub width: u32,
+    pub height: u32,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub animated: bool,
+}
+
 async fn checked(what: &str, resp: reqwest::Response) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
@@ -52,9 +68,9 @@ impl HubClient {
         }
     }
 
-    /// `POST /api/attachments?thumb_len=`: a compressed picture and its thumbnail. The answer is a
-    /// pending attachment: put it on a message within the hour.
-    pub async fn upload_attachment(&self, image: &[u8], thumb: Option<&[u8]>) -> Result<Attachment> {
+    /// `POST /api/attachments?thumb_len=` (+ the sealed metadata): a compressed picture and its
+    /// thumbnail. The answer is a pending attachment: put it on a message within the hour.
+    pub async fn upload_attachment(&self, image: &[u8], thumb: Option<&[u8]>, sealed: Option<&SealedUpload>) -> Result<Attachment> {
         let n = thumb.map_or(0, <[u8]>::len);
         let mut body = Vec::with_capacity(image.len() + n);
         body.extend_from_slice(image);
@@ -62,7 +78,22 @@ impl HubClient {
             body.extend_from_slice(t);
         }
         let mut url = self.url("api/attachments")?;
-        url.query_pairs_mut().append_pair("thumb_len", &n.to_string());
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("thumb_len", &n.to_string());
+            if let Some(s) = sealed {
+                q.append_pair("sealed", "true");
+                q.append_pair("nonce", &s.nonce);
+                q.append_pair("key_id", &s.key_id.to_string());
+                q.append_pair("w", &s.width.to_string());
+                q.append_pair("h", &s.height.to_string());
+                q.append_pair("thumb_w", &s.thumb_w.to_string());
+                q.append_pair("thumb_h", &s.thumb_h.to_string());
+                if s.animated {
+                    q.append_pair("animated", "true");
+                }
+            }
+        }
         let resp = self.auth(self.http.post(url))?.timeout(Duration::from_secs(180)).body(body).send().await.context("image upload request")?;
         checked("image upload", resp).await?.json::<Attachment>().await.context("image upload: invalid response body")
     }

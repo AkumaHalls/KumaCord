@@ -66,6 +66,8 @@ pub struct Shared {
     pub shutdown: watch::Receiver<bool>,
     /// Login brakes (item 12).
     pub throttle: Throttle,
+    /// Key directory brakes: a member's background round is a handful of calls a minute.
+    pub e2ee_gate: crate::e2ee::Gate,
     /// LiveKit's server API (item 12: moderation enforced in the SFU).
     pub livekit: LiveKitAdmin,
     /// Profile pictures: rate limit and decode slots.
@@ -192,6 +194,7 @@ impl Shared {
             previews,
             shutdown,
             throttle: Throttle::default(),
+            e2ee_gate: Default::default(),
             livekit,
             avatars: Default::default(),
             banners: Default::default(),

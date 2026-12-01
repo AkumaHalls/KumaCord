@@ -119,8 +119,29 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: DmCmd) -> DmEv 
             if let Some(peer) = e2ee.dm_peer(dm) {
                 learn_key(hub, e2ee, peer).await;
             }
+            // v1.9.1: on a hub with the key directory (v1.9+), a direct message is sealed end to
+            // end. When the pair's key is not here yet the line must NOT leave in clear (that was
+            // a silent downgrade: a hub withholding one public key could read every DM). The key
+            // arrives by itself - `learn_key` above already asked, and the 15 s round retries. An
+            // old hub has no directory and nothing to seal with, so plain text stays for it.
             let sealed = match e2ee.dm_peer(dm) {
-                Some(peer) if e2ee.can_seal_dm(peer) => e2ee.seal_dm(dm, peer, &content).unwrap_or_else(|_| content.clone()),
+                Some(peer) if e2ee.can_seal_dm(peer) => match e2ee.seal_dm(dm, peer, &content) {
+                    Ok(sealed) => sealed,
+                    Err(_) => {
+                        return DmEv::Sent {
+                            dm,
+                            content,
+                            result: Err("Com a criptografia ligada, a mensagem fica grande demais para uma linha. Divida em duas.".into()),
+                        }
+                    }
+                },
+                _ if e2ee.is_supported() => {
+                    return DmEv::Sent {
+                        dm,
+                        content,
+                        result: Err("A chave da outra pessoa ainda nao chegou neste computador. O app busca sozinho a cada 15 segundos; se ela usa uma versao antiga, peca para atualizar o app dela.".into()),
+                    }
+                }
                 _ => content.clone(),
             };
             let req = vox_proto::DmSendRequest { content: sealed, attachments: Vec::new(), reply_to };

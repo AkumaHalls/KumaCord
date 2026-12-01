@@ -457,7 +457,7 @@ impl App {
                 self.refresh_servers();
                 self.host_open(h);
             }
-            Err(e) => self.host.error = Some(format!("{e:#}")),
+            Err(e) => self.host.error = Some(vox_log::scrub_ips(&format!("{e:#}"))),
         }
     }
 
@@ -547,7 +547,7 @@ impl App {
                     }
                 }
                 Phase::Failed(e) => {
-                    self.host.error = Some(format!("O servidor não ligou: {e}"));
+                    self.host.error = Some(vox_log::scrub_ips(&format!("O servidor não ligou: {e}")));
                     self.host.runner = None;
                     self.host.hosted = None;
                     self.host.panel_open = false;
@@ -1103,7 +1103,7 @@ fn prepare_voice_server(bin_dir: &std::path::Path, progress: &(dyn Fn(u64, Optio
         return Ok(Some(exe));
     }
     if let Some(src) = env("VOX_LIVEKIT_SOURCE").map(PathBuf::from) {
-        return livekit_fetch::install_from(bin_dir, &src, &livekit_fetch::PINNED).map(Some).map_err(|e| format!("{e:#}"));
+        return livekit_fetch::install_from(bin_dir, &src, &livekit_fetch::PINNED).map(Some).map_err(|e| vox_log::scrub_ips(&format!("{e:#}")));
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(livekit_fetch::download(bin_dir, progress)).map(Some).map_err(|e| {

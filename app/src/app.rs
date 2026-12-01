@@ -493,6 +493,8 @@ pub struct App {
     pub e2ee_import: String,
     /// v1.9: the "remover a chave deste computador" confirmation is up.
     pub e2ee_confirm_forget: bool,
+    /// v1.9.2: the "trocar a chave do servidor" confirmation is up.
+    pub e2ee_confirm_rotate: bool,
     /// "Criar / abrir servidor": the server I host in this app, and the invite tools (`host.rs`).
     pub host: crate::host::HostUi,
     /// "Seus servidores salvos" on the home screen (`servers.rs`, v0.9.1).
@@ -653,6 +655,7 @@ impl App {
             e2ee_code: None,
             e2ee_import: String::new(),
             e2ee_confirm_forget: false,
+        e2ee_confirm_rotate: false,
             servers,
             session_url: String::new(),
             session_server_id: None,
@@ -820,7 +823,7 @@ impl App {
         let guard = self.saved_guard(&typed, &user, token_at.as_ref().map(|(u, _)| u.as_str()), manual);
         let device_token = token_at.map(|(_, t)| t);
         self.servers_login_started(device_token.is_some(), None);
-        tracing::info!(url = %url, user = %user, personal = personal.is_some(), device_token = device_token.is_some(), saved_password = guard.password.is_some(), manual, addresses = urls.len().max(1), "connecting");
+        tracing::info!(server = %crate::brand::show_address(&url, false), user = %user, personal = personal.is_some(), device_token = device_token.is_some(), saved_password = guard.password.is_some(), manual, addresses = urls.len().max(1), "connecting");
         self.backend.send(Cmd::Connect {
             url,
             user,

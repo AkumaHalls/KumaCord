@@ -19,6 +19,9 @@
 //!   [`ATTACHMENT_MAX_ANIMATED_BYTES`]), `429` [`ERR_ATTACHMENT_DAILY`] (the per-person daily
 //!   allowance) or too many pending, `507` [`ERR_ATTACHMENT_STORAGE_FULL`] (the server's total
 //!   storage cap).
+//!   v1.9.1: `?sealed=true&nonce=<b64>&key_id=<n>&w=&h=&thumb_w=&thumb_h=` uploads end-to-end
+//!   ciphertext (see [`Attachment::sealed`]). The hub only checks the declared sizes and shape —
+//!   it does not sniff, decode or thumbnail the bytes — and stores them opaquely.
 //! - `GET  /api/attachments/{id}` and `GET /api/attachments/{id}/thumb`: the stored file (`ETag`
 //!   = its hash, `Cache-Control: private, max-age=31536000, immutable`). Who may fetch: anybody
 //!   logged in for a channel message's image; **only the two participants** for a DM's image
@@ -86,6 +89,19 @@ pub struct Attachment {
     /// Short hash of the stored file (a cache key; the same file always has the same one).
     #[serde(default)]
     pub hash: String,
+    /// v1.9.1: the file is sealed end to end. The bytes the hub stores are ciphertext; `nonce` and
+    /// `key_id` say how to open it with the hub key (`vox_client_core::crypto::open_attachment`).
+    /// A hub older than this field never sends it, and its images are plain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
+    /// The random 12-byte salt of this file (base64url, 16 characters), shared by the image and
+    /// its thumbnail. Not a secret: it only separates one file's key from another's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
+    /// Fingerprint of the hub key generation the file was sealed with (`crypto::key_id`). `0` on
+    /// a file that is not sealed.
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    pub key_id: u64,
 }
 
 /// `GET /api/attachments/limits`: what this hub accepts, and how much of my daily allowance is
@@ -171,7 +187,7 @@ mod tests {
     use crate::{ChannelId, Message, MessageId, ServerEvent, User, UserId};
 
     fn att(id: i64) -> Attachment {
-        Attachment { id: AttachmentId(id), mime: "image/webp".into(), width: 1920, height: 1080, size: 312_000, thumb_w: 400, thumb_h: 225, animated: false, hash: "ab12".into() }
+        Attachment { id: AttachmentId(id), mime: "image/webp".into(), width: 1920, height: 1080, size: 312_000, thumb_w: 400, thumb_h: 225, animated: false, hash: "ab12".into(), sealed: false, nonce: String::new(), key_id: 0 }
     }
 
     #[test]
@@ -229,6 +245,7 @@ mod tests {
         assert_eq!(m.caption(), "[imagem]", "without attachments the text is shown as it is");
         let a: Attachment = serde_json::from_str(r#"{"id":1,"mime":"image/jpeg","width":10,"height":20,"size":30}"#).unwrap();
         assert_eq!((a.thumb_w, a.animated, a.hash.as_str()), (0, false, ""));
+        assert_eq!((a.sealed, a.nonce.as_str(), a.key_id), (false, "", 0));
     }
 
     #[test]
@@ -240,6 +257,12 @@ mod tests {
         );
         let gif = Attachment { animated: true, ..att(6) };
         assert!(serde_json::to_string(&gif).unwrap().contains("\"animated\":true"));
+        // A sealed image carries its nonce and key generation; an open one stays byte-identical
+        // to the old shape.
+        let sealed = Attachment { sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 7, ..att(9) };
+        let json = serde_json::to_string(&sealed).unwrap();
+        assert!(json.contains(r#""sealed":true"#) && json.contains(r#""nonce":"AAAAAAAAAAAAAAAA""#) && json.contains(r#""key_id":7"#));
+        assert_eq!(serde_json::from_str::<Attachment>(&json).unwrap(), sealed);
         assert_eq!(serde_json::to_string(&SendMessageRequest { content: "oi".into(), ..Default::default() }).unwrap(), r#"{"content":"oi"}"#);
         assert_eq!(serde_json::to_string(&SendMessageRequest { content: String::new(), attachments: vec![AttachmentId(1), AttachmentId(2)], ..Default::default() }).unwrap(), r#"{"content":"","attachments":[1,2]}"#);
         let req: crate::DmSendRequest = serde_json::from_str(r#"{"content":"oi"}"#).unwrap();

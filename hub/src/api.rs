@@ -61,6 +61,7 @@ pub fn router(state: AppState) -> Router {
 .route("/api/e2ee/share", get(e2ee::my_share).delete(e2ee::forget_my_share))
 .route("/api/e2ee/share/{id}", put(e2ee::put_share))
 .route("/api/e2ee/enable", put(e2ee::enable))
+.route("/api/e2ee/rotate", put(e2ee::rotate))
 .route("/api/e2ee/pending", get(e2ee::pending))
 .route("/api/e2ee/keys", get(e2ee::keys))
         .route("/api/admin/users/{id}/reset-password", post(admin::reset_password))
@@ -522,7 +523,13 @@ async fn voice_join(
     let token = livekit_token::join_token_masked(&lk.api_key, &lk.api_secret, &room, &user.id.to_string(), &user.username, now_ms() / 1000, bits, server_muted);
     VoiceGuard::issued(&s, user.id).await;
     let livekit_url = livekit_url(&headers, &s.cfg);
-    tracing::info!(user = %user.username, room, url = %livekit_url, server_muted, "voice join");
+    tracing::info!(
+        user = %user.username,
+        room,
+        host = %crate::util::host_kind(&livekit_host(&headers, &s.cfg.public_host)),
+        server_muted,
+        "voice join"
+    );
     Ok(Json(VoiceJoinResponse { livekit_url, livekit_token: token, room }))
 }
 
@@ -565,6 +572,12 @@ async fn link_preview_image(State(s): State<AppState>, _: AuthUser, Query(q): Qu
 /// given (its LiveKit SDK and its own port check both take a bracketed IPv6 host), and LiveKit
 /// listens on IPv6 as well as IPv4 by itself.
 pub(crate) fn livekit_url(headers: &header::HeaderMap, cfg: &crate::config::Config) -> String {
+    // An explicit address wins: a TLS terminator in front of LiveKit is the only way the signal
+    // (and the join token in it) can be encrypted, and it cannot be guessed from the hub's host.
+    let fixed = cfg.livekit.public_signal.trim().trim_end_matches('/');
+    if !fixed.is_empty() {
+        return fixed.to_string();
+    }
     format!("ws://{}:{}", livekit_host(headers, &cfg.public_host), cfg.livekit.signal_port)
 }
 

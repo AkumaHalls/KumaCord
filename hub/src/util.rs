@@ -37,6 +37,20 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// A host as it may appear in a log: a name stays, a bare IP becomes a label. The operator asked
+/// that the machine's address never show up anywhere, logs included; diagnostics keep the kind and
+/// the port without the address.
+pub fn host_kind(host: &str) -> &'static str {
+    use std::net::IpAddr;
+    match host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if ip.is_loopback() => "este computador",
+        Ok(IpAddr::V6(ip)) if ip.is_loopback() => "este computador",
+        Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "rede local",
+        Ok(_) => "servidor",
+        Err(_) => "nome",
+    }
+}
+
 /// Run blocking work while holding `permit` (a concurrency slot): the permit moves into the work
 /// and is released when the work ends, not when the awaiting request is dropped (a client that
 /// disconnects cannot free the slot of a decode / argon2 run that keeps going).
@@ -57,6 +71,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The log keeps the kind of host, never the address.
+    #[test]
+    fn a_host_for_a_log_never_carries_an_ip() {
+        assert_eq!(host_kind("127.0.0.1"), "este computador");
+        assert_eq!(host_kind("192.168.0.10"), "rede local");
+        assert_eq!(host_kind("203.0.113.7"), "servidor");
+        assert_eq!(host_kind("2001:db8::1"), "servidor");
+        assert_eq!(host_kind("[::1]"), "este computador");
+        assert_eq!(host_kind("kumacord.akuma-labs.duckdns.org"), "nome");
+    }
 
     /// A request that gives up (its future is dropped) while its blocking work runs keeps the
     /// slot until the work really ends.

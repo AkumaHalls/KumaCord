@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use image::{Rgb, RgbImage};
-use vox_client_core::hub::{AttachmentsReply, HttpStatusError, HubClient};
+use vox_client_core::crypto;
+use vox_client_core::hub::{AttachmentsReply, HttpStatusError, HubClient, SealedUpload};
 use vox_client_core::images::{compress, Quality};
 use vox_proto::*;
 use voxhub_server::{start, Options};
@@ -55,7 +56,7 @@ async fn the_app_sends_and_fetches_images() {
     assert_eq!(limits.max_per_message, ATTACHMENT_MAX_PER_MESSAGE as u32);
 
     let c = compress(&picture(1600, 1000, 1), Quality::Normal, &|_| {}).unwrap();
-    let a = ana.upload_attachment(&c.bytes, c.thumb.as_deref()).await.unwrap();
+    let a = ana.upload_attachment(&c.bytes, c.thumb.as_deref(), None).await.unwrap();
     assert_eq!((a.width, a.height, a.thumb_w, a.thumb_h), (c.width, c.height, c.thumb_w, c.thumb_h));
     let geral = ana.channels().await.unwrap().into_iter().find(|ch| ch.kind == ChannelKind::Text).unwrap().id;
     let m = ana.send_channel_message(geral, "olha", &[a.id]).await.unwrap();
@@ -70,16 +71,44 @@ async fn the_app_sends_and_fetches_images() {
     let bia_user = people.iter().find(|u| u.username == "Bia").unwrap();
     let dm = ana.open_dm(bia_user.id).await.unwrap();
     let c2 = compress(&picture(500, 300, 2), Quality::Normal, &|_| {}).unwrap();
-    let a2 = ana.upload_attachment(&c2.bytes, c2.thumb.as_deref()).await.unwrap();
+    let a2 = ana.upload_attachment(&c2.bytes, c2.thumb.as_deref(), None).await.unwrap();
     let line = ana.send_dm_with(dm.id, "", &[a2.id]).await.unwrap();
     assert_eq!((line.caption(), line.attachments.len()), ("", 1));
     assert!(bia.attachment_file(a2.id, false).await.is_ok());
+
+    // A sealed image (v1.9.1): the hub stores ciphertext and hands it back untouched; only the
+    // holder of the key can open it.
+    let key = crypto::new_server_key();
+    let nonce = crypto::new_attachment_nonce();
+    let sealed_main = crypto::seal_attachment(&key, &nonce, b"main", &c2.bytes);
+    let sealed_thumb = c2.thumb.as_ref().map(|t| crypto::seal_attachment(&key, &nonce, b"thumb", t));
+    let meta = SealedUpload {
+        nonce: crypto::attachment_nonce_code(&nonce),
+        key_id: crypto::key_id(&key),
+        width: c2.width,
+        height: c2.height,
+        thumb_w: c2.thumb_w,
+        thumb_h: c2.thumb_h,
+        animated: c2.animated,
+    };
+    let a3 = ana.upload_attachment(&sealed_main, sealed_thumb.as_deref(), Some(&meta)).await.unwrap();
+    assert!(a3.sealed);
+    assert_eq!((a3.nonce.clone(), a3.key_id), (meta.nonce.clone(), meta.key_id));
+    let got = ana.attachment_file(a3.id, false).await.unwrap();
+    assert_eq!(got, sealed_main, "the hub hands the ciphertext back untouched");
+    assert_eq!(crypto::open_attachment(&key, &nonce, b"main", &got).unwrap(), c2.bytes);
+    if let Some(t) = &sealed_thumb {
+        let got = ana.attachment_file(a3.id, true).await.unwrap();
+        assert_eq!(crypto::open_attachment(&key, &nonce, b"thumb", &got).unwrap(), c2.thumb.as_deref().unwrap());
+        assert_eq!(&got, t, "the hub hands the sealed thumbnail back untouched");
+        assert_ne!(&got, c2.thumb.as_ref().unwrap(), "the thumbnail on the hub is not the picture");
+    }
 
     // The daily allowance (1 MB here): a clear 429 the app turns into a sentence.
     let big = compress(&picture(1900, 1900, 3), Quality::Original, &|_| {}).unwrap();
     let mut refused = None;
     for _ in 0..4 {
-        if let Err(e) = ana.upload_attachment(&big.bytes, big.thumb.as_deref()).await {
+        if let Err(e) = ana.upload_attachment(&big.bytes, big.thumb.as_deref(), None).await {
             refused = Some(e);
             break;
         }

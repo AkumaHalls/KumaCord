@@ -527,7 +527,7 @@ impl App {
         forms::group_desc(
             ui,
             "Mensagens e chamadas",
-            "Com a criptografia de ponta a ponta ligada, o texto dos canais e das mensagens diretas é selado neste computador: o servidor guarda só o envelope, nunca a chave. As fotos, os arquivos e o áudio das chamadas usam a mesma chave.",
+            "Com a criptografia de ponta a ponta ligada, o texto dos canais e das mensagens diretas, a voz das chamadas e as fotos e os arquivos enviados são selados neste computador: o servidor guarda só o envelope, nunca a chave. A chave é repassada sozinha a cada membro. A voz usa uma chave derivada dela; cada foto ou arquivo usa um nonce próprio, e o servidor não consegue abrir nem gerar a miniatura.",
         );
         if self.me.is_none() {
             note(ui, "Entre num servidor para usar a criptografia: cada servidor tem a sua própria chave.", false);
@@ -553,14 +553,14 @@ impl App {
         if !info.enabled {
             if admin {
                 forms::indented(ui, |ui| {
-                    if ui_kit::button(ui, Kind::Primary, Some(ph::LOCK_SIMPLE), "Ligar a criptografia").clicked() {
+                    if ui_kit::button(ui, Kind::Primary, Some(ph::LOCK_SIMPLE), "Ligar agora").clicked() {
                         self.e2ee_code = None;
                         self.backend.send(Cmd::E2ee(E2eeCmd::Enable));
                     }
                 });
-                note(ui, "Ao ligar, o servidor cria uma chave nova. As mensagens antigas continuam legíveis para quem já as tinha; daqui em diante, só quem receber a chave lê as novas.", false);
+                note(ui, "Liga sozinha assim que um administrador abre o app nesta versão. O botão liga na hora: o servidor cria uma chave nova, as mensagens antigas continuam legíveis para quem já as tinha e só quem receber a chave lê as novas.", false);
             } else {
-                note(ui, "Só um administrador pode ligar a criptografia deste servidor.", false);
+                note(ui, "Liga sozinha assim que um administrador abre o app nesta versão. Até lá, as mensagens dos canais vão em texto puro (as conversas diretas já vão seladas assim que a chave da outra pessoa chega).", false);
             }
         } else {
             note(ui, if info.has_key {
@@ -579,15 +579,15 @@ impl App {
                 ui_kit::pill(ui, "Ausente", theme::PERIGO_FUNDO(), theme::AO_VIVO_TINTA());
             }
         });
-        if info.enabled && admin {
+        if info.enabled && info.has_key {
             row(ui, "Distribuir para os membros", |ui| {
                 if ui_kit::button(ui, Kind::Secondary, Some(ph::USERS), "Distribuir").clicked() {
                     self.backend.send(Cmd::E2ee(E2eeCmd::SharePending));
                 }
             });
-            note(ui, "Envolve a chave para cada membro que já abriu o app nesta versão. Quem ainda não abriu recebe na próxima vez que entrar.", false);
+            note(ui, "A chave é entregue sozinha a cada membro que publica a chave pública, a cada 15 segundos, enquanto qualquer pessoa que já a tem estiver com o app aberto. O botão força uma rodada agora.", false);
         }
-        if info.has_key && admin {
+        if info.has_key {
             row(ui, "Código para membros", |ui| {
                 if ui_kit::button(ui, Kind::Secondary, Some(ph::KEY), "Mostrar código").clicked() {
                     self.backend.send(Cmd::E2ee(E2eeCmd::ServerCode));
@@ -609,6 +609,23 @@ impl App {
                     });
                 });
             }
+        }
+        if info.enabled && info.has_key && admin {
+            row(ui, "Trocar a chave do servidor", |ui| {
+                if self.e2ee_confirm_rotate {
+                    if ui_kit::button(ui, Kind::Danger, Some(ph::ARROWS_CLOCKWISE), "Sim, trocar").clicked() {
+                        self.e2ee_confirm_rotate = false;
+                        self.e2ee_code = None;
+                        self.backend.send(Cmd::E2ee(E2eeCmd::Rotate));
+                    }
+                    if ui_kit::button(ui, Kind::Secondary, None, "Cancelar").clicked() {
+                        self.e2ee_confirm_rotate = false;
+                    }
+                } else if ui_kit::button(ui, Kind::Secondary, Some(ph::ARROWS_CLOCKWISE), "Trocar").clicked() {
+                    self.e2ee_confirm_rotate = true;
+                }
+            });
+            note(ui, "Cria uma chave nova e descarta os envelopes antigos: quem está no servidor agora recebe a nova sozinho; quem saiu (ou perdeu acesso) deixa de ler as mensagens novas. As mensagens antigas continuam legíveis neste computador. Use depois de remover alguém — ou se a chave pode ter vazado.", false);
         }
         row(ui, "Entrar com um código", |ui| {
             ui.add(ui_kit::field(&mut self.e2ee_import).hint_text("kc1s.…").desired_width(360.0));
@@ -636,18 +653,35 @@ impl App {
             }
         });
         note(ui, if info.dms {
-            "As conversas com quem já abriu esta versão são seladas. Com um cliente antigo, a conversa continua em texto puro — o app avisa no cabeçalho da conversa."
+            "As conversas com quem já abriu esta versão são seladas. Se a chave da outra pessoa ainda não chegou, o app retém a mensagem (e avisa) até ela chegar: a conversa não cai para texto puro. Quem usa uma versão antiga do app não publica chave — peça para atualizar."
         } else {
             "Este servidor ainda não publica as chaves públicas, então as conversas privadas ficam em texto puro."
         }, false);
+        if !info.key_conflicts.is_empty() {
+            let n = info.key_conflicts.len();
+            row(ui, "Chave trocada", |ui| {
+                ui_kit::pill(ui, "Atenção", theme::PERIGO_FUNDO(), theme::AVISO());
+                ui.label(
+                    RichText::new(format!("{n} {} com chave pública diferente da que este computador guardou", if n == 1 { "pessoa" } else { "pessoas" }))
+                        .font(theme::body(size::SMALL))
+                        .color(theme::NEVOA()),
+                );
+            });
+            note(ui, "A primeira chave que o app viu de alguém fica guardada: se o servidor entregar outra depois, o app não usa, e a conversa com essa pessoa continua retida. Isso costuma ser um app reinstalado — a pessoa pode confirmar a troca por fora. Aceite só se você falou com ela.", true);
+            row(ui, "Aceitar a chave nova", |ui| {
+                if ui_kit::button(ui, Kind::Secondary, Some(ph::WARNING), "Aceitar").clicked() {
+                    self.backend.send(Cmd::E2ee(E2eeCmd::AcceptPeerKeys));
+                }
+            });
+        }
 
         forms::divider(ui);
         forms::group_desc(ui, "Chamadas", "A voz dos canais usa a chave do servidor e as chamadas privadas usam a chave da conversa. O servidor de mídia encaminha os quadros selados sem os abrir.");
-        note(ui, "Sem a chave, o app não entra na voz de um canal criptografado: ele prefere recusar a entrar em texto puro.", false);
+        note(ui, "Sem a chave, o app não entra na voz de um canal criptografado: ele não abre a sala em texto puro.", false);
 
         if info.has_key {
             forms::divider(ui);
-            forms::group_desc(ui, "Este computador", "Remove a chave daqui e o envelope guardado no servidor. As mensagens antigas continuam no servidor, ilegíveis para você sem a chave.");
+            forms::group_desc(ui, "Este computador", "Remove a chave daqui e o envelope guardado no servidor. As mensagens antigas continuam no servidor, ilegíveis para você sem a chave. A remoção não é desfeita sozinha: só um código novo instala outra chave.");
             if self.e2ee_confirm_forget {
                 row(ui, "Remover a chave", |ui| {
                     if ui_kit::button(ui, Kind::Danger, Some(ph::TRASH), "Sim, remover").clicked() {
@@ -750,7 +784,14 @@ impl App {
     fn page_advanced(&mut self, ui: &mut egui::Ui) {
         forms::group_desc(ui, "Diagnóstico", "Os arquivos desta instalação. Nada aqui sai do computador.");
         row(ui, "Servidor", |ui| {
-            ui.add(egui::Label::new(RichText::new(if self.settings.server.is_empty() { "(nenhum)" } else { &self.settings.server }).monospace().size(12.5).color(theme::NEVOA_CLARA())).truncate());
+            // `show_address` is the rule for every screen: the home server by its name, a host
+            // name as typed and never a bare IP. The raw setting could carry an old address.
+            let shown = if self.settings.server.is_empty() {
+                "(nenhum)".to_string()
+            } else {
+                crate::brand::show_address(&self.settings.server, true)
+            };
+            ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.5).color(theme::NEVOA_CLARA())).truncate());
         });
         row(ui, "Configurações", |ui| {
             if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::FOLDER_OPEN), "Abrir pasta").clicked() {

@@ -1,6 +1,101 @@
 # Changelog
 
-## [1.9.0] — 2026-11-30
+## [1.9.1] - 2026-12-01
+
+### Corrigido (segurança, achados da auditoria da 1.9.0)
+
+- **Token da sessão fora da URL do WebSocket**: o app passou a mandar o token no cabeçalho
+  `Authorization: Bearer` da conexão do evento, não mais em `?token=`. O hub ainda aceita a query
+  para apps antigos; sem token, segue 401. O token não aparece mais em log de proxy, histórico ou
+  `Referer`.
+- **Freio no diretório de chaves**: `/api/e2ee/*` ganhou um limite por membro (150 chamadas por
+  minuto, janela fixa). A rodada de fundo do app fica bem abaixo disso; um cliente que martela o
+  diretório recebe `429` em vez de forçar varredura e escrita no SQLite a cada requisição.
+- **Chave pública do par fixada (TOFU)**: a primeira chave publicada por alguém fica guardada por
+  servidor no `keys.json`. Se o hub entregar outra depois (sessão roubada, hub adulterado,
+  reinstalação), o app não instala: mantém a conversa selada com a chave conhecida e mostra "Chave
+  trocada" na página Criptografia, com um botão para aceitar a nova depois de confirmar por fora.
+- **Pacote de chave amarrado à chave do servidor**: o hub passou a guardar a impressão digital
+  (8 bytes do SHA-256) da chave do servidor, e cada pacote diz a qual chave pertence. O hub recusa
+  um pacote que diga outra chave; quem abre o pacote confere a impressão de novo. Um detentor da
+  chave não consegue mais entregar uma chave *diferente* no lugar da do servidor.
+- **Troca da chave do servidor**: nova ação em Configurações → Criptografia ("Trocar"). O hub
+  descarta todos os pacotes antigos e a nova chave se espalha sozinha para quem está no servidor;
+  quem saiu deixa de ler as mensagens novas. As mensagens antigas continuam abrindo neste
+  computador (até 8 gerações ficam guardadas localmente, por servidor).
+- **Anexos selados de ponta a ponta**: fotos e arquivos agora saem já cifrados deste computador
+  (ChaCha20-Poly1305 com chave derivada por HKDF da chave do servidor; nonce aleatório por arquivo,
+  com a imagem e a miniatura seladas em partes separadas). O hub guarda o envelope e o devolve
+  intacto: não decodifica, não gera miniatura e não sabe o formato. Cada anexo aponta a geração da
+  chave usada, então mensagens antigas continuam abrindo com a chave antiga. Sem a chave do par, a
+  imagem não sobe.
+- **Aviso de voz sem TLS**: `livekit.public_signal` no `config.toml` permite apontar o sinal para
+  um endereço `wss://` atrás de um proxy TLS. Sem ele, um hub público sobe com aviso no log de que
+  o token de entrada da chamada viaja sem cifra (a voz em si continua selada de ponta a ponta); o
+  `docker-compose.yml` traz o passo a passo do proxy.
+- **Nenhum endereço de VPS no binário nem no repositório**: a constante com o IP antigo do servidor
+  de produção saiu do app (e do script de diagnóstico, que agora lê o host do ambiente). Entradas
+  antigas salvas com IP continuam funcionando e aparecem como "servidor", nunca pelo número.
+
+### Corrigido (criptografia de ponta a ponta)
+
+- **A chave pública de quem entra depois chega sem relogin**: o app agora atualiza o diretório de
+  chaves a cada 15 s enquanto a sessão dura. Antes, quem já estava online quando a outra pessoa
+  abria o app pela primeira vez nunca aprendia a chave dela: a conversa privada ficava em texto
+  puro para um dos lados e o cabeçalho dizia "a outra pessoa ainda não abriu esta versão".
+- **Criptografia liga sozinha**: quando o servidor ainda não tem a chave, o app de um administrador
+  a cria e liga na primeira rodada (sem apertar "Ligar"). Quem não é administrador não liga nada.
+- **Chave do servidor distribuída automaticamente**: qualquer membro que já tem a chave a entrega
+  sozinho (a cada rodada) a todo membro que publicou uma chave pública e ainda não recebeu a sua.
+  O dono/administrador deixou de ser o único gargalo: membros que entram depois recebem assim que
+  qualquer pessoa com a chave estiver com o app aberto — sem apertar "Distribuir".
+- **Aviso do cabeçalho mais preciso**: quando falta a chave pública do par, o texto explica que a
+  mensagem fica retida até a chave chegar, em vez de afirmar que a pessoa não atualizou.
+- **Mensagem direta não cai mais para texto puro**: sem a chave pública do par, o envio é retido
+  com um aviso (o app busca a chave sozinho a cada 15 s) em vez de sair legível. A chamada privada
+  também é recusada nesse estado, em vez de abrir sem selo.
+- **Legenda de imagem segue a mesma regra**: a legenda é selada antes do upload; sem a chave do
+  par, a imagem não sobe e a mensagem é retida (antes a legenda saía em texto puro). Se o envio
+  não pode ser selado, as imagens também não ficam órfãs no servidor.
+- **Configurações dizem o que o selo cobre**: a página Criptografia agora diz que o texto, a voz e
+  as fotos e os arquivos são selados (antes ela avisava que os anexos ficavam em claro).
+- **Um pacote de chave não pode ser trocado por outro detentor**: o hub passou a manter o primeiro
+  wrap entregue a cada membro; antes, qualquer membro com a chave podia substituir o wrap alheio
+  por um que não abre. Se o wrap guardado não abrir (quebrado ou plantado), o próprio app o
+  descarta e a rodada seguinte entrega outro.
+- **Servidor recriado não deixa mais ninguém com a chave morta**: o hub agora marca a geração da
+  chave, e o app que ainda guarda a chave de um servidor recriado descarta a cópia velha e instala
+  a nova sozinho na mesma rodada. Antes, a chave antiga ficava no computador para sempre e o app
+  selava mensagens que ninguém — nem ele — conseguia abrir.
+- **A chave pública é republicada em toda rodada**: se o envio no login falhar (rede instável), a
+  rodada de 15 s tenta de novo; antes a instalação ficava fora do diretório até o próximo login.
+- **Código `kc1s.` digitado não é trocado sozinho**: a chave que a pessoa instalou por código é
+  mantida mesmo que o hub ainda tenha um pacote antigo para a conta; a geração do hub continua
+  sendo registrada, então um servidor recriado depois ainda derruba a cópia morta.
+- **"Remover a chave" vale mesmo sem o hub responder**: a remoção local (e a marca que impede a
+  distribuição automática de devolvê-la) acontece primeiro; só depois o app pede ao hub para
+  apagar o pacote.
+- O hub passou a permitir que qualquer membro com a chave consulte quem ainda falta recebê-la (a
+  rota continua recusando quem não tem a chave).
+- O nome do instalador baixado é montado só com caracteres seguros (a versão vem do feed).
+- **Nenhum endereço nos logs nem na tela**: o app registra o servidor pelo nome (ou
+  "rede local"/"servidor" quando é um IP) em vez da URL crua; o hub registra o tipo de host, e a
+  falha de voz não escreve mais o endereço do servidor de mídia. Os textos de erro que ainda
+  podiam trazer a URL (login, voz, fotos, tela) agora mascaram o endereço. O diagnóstico continua
+  com porta e etapa.
+- **Ordem estável das fontes de mídia**: o token de entrada da voz lista câmera, microfone e tela
+  na mesma ordem do token sem restrições (correção de um teste que comparava a lista posicional).
+
+### Interface
+
+- **Cadeado pulsante**: o selo de criptografia do cabeçalho do chat e da chamada (e o da dock de
+  voz) agora pulsa devagar quando a chave está presente; sem a chave ele fica parado, em vermelho.
+- **Aviso de atualização fora dos botões**: o pill "Atualização pronta" do canto superior direito
+  foi movido mais para a esquerda, deixando de cobrir os botões de modo do cabeçalho. O cartão
+  "Atualização disponível" também foi deslocado, para não cobrir os mesmos botões em janelas
+  estreitas.
+
+## [1.9.0] - 2026-11-30
 
 ### Adicionado (criptografia de ponta a ponta)
 

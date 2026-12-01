@@ -40,11 +40,12 @@ Na primeira subida o servidor **gera uma senha e imprime no console** (`docker l
 ```toml
 server_name = "AkumaLabs"
 server_password = "uma senha forte"   # gerada na 1a subida; VAZIO = servidor aberto (opt-in)
-public_host = "SEU.IP.PUBLICO"         # como o client alcança o LiveKit
-owner = "Akuma"                        # nickname fixo como Dono (recomendado em VPS)
+public_host = "kumacord.seudominio.org"  # o NOME público do servidor (nunca um IP)
+owner = "Akuma"                          # nickname fixo como Dono (recomendado em VPS)
 
 [livekit]
-use_external_ip = true                  # atrás de NAT (VPS em nuvem), deixe true
+use_external_ip = true                   # atrás de NAT (VPS em nuvem), deixe true
+public_signal = "wss://livekit.seudominio.org"  # sinalização atrás do proxy TLS
 ```
 
 **Grupo fechado de amigos (o caso padrão do KumaCord):** deixe `server_password = ""` — servidor *aberto*. Quem instala o app só digita o **nome** e clica em entrar; ninguém precisa saber senha nenhuma. Depois: `docker compose restart`. (Se um dia quiser trancar de novo, escreva uma senha aí e o app passa a pedi-la na entrada.)
@@ -73,14 +74,14 @@ Em VPS não existe "PC do servidor" para reivindicar a propriedade no primeiro l
 
 O app verifica atualizações na inicialização (e em **Configurações → Sobre → Verificar atualizações**), avisa em qualquer tela quando há versão nova e atualiza sozinho: baixa o instalador, valida **SHA-256 + assinatura minisign** (a chave pública vai compilada no app; a privada é um secret do CI — assinatura inválida não instala) e reinicia na versão nova.
 
-O client conecta **apenas** no servidor oficial — o endereço é uma constante:
+O client conecta **apenas** no servidor oficial — o endereço é uma constante, por nome (nunca um IP):
 
 ```rust
-// app/src/brand.rs (aqui no README vai um marcador; o IP real vive só no código)
-pub const HOME_URL: &str = "http://SEU.IP.PUBLICO:7890";
+// app/src/brand.rs
+pub const HOME_URL: &str = "https://kumacord.akuma-labs.duckdns.org";
 ```
 
-Trocar de servidor/IP? Mude **somente** essa constante em `app/src/brand.rs` e recompile — é a única referência ao endereço em todo o repo (este README usa marcador de posição).
+O nome vai atrás de um proxy TLS (Caddy/nginx) e o app fala `https://`/`wss://` de ponta a ponta. Trocar de servidor? Mude **somente** essa constante em `app/src/brand.rs` e recompile — é a única referência ao endereço em todo o repo. A interface e os logs mostram o servidor **pelo nome**, nunca pelo número: o app passou a limpar IPv4/IPv6 de tudo o que escreve (arquivo e console), e o hub mostra só o tipo de endereço (`rede local`, `público`).
 
 Build a partir do fonte (Windows): Rust stable (MSVC) + Visual Studio Build Tools com C++.
 
@@ -97,11 +98,18 @@ Entrar: **só o nome** (servidor aberto — o caso padrão do KumaCord; não exi
 
 ## Segurança (leia antes de expor na internet)
 
-Herdado do projeto base (veja `SECURITY.md`):
-
-- **Sem TLS ainda** entre app e servidor (voz e vídeo são SRTP/DTLS, criptografados). Em servidor público: use uma `server_password` forte e divulgue por canal seguro; uma VPN (Tailscale/ZeroTier) é ainda mais seguro. *(Issue conhecida de prioridade alta: um proxy TLS na frente da VPS + `HOME_URL` em `https://` resolve — o client já fala https/wss; tratamento completo planejado.)*
+- **Ponha TLS na frente do hub e do LiveKit.** O app fala `https://`/`wss://`; as portas do `docker-compose.yml` são HTTP/`ws://` puro e devem ficar atrás de um proxy (Caddy, Traefik, nginx):
+  ```toml
+  # data/config.toml
+  public_host = "kumacord.seudominio.org"      # nome, não IP
+  [livekit]
+  public_signal = "wss://livekit.seudominio.org"  # sem isto o token da chamada viaja sem cifra
+  ```
+  O hub avisa no log quando `public_signal` está vazio num servidor público. A voz e a tela continuam SRTP/DTLS além disso.
+- **Mensagens e voz são seladas de ponta a ponta** (AES-GCM, chave do servidor distribuída por pacote selado a cada membro): o hub guarda texto cifrado e não tem a chave. A página *Configurações → Criptografia* mostra o cadeado, permite trocar a chave e lista quem já tem a sua chave pública. Sem TLS, porém, o token de sessão e o tráfego da chamada (o token de entrada do LiveKit) viajam em claro.
+- **Nenhum IP no binário**: o cliente só conhece o nome do servidor oficial; endereços digitados aparecem como `servidor` / `rede local` / `este computador`. Logs do app e do hub passam por um filtro que apaga IPv4/IPv6.
 - O IP do servidor é conhecido por quem entra — convites escondem no texto, mas não são criptografia.
-- Logs do container: `docker logs kumacord` (contêm endereços e nomes).
+- Logs do container: `docker logs kumacord` (nomes de usuário e eventos; endereços são mascarados).
 - O primeiro boot **gera** a `server_password` (impressa no console) e os arquivos de segredo em `./data` nascem legíveis só pelo dono do serviço — servidor aberto é opt-in explícito (`server_password = ""`).
 
 Antes de publicar mudanças: `git status --porcelain` limpo, `git ls-files | grep -i logo` mostrando só `akumalabs-*`, e um build a partir de um clone fresco.

@@ -263,7 +263,13 @@ pub enum E2eeCmd {
     Import { code: String },
     /// Remove the key from this computer and the wrap on the hub.
     Forget,
-    /// The `kc1s.` code of the current hub key, to hand out (only an administrator has the key).
+    /// A new key generation (an administrator's): every member gets the new key, and whoever
+    /// left the server stops being able to read the channels.
+    Rotate,
+    /// Accept the public key the hub published for a contact whose pinned key changed (a
+    /// reinstalled app). Local only.
+    AcceptPeerKeys,
+    /// The `kc1s.` code of the current hub key, to hand out (anybody who holds the key).
     ServerCode,
 }
 
@@ -574,6 +580,8 @@ enum Internal {
     LauncherClip(Option<Arc<[i16]>>),
     /// v1.9: the encryption state after a sync / enable / share / import (`hub_gen`).
     E2ee(u64, E2eeInfo),
+    /// v1.9.1: the state after a background round (`hub_gen`).
+    E2eeRound(u64, Option<E2eeInfo>),
 }
 
 #[derive(Clone)]
@@ -655,6 +663,11 @@ struct Controller {
     sb: sounds::SoundState,
     /// v1.9: this installation's encryption identity and the session's key state.
     e2ee: Arc<E2ee>,
+    /// The state the UI was last told about (a background round only speaks when it changes).
+    e2ee_seen: Option<E2eeInfo>,
+    /// This session may turn encryption on (an administrator's): the round does it by itself.
+    /// False while a needed personal password is not set (the hub treats the session as Membro).
+    e2ee_admin: bool,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -713,6 +726,8 @@ impl Controller {
             launcher_device: None,
             sb: Default::default(),
             e2ee: Arc::new(E2ee::load(keys_path(crate::settings::dir().as_deref()))),
+            e2ee_seen: None,
+            e2ee_admin: false,
         }
     }
 
@@ -721,6 +736,11 @@ impl Controller {
         stats_tick.tick().await;
         let mut cam_tick = tokio::time::interval(Duration::from_secs(1));
         cam_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // v1.9.1: a key published by somebody else reaches this installation while the session
+        // lasts, not only on the next login. The hub endpoints are a few SQLite reads.
+        let mut e2ee_tick = tokio::time::interval(Duration::from_secs(15));
+        e2ee_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        e2ee_tick.tick().await; // the first tick of `interval` is immediate; wait for the login
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => match cmd {
@@ -734,6 +754,7 @@ impl Controller {
                     }
                 }
                 _ = cam_tick.tick() => self.camera_tick().await,
+                _ = e2ee_tick.tick() => self.e2ee_refresh(),
             }
         }
         self.cancel_join();
@@ -1019,7 +1040,7 @@ impl Controller {
                             self.streaming = false;
                             self.push_voice_state();
                         }
-                        let text = format!("{e:#}");
+                        let text = vox_log::scrub_ips(&format!("{e:#}"));
                         // Audio-only errors are already complete sentences in Portuguese.
                         let msg = if source.is_audio_only() { text } else { format!("Não foi possível iniciar a transmissão: {text}") };
                         self.out.send(Ev::ShareFailed(msg));
@@ -1043,7 +1064,7 @@ impl Controller {
                     }
                     Err(e) => {
                         warn!(error = %format!("{e:#}"), "Go Live source switch failed");
-                        self.out.send(Ev::SwitchFailed(format!("Não foi possível trocar a tela: {e:#}")));
+                        self.out.send(Ev::SwitchFailed(vox_log::scrub_ips(&format!("Não foi possível trocar a tela: {e:#}"))));
                     }
                 }
             }
@@ -1215,7 +1236,7 @@ impl Controller {
                 info!(encoder = %st.backend, %info, out = format!("{}x{}", f.width, f.height), "camera started");
                 self.out.send(Ev::CameraStarted { encoder: st.backend, info });
             }
-            Err(e) => self.out.send(Ev::CameraFailed(format!("{e:#}"))),
+            Err(e) => self.out.send(Ev::CameraFailed(vox_log::scrub_ips(&format!("{e:#}")))),
         }
     }
 
@@ -1476,6 +1497,11 @@ impl Controller {
                 self.creds = Some(creds);
                 // v1.9: this installation's encryption identity, per server.
                 self.e2ee.begin_session(done.server_id.as_deref().unwrap_or(&done.url), done.user.id);
+                // Decided on `Ready`, which also carries the account: a role above Membro only has
+                // its powers after the personal password is set, and the hub treats the session as
+                // Membro until then. Trying to turn encryption on before that would be refused
+                // (`403`) on every round, so this starts off and the `Ready` handler sets it.
+                self.e2ee_admin = false;
                 schedule_trim();
                 self.out.send(Ev::LoggedIn {
                     server_name: done.server_name,
@@ -1514,7 +1540,7 @@ async fn login_at(url: &str, creds: &Creds, remember_device: bool, guard: &Guard
     let url = normalize_url(url);
     let hub = Arc::new(HubClient::new(&url).map_err(|e| LoginFail::Msg(friendly(&e)))?);
     let health = hub.health().await.map_err(|e| {
-        warn!(error = %format!("{e:#}"), %url, "hub health check failed");
+        warn!(error = %format!("{e:#}"), server = %crate::brand::show_address(&url, false), "hub health check failed");
         LoginFail::Msg(friendly(&e))
     })?;
     if health.protocol_version != PROTOCOL_VERSION {
@@ -1532,11 +1558,11 @@ async fn login_at(url: &str, creds: &Creds, remember_device: bool, guard: &Guard
         Check::Ok => creds.clone(),
         // An invite carries its own credential: go on with it alone.
         _ if creds.invite.is_some() => {
-            info!(%url, ?verdict, "saved login data not sent: not confirmed as the server it was saved for");
+            info!(server = %crate::brand::show_address(&url, false), ?verdict, "saved login data not sent: not confirmed as the server it was saved for");
             guard.strip(creds)
         }
         _ => {
-            warn!(%url, ?verdict, "saved login data not sent: not confirmed as the server it was saved for");
+            warn!(server = %crate::brand::show_address(&url, false), ?verdict, "saved login data not sent: not confirmed as the server it was saved for");
             return Err(LoginFail::NotSameServer(verdict.message().into()));
         }
     };
@@ -1610,6 +1636,8 @@ impl Controller {
         self.hub = None;
         self.creds = None;
         self.e2ee.end_session();
+        self.e2ee_seen = None;
+        self.e2ee_admin = false;
         self.sounds_reset();
     }
 
@@ -1625,12 +1653,31 @@ impl Controller {
         });
     }
 
+    /// v1.9.1: the periodic round. Somebody else's public key may appear in the directory (and a
+    /// member may need the hub key) while this session is already open; `sync` only runs at login.
+    fn e2ee_refresh(&self) {
+        let (Some(hub), true) = (self.hub.clone(), self.e2ee.me().is_some()) else { return };
+        let e2ee = self.e2ee.clone();
+        let int_tx = self.int_tx.clone();
+        let gen = self.hub_gen;
+        let can_admin = self.e2ee_admin;
+        tokio::spawn(async move {
+            let info = crate::e2ee::refresh_round(&hub, &e2ee, can_admin).await;
+            let _ = int_tx.send(Internal::E2eeRound(gen, info));
+        });
+    }
+
     /// One encryption action from the settings page. The answer goes back as [`Internal::E2ee`]
     /// (or a notice when it fails).
     fn e2ee_cmd(&mut self, cmd: E2eeCmd) {
         if let E2eeCmd::ServerCode = cmd {
             let code = self.e2ee.server_code();
             self.out.send(Ev::E2eeCode(code.ok_or_else(|| "Este computador ainda não tem a chave do servidor.".to_string())));
+            return;
+        }
+        if let E2eeCmd::AcceptPeerKeys = cmd {
+            self.e2ee.accept_peer_keys();
+            self.out.send(Ev::E2ee(self.e2ee.info()));
             return;
         }
         let Some(hub) = self.hub.clone() else {
@@ -1658,7 +1705,8 @@ impl Controller {
                 },
                 E2eeCmd::Import { code } => crate::e2ee::import(&hub, &e2ee, &code).await,
                 E2eeCmd::Forget => crate::e2ee::forget(&hub, &e2ee).await,
-                E2eeCmd::ServerCode => unreachable!(),
+                E2eeCmd::Rotate => crate::e2ee::rotate(&hub, &e2ee).await,
+                E2eeCmd::ServerCode | E2eeCmd::AcceptPeerKeys => unreachable!(),
             };
             match result {
                 Ok(info) => {
@@ -1719,7 +1767,11 @@ impl Controller {
                         }));
                         self.relogin().await;
                     }
-                    HubEvent::Server(ServerEvent::Ready { .. }) => {
+                    HubEvent::Server(ServerEvent::Ready { ref user, ref account, .. }) => {
+                        // The role's powers stay off until a needed personal password is set
+                        // (`Account::must_set_password`): the hub checks permissions against
+                        // Membro in that state, so the app must not try to turn encryption on.
+                        self.e2ee_admin = user.role.can_admin() && !account.as_ref().is_some_and(|a| a.must_set_password);
                         self.out.send(Ev::Hub(ev));
                         // The hub forgot our voice state across the reconnect: announce it again.
                         self.push_voice_state();
@@ -1748,6 +1800,17 @@ impl Controller {
                         }
                         message.content = self.e2ee.open_dm(message.dm_id, message.author.id, &message.content, message.attachments.len());
                         self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::DmMessageCreated { message })));
+                    }
+                    HubEvent::Server(ServerEvent::CallInvite { ref call }) | HubEvent::Server(ServerEvent::CallAccepted { ref call }) => {
+                        // A call can reach an app whose DM list was never loaded (a first contact,
+                        // or a session that went straight to a channel). The call itself names the
+                        // pair, so answering derives the right media key instead of refusing the
+                        // call for a missing peer.
+                        if let Some(me) = self.e2ee.me() {
+                            let peer = call.peer_of(me).id;
+                            self.e2ee.set_dm_peer(call.dm_id, peer);
+                        }
+                        self.out.send(Ev::Hub(ev));
                     }
                     HubEvent::Server(ServerEvent::SoundsChanged { sounds }) => self.sounds_changed(sounds),
                     HubEvent::Server(ServerEvent::SoundPlayed { sound_id, by, channel_id }) => self.sound_played(sound_id, by, channel_id),
@@ -1838,7 +1901,21 @@ impl Controller {
             Internal::LateSound(late) => self.late_sound_ready(late),
             Internal::E2ee(gen, info) => {
                 if gen == self.hub_gen {
+                    self.e2ee_seen = Some(info.clone());
                     self.out.send(Ev::E2ee(info));
+                    // Right after the login's sync: activate the server key (an administrator) and
+                    // hand it to whoever is waiting, without waiting for the next tick.
+                    self.e2ee_refresh();
+                }
+            }
+            Internal::E2eeRound(gen, info) => {
+                if gen == self.hub_gen {
+                    if let Some(info) = info {
+                        if self.e2ee_seen.as_ref() != Some(&info) {
+                            self.e2ee_seen = Some(info.clone());
+                            self.out.send(Ev::E2ee(info));
+                        }
+                    }
                 }
             }
         }
@@ -1921,7 +1998,20 @@ impl Controller {
                 }
                 self.e2ee.channel_media_key()
             }
-            JoinVia::Dm { dm, .. } => self.e2ee.dm_peer(dm).and_then(|peer| self.e2ee.dm_media_key(peer)),
+            JoinVia::Dm { dm, .. } => {
+                let key = self.e2ee.dm_peer(dm).and_then(|peer| self.e2ee.dm_media_key(peer));
+                // A private call is sealed with the pair's derived key. Without the peer's public
+                // key there is nothing to seal with, so the call would go out in clear: refuse it
+                // instead of downgrading silently (the same rule the channels follow).
+                if self.e2ee.is_supported() && key.is_none() {
+                    self.out.send(Ev::VoiceFailed {
+                        channel: Some(channel),
+                        message: "Esta conversa e criptografada de ponta a ponta e a chave publica da outra pessoa ainda nao chegou neste computador. A chamada fica bloqueada ate a chave chegar (o app busca sozinho a cada 15 segundos).".into(),
+                    });
+                    return;
+                }
+                key
+            }
         };
         self.ptt = opts.ptt;
         self.ptt_down = false;
@@ -2237,13 +2327,13 @@ async fn pick(urls: &[String], guard: &Guard) -> Option<String> {
         match tokio::time::timeout(Duration::from_secs(3), hub.health()).await {
             Ok(Ok(h)) => {
                 let verdict = guard.check(url, h.server_id.as_deref());
-                info!(%url, ?verdict, "invite: this address answers");
+                info!(server = %crate::brand::show_address(url, false), ?verdict, "invite: this address answers");
                 if verdict == Check::Ok {
                     return Some(url.clone());
                 }
                 first.get_or_insert_with(|| url.clone());
             }
-            _ => info!(%url, "invite: address does not answer, trying the next"),
+            _ => info!(server = %crate::brand::show_address(url, false), "invite: address does not answer, trying the next"),
         }
     }
     first
@@ -2274,9 +2364,7 @@ pub fn normalize_url(input: &str) -> String {
     } else {
         format!("{authority}:7890")
     };
-    let url = format!("{scheme}://{authority}{path}");
-    // v1.9: the home server is written down by its name, never by the machine's address.
-    crate::brand::canonical_url(&url).map_or(url, str::to_string)
+    format!("{scheme}://{authority}{path}")
 }
 
 /// What a voice join asks the hub for: a channel's room, or a DM call's private room.
@@ -2305,7 +2393,7 @@ async fn run_join(hub: &HubClient, channel: ChannelId, via: JoinVia, cfg: VoiceC
             return Err(e);
         }
     };
-    info!(channel = %channel, hub_ms = started.elapsed().as_millis() as u64, url = %resp.livekit_url, "voice join: hub join ok");
+    info!(channel = %channel, hub_ms = started.elapsed().as_millis() as u64, server = %crate::brand::show_address(&resp.livekit_url, false), "voice join: hub join ok");
     match VoiceSession::connect(&resp.livekit_url, &resp.livekit_token, cfg).await {
         Ok(ok) => {
             info!(channel = %channel, total_ms = started.elapsed().as_millis() as u64, "voice join: complete");
@@ -2333,7 +2421,7 @@ pub fn voice_error_message(e: &anyhow::Error) -> String {
         Some(JoinStep::Media) => "Não foi possível conectar o áudio da sala (etapa: conexão de mídia). \
              A rede parece estar bloqueando a conexão de voz. Tente outra rede ou desligue VPN, antivírus ou firewall."
             .into(),
-        None => format!("Não foi possível entrar na voz: {e:#}"),
+        None => format!("Não foi possível entrar na voz: {}", vox_log::scrub_ips(&format!("{e:#}"))),
     }
 }
 
@@ -2447,7 +2535,9 @@ pub fn friendly(e: &anyhow::Error) -> String {
     } else if l.contains("request") || l.contains("connect") || l.contains("dns") {
         "Não foi possível conectar ao servidor. Confira o endereço e se o servidor está ligado (porta 7890).".into()
     } else {
-        format!("Erro: {full}")
+        // The final fallback used to print the whole chain, and a network error carries the URL
+        // with the address: the screen hides addresses exactly like the log file does.
+        format!("Erro: {}", vox_log::scrub_ips(&full))
     }
 }
 
@@ -2462,7 +2552,7 @@ fn friendly_status(code: u16, full: &str) -> String {
         409 => "Isso já existe, ou mudou de estado enquanto você pedia.",
         429 => "Muitos pedidos seguidos. Aguarde alguns segundos e tente de novo.",
         500..=599 => "O servidor retornou um erro. Tente novamente em instantes.",
-        _ => return format!("Erro: {full}"),
+        _ => return format!("Erro: {}", vox_log::scrub_ips(full)),
     }
     .into()
 }
@@ -2480,8 +2570,6 @@ mod tests {
         assert_eq!(normalize_url("http://hub.example"), "http://hub.example:7890");
         assert_eq!(normalize_url("http://[::1]:7890"), "http://[::1]:7890");
         assert_eq!(normalize_url("localhost"), "http://localhost:7890");
-        // v1.9: the old address is written down as the home's name.
-        assert_eq!(normalize_url("http://147.15.124.229:7890"), crate::brand::HOME_URL);
     }
 
     #[test]

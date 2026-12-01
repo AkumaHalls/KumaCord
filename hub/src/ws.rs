@@ -29,6 +29,15 @@ pub struct WsQuery {
     token: Option<String>,
 }
 
+/// `Authorization: Bearer <session token>` (the app since 1.9.2).
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let t = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))?.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// `GET /ws?token=...` — the query parameter is only for an app that predates the header
+/// (v1.9.1 and older); the header keeps the session token out of URLs, proxy logs and `Referer`.
 pub async fn handler(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -37,7 +46,8 @@ pub async fn handler(
     slot: Option<Extension<crate::serve::ConnSlot>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(token) = q.token else {
+    let token = bearer(&headers).or(q.token);
+    let Some(token) = token else {
         return ApiErr::new(StatusCode::UNAUTHORIZED, "missing token").into_response();
     };
     let hash = sha256_hex(&token);

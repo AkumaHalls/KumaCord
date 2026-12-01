@@ -373,6 +373,36 @@ pub fn live_tag(ui: &mut Ui) -> Response {
     resp
 }
 
+/// The end-to-end lock with a soft pulse: a halo breathes behind the glyph and the ink goes from
+/// 78% to full. `pulse` is off for a warning (a sealed conversation whose key is missing is not
+/// "protected", so it must not look alive). The pulse asks for the next frame itself at 10 fps,
+/// under the repaint watch's threshold.
+pub fn pulse_lock(ui: &mut Ui, color: Color32, pulse: bool, hover: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        // "Reduzir animações" (Acessibilidade) zeroes egui's animation time, and a background
+        // window has nobody looking: the lock stays readable, but the halo and the extra frames
+        // stop. The caller's `pulse` still says whether the lock is "protected" (full ink).
+        let animated = pulse && ui.style().animation_time > 0.0 && ui.ctx().input(|i| i.focused);
+        let t = ui.input(|i| i.time) as f32;
+        let wave = if animated { 0.5 + 0.5 * (t * 2.4).sin() as f32 } else { 0.0 };
+        let alpha = |base: f32, span: f32| (base + span * wave).clamp(0.0, 255.0) as u8;
+        if animated {
+            let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha(20.0, 40.0));
+            ui.painter().circle_filled(rect.center(), 7.0 + 2.4 * wave, halo);
+        }
+        let a = if animated { alpha(198.0, 57.0) } else { 255 };
+        let ink = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
+        let glyph = ui.painter().layout_no_wrap(ph::LOCK_SIMPLE.to_owned(), theme::body(14.0), ink);
+        ui.painter().galley(rect.center() - glyph.size() / 2.0, glyph, ink);
+        if animated {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hover));
+    resp.on_hover_text(hover)
+}
+
 const LIVE_TEXT: &str = "ao vivo";
 const LIVE_FONT: f32 = 10.5;
 

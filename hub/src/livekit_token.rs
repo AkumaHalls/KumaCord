@@ -34,13 +34,16 @@ pub fn publish_sources(server_muted: bool) -> &'static [&'static str] {
 
 /// v1.3: what `mask` may publish. `SPEAK` gives the microphone, `VIDEO` the camera, `STREAM` the
 /// screen (and its audio). `None`: nothing at all — the person may still join and listen.
+///
+/// Same order as [`MEMBER_SOURCES`]: a masked member's grant and a full one's read the same, which
+/// keeps the token and the LiveKit admin permission comparable by eye and by test.
 pub fn sources_for(mask: u64, server_muted: bool) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if mask & vox_proto::perm::SPEAK != 0 && !server_muted {
-        out.push("microphone");
-    }
     if mask & vox_proto::perm::VIDEO != 0 {
         out.push("camera");
+    }
+    if mask & vox_proto::perm::SPEAK != 0 && !server_muted {
+        out.push("microphone");
     }
     if mask & vox_proto::perm::STREAM != 0 {
         out.push("screen_share");

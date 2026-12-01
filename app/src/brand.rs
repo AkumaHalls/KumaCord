@@ -28,39 +28,12 @@ pub const APP_NAME: &str = "KumaCord";
 /// showed up in the connect form, in the saved entries, in the server settings and in the logs.
 pub const HOME_URL: &str = "https://kumacord.akuma-labs.duckdns.org";
 
-/// The host the home server used to be saved under. Saved entries, the last server and the keys
-/// of remembered devices that still point here are moved to [`HOME_URL`] when the app loads.
-pub const LEGACY_HOME: &str = "147.15.124.229";
-
 /// The home server's own host name (the one in [`HOME_URL`]).
 pub const HOME_HOST: &str = "kumacord.akuma-labs.duckdns.org";
 
-/// `host` is the home server, under any of the names it has had.
+/// `host` is the home server.
 pub fn is_home_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case(HOME_HOST) || host.eq_ignore_ascii_case(LEGACY_HOME)
-}
-
-/// The address the home server used to be saved under (any scheme or port).
-pub fn is_legacy_home(url: &str) -> bool {
-    host_of(url).is_some_and(|h| h.eq_ignore_ascii_case(LEGACY_HOME))
-}
-
-/// The home server's name for an address that still carries the old IP (`None` for anything else).
-pub fn canonical_url(url: &str) -> Option<&'static str> {
-    is_legacy_home(url).then_some(HOME_URL)
-}
-
-/// The host of a URL, without the scheme, the port or the path.
-fn host_of(url: &str) -> Option<&str> {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split('/').next()?;
-    if let Some(r) = authority.strip_prefix('[') {
-        return r.split_once(']').map(|(h, _)| h);
-    }
-    match authority.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
-        Some((h, _)) => Some(h),
-        None => Some(authority),
-    }
+    host.eq_ignore_ascii_case(HOME_HOST)
 }
 
 /// How the interface shows an address (v1.9): the home server by its name, a host name as typed,
@@ -110,16 +83,6 @@ mod address_tests {
     use super::*;
 
     #[test]
-    fn the_old_address_is_recognised_and_shown_as_a_name() {
-        assert!(is_legacy_home("http://147.15.124.229:7890"));
-        assert!(is_legacy_home("147.15.124.229"));
-        assert_eq!(canonical_url("http://147.15.124.229:7890"), Some(HOME_URL));
-        assert_eq!(canonical_url("http://192.0.2.9:7890"), None);
-        assert_eq!(show_address("http://147.15.124.229:7890", true), HOME_HOST);
-        assert_eq!(show_address(HOME_URL, true), HOME_HOST);
-    }
-
-    #[test]
     fn no_bare_ip_ever_reaches_the_interface() {
         assert_eq!(show_address("http://192.0.2.9:7890", true), "servidor:7890");
         assert_eq!(show_address("http://192.0.2.9", false), "servidor");
@@ -127,6 +90,7 @@ mod address_tests {
         assert_eq!(show_address("http://127.0.0.1:7997", true), "este computador:7997");
         assert_eq!(show_address("http://[2001:db8::1]:7890", true), "servidor:7890");
         assert_eq!(show_address("http://casa.duckdns.org:7890", true), "casa.duckdns.org:7890");
+        assert_eq!(show_address(HOME_URL, true), HOME_HOST);
     }
 }
 

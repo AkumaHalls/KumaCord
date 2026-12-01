@@ -805,7 +805,7 @@ impl App {
         self.servers.edit = None;
         self.host.tab = HomeTab::Connect;
         let plan = plan(&e, !self.form.password.is_empty(), device, hosted.is_some());
-        tracing::info!(id, url = %e.url, saved_password = !self.form.password.is_empty(), device_token = device, ?plan, "saved server clicked");
+        tracing::info!(id, server = %crate::brand::show_address(&e.url, false), saved_password = !self.form.password.is_empty(), device_token = device, ?plan, "saved server clicked");
         let title = e.title();
         match plan {
             Plan::Join => self.connect(),
@@ -900,7 +900,7 @@ impl App {
             now_ms: crate::app::now_ms(),
         };
         let id = self.settings.remember_server(login);
-        tracing::info!(id, %url, entries = self.settings.servers.servers.len(), "server list: entry saved");
+        tracing::info!(id, server = %crate::brand::show_address(&url, false), entries = self.settings.servers.servers.len(), "server list: entry saved");
     }
 
     /// A login failed: the form shows (filled in) with the reason.

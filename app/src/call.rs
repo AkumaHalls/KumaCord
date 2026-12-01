@@ -627,8 +627,31 @@ impl App {
         left.label(RichText::new(ph::SPEAKER_HIGH).size(19.0).color(theme::NEVOA()));
         left.label(RichText::new(self.room_name()).font(theme::display(17.0)).color(theme::GIZ()));
         left.label(RichText::new(self.stage_meta()).size(13.0).color(theme::NEVOA()));
+        if let (true, true) = self.voice_e2ee() {
+            ui_kit::pulse_lock(&mut left, theme::ONLINE, true, "Chamada criptografada de ponta a ponta: o áudio e o vídeo não passam legíveis pelo servidor.");
+        }
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
         self.stage_tools(&mut right, false);
+    }
+
+    /// Whether the voice room on screen is sealed, and whether this installation can open it. A
+    /// private call uses the pair's derived key (known only when the peer's public key is here); a
+    /// channel uses the server key.
+    pub fn voice_e2ee(&self) -> (bool, bool) {
+        if self.in_dm_call() {
+            // The open conversation names the peer; a call from a brand-new DM may not be in the
+            // list yet, and then the call itself names the pair.
+            let peer = self.dms.voice_dm.and_then(|d| {
+                self.dms
+                    .conv(d)
+                    .map(|c| c.peer.id)
+                    .or_else(|| self.my_id().and_then(|me| self.dms.call.as_ref().filter(|c| c.dm_id == d).map(|c| c.peer_of(me).id)))
+            });
+            let known = peer.is_some_and(|p| self.e2ee.peers.contains(&p));
+            (self.e2ee.dms, known)
+        } else {
+            (self.e2ee.enabled, self.e2ee.has_key)
+        }
     }
 
     /// The name of the room we are in (a private call's title for a DM call).
