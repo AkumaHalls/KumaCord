@@ -99,7 +99,7 @@ Write-Host "assinatura ok"
 $changelog = Join-Path $RepoRoot "CHANGELOG.md"
 $notes = ""
 if (Test-Path $changelog) {
-    $lines = Get-Content $changelog
+    $lines = Get-Content $changelog -Encoding UTF8
     $inSection = $false
     foreach ($l in $lines) {
         if ($l -match "^## \[$Version\]") { $inSection = $true; continue }
@@ -119,7 +119,7 @@ $manifest = [ordered]@{
     sha256    = $sha
     signature = $signature
 }
-($manifest | ConvertTo-Json) | Set-Content (Join-Path $dist "latest.json") -Encoding ascii
+($manifest | ConvertTo-Json) | Set-Content (Join-Path $dist "latest.json") -Encoding utf8
 Write-Host "latest.json pronto"
 
 # 7. O corpo da release.
