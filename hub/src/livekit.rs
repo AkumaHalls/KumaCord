@@ -165,6 +165,10 @@ async fn forward(pipe: impl AsyncRead + Unpin) {
     let mut buf = Vec::new();
     while let Ok(true) = read_line_capped(&mut reader, &mut buf).await {
         let raw = String::from_utf8_lossy(&buf);
+        // IPs first, before anything is clipped: a summary cut in the middle of an address
+        // would leave a fragment ("190.5...") that the writer's scrubber can no longer
+        // recognize. The server address never reaches a log line, full or partial.
+        let raw = vox_log::scrub_ips(&raw);
         // Summaries parse the whole line (some carry a 30 kB SDP); everything else is clipped.
         let summary = summarize(&raw);
         let line = clean(&raw, MAX_LINE);
@@ -469,7 +473,19 @@ mod tests {
     #[test]
     fn summarizes_advertised_ips() {
         let line = "2026-10-09T23:51:30.330-0300	INFO	livekit	rtcconfig/webrtc_config.go:105	using external IPs	{\"ips\": [\"203.0.113.10/192.168.1.50\"], \"advertiseInternalIP\": true}";
-        let s = summarize(line).unwrap();
-        assert!(s.contains("ips=203.0.113.10/192.168.1.50"), "{s}");
+        let s = summarize(&vox_log::scrub_ips(line)).unwrap();
+        assert!(s.contains("ips=[ip]/[ip]"), "{s}");
+        assert!(!s.contains("203."), "{s}");
+    }
+
+    #[test]
+    fn a_summary_cut_cannot_leave_half_an_ip() {
+        // O IP comeca antes do corte de 200 bytes e terminaria depois dele: sem o scrub antes
+        // do `clean`, o log guardava "190.5..." (o caso real do log do hub).
+        let pad = "x".repeat(175);
+        let line = format!("2026-10-09T23:51:30.330-0300\tINFO\tlivekit\trtcconfig/webrtc_config.go:105\tusing external IPs {pad} 190.52.72.10\t{{}}");
+        let s = summarize(&vox_log::scrub_ips(&line)).unwrap();
+        assert!(!s.contains("190."), "{s}");
+        assert!(s.contains("[ip]"), "{s}");
     }
 }

@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForMultipleObjects,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
@@ -49,7 +50,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 use windows_core::BOOL;
 
 use super::adapters::{adapter_by_luid, luid_u64};
@@ -317,6 +318,68 @@ pub(crate) fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let ow = ((w as f64 * s) as u32) & !1;
     let oh = ((h as f64 * s) as u32) & !1;
     (ow.max(2), oh.max(2))
+}
+
+/// Recorte (esquerda, topo, direita, base) para tirar do frame do WGC a moldura que o DWM
+/// desenha em volta da janela capturada.
+///
+/// No Windows 10 o WGC entrega o retângulo da janela *com* a moldura invisível de
+/// redimensionamento (8 px em cada lado quando maximizada, por exemplo), e o DWM sabe qual é
+/// a parte realmente visível (`DWMWA_EXTENDED_FRAME_BOUNDS`). Cortar a diferença deixa o
+/// stream com exatamente o que está na tela — sem a borda amarela de captura nem faixas
+/// pretas nas pontas. `content` é o tamanho que o frame veio; quando ele já é o frame
+/// estendido, não há o que cortar.
+fn crop_insets(win: (i32, i32, i32, i32), ext: (i32, i32, i32, i32), content: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (wl, wt, wr, wb) = win;
+    let (el, et, er, eb) = ext;
+    let win_w = wr - wl;
+    let win_h = wb - wt;
+    let (cw, ch) = content;
+    if win_w <= 0 || win_h <= 0 || cw < 2 || ch < 2 {
+        return (0, 0, 0, 0);
+    }
+    // O frame já veio recortado no frame estendido: cortar de novo comeria conteúdo.
+    if cw == (er - el).max(1) as u32 && ch == (eb - et).max(1) as u32 {
+        return (0, 0, 0, 0);
+    }
+    let l = (el - wl).max(0) as u64;
+    let t = (et - wt).max(0) as u64;
+    let r = (wr - er).max(0) as u64;
+    let b = (wb - eb).max(0) as u64;
+    // DPI diferente (o frame não tem o tamanho físico da janela): proporcional.
+    let (l, r) = if (cw as i64) == win_w as i64 {
+        (l, r)
+    } else {
+        (l * cw as u64 / win_w as u64, r * cw as u64 / win_w as u64)
+    };
+    let (t, b) = if (ch as i64) == win_h as i64 {
+        (t, b)
+    } else {
+        (t * ch as u64 / win_h as u64, b * ch as u64 / win_h as u64)
+    };
+    let (l, t, r, b) = (l as u32, t as u32, r as u32, b as u32);
+    // Sanidade: uma moldura é fina; qualquer coisa perto de metade da tela é coordenada de
+    // outro espaço (DPI, janela em outro monitor) e não deve virar recorte.
+    if l + r >= cw / 2 + cw % 2 || t + b >= ch / 2 + ch % 2 || (l, t, r, b) == (0, 0, 0, 0) {
+        return (0, 0, 0, 0);
+    }
+    (l, t, r, b)
+}
+
+/// Recorte da janela `hwnd` para um frame de `content` pixels: lê o retângulo da janela e o
+/// frame estendido do DWM (a parte visível). Sem DWM/composição, devolve zero.
+unsafe fn window_crop(hwnd: HWND, content: SizeInt32) -> (u32, u32, u32, u32) {
+    let mut win = RECT::default();
+    if GetWindowRect(hwnd, &mut win).is_err() {
+        return (0, 0, 0, 0);
+    }
+    let mut ext = RECT::default();
+    let ok = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ext as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_ok();
+    if !ok {
+        return (0, 0, 0, 0);
+    }
+    let content = (content.Width.max(0) as u32, content.Height.max(0) as u32);
+    self::crop_insets((win.left, win.top, win.right, win.bottom), (ext.left, ext.top, ext.right, ext.bottom), content)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -959,6 +1022,11 @@ struct Capture<S: Sink> {
     frame_token: i64,
     closed_token: i64,
     pool_size: SizeInt32,
+    /// Visible part of the captured frame (see [`crop_insets`]): keeps the Windows 10 capture
+    /// border and the invisible DWM resize frame out of the stream.
+    crop: (u32, u32, u32, u32),
+    /// Frame size `crop` was computed for.
+    crop_size: SizeInt32,
     conv: Converter,
     /// Always `Some` until `Drop`, which tears the sink down first (before the device).
     sink: Option<S>,
@@ -1166,6 +1234,14 @@ impl<S: Sink> Capture<S> {
             "video capture started"
         );
 
+        let crop = match hwnd {
+            Some(h) => unsafe { window_crop(h, pool_size) },
+            None => (0, 0, 0, 0),
+        };
+        if crop != (0, 0, 0, 0) {
+            tracing::info!(?crop, "window capture: cropping the DWM frame out of the stream");
+        }
+
         Ok(Self {
             target,
             hwnd,
@@ -1183,6 +1259,8 @@ impl<S: Sink> Capture<S> {
             frame_token,
             closed_token,
             pool_size,
+            crop,
+            crop_size: pool_size,
             conv,
             sink: Some(sink),
             pacer: Pacer::new(cfg.max_fps),
@@ -1357,6 +1435,15 @@ impl<S: Sink> Capture<S> {
 
     fn consider(&mut self, frame: Direct3D11CaptureFrame, from_timer: bool) -> Result<()> {
         let content = frame.ContentSize().map_err(|e| os("ContentSize", e))?;
+        // Moldura do DWM: recalculada quando a janela muda de tamanho (maximizar muda a
+        // espessura invisível em volta).
+        if content != self.crop_size {
+            self.crop = match self.hwnd {
+                Some(h) => unsafe { window_crop(h, content) },
+                None => (0, 0, 0, 0),
+            };
+            self.crop_size = content;
+        }
         // Minimized window: pause (WGC mostly stops sending frames anyway). No GPU work, no spin.
         if let Some(h) = self.hwnd {
             if unsafe { IsIconic(h) }.as_bool() {
@@ -1445,7 +1532,12 @@ impl<S: Sink> Capture<S> {
         unsafe { tex.GetDesc(&mut desc) };
         let src_w = (content.Width as u32).min(desc.Width);
         let src_h = (content.Height as u32).min(desc.Height);
-        let (ow, oh) = fit(src_w, src_h, self.cfg.max_width, self.cfg.max_height);
+        // O recorte da moldura do DWM é só a origem no video processor: custo zero.
+        let (cl, ct, cr, cb) = self.crop;
+        let crop_w = src_w.saturating_sub(cl).saturating_sub(cr);
+        let crop_h = src_h.saturating_sub(ct).saturating_sub(cb);
+        let (cl, ct, cw, ch) = if crop_w >= 2 && crop_h >= 2 { (cl, ct, crop_w, crop_h) } else { (0, 0, src_w, src_h) };
+        let (ow, oh) = fit(cw, ch, self.cfg.max_width, self.cfg.max_height);
         if (ow, oh) != self.out_size {
             if self.out_size != (0, 0) {
                 tracing::info!(w = ow, h = oh, "video output size changed");
@@ -1454,7 +1546,7 @@ impl<S: Sink> Capture<S> {
         }
         self.conv
             .ensure(&self.device, desc.Width, desc.Height, ow, oh)?;
-        let out = self.conv.convert(&tex, src_w, src_h)?.clone();
+        let out = self.conv.convert_slice_rect(&tex, 0, (cl, ct, cl + cw, ct + ch))?.clone();
         let sink = self.sink.as_mut().expect("sink present until drop");
         sink.submit(&self.ctx, &out, ow, oh, ts_us)?;
         self.last_submit = Some(Instant::now());
@@ -1566,4 +1658,34 @@ pub(crate) fn create_device(
         vendor: 0,
     });
     Ok((dev, ctx, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_insets;
+
+    #[test]
+    fn recorta_a_moldura_invisivel_do_windows_10() {
+        // Janela maximizada: o DWM diz 1920x1040 visiveis; o retangulo da janela (e o frame
+        // que o WGC entrega) tem 8 px invisiveis em cada lado.
+        assert_eq!(crop_insets((-8, -8, 1928, 1048), (0, 0, 1920, 1040), (1936, 1056)), (8, 8, 8, 8));
+        // Janela solta: mesma moldura fina em volta.
+        assert_eq!(crop_insets((100, 100, 1100, 800), (108, 108, 1092, 792), (1000, 700)), (8, 8, 8, 8));
+    }
+
+    #[test]
+    fn sem_moldura_ou_ja_recortado_nao_mexe() {
+        // O WGC ja entregou exatamente a parte visivel.
+        assert_eq!(crop_insets((-8, -8, 1928, 1048), (0, 0, 1920, 1040), (1920, 1040)), (0, 0, 0, 0));
+        // Sem diferenca entre janela e DWM.
+        assert_eq!(crop_insets((100, 100, 900, 700), (100, 100, 900, 700), (800, 600)), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn recorte_absurdo_e_ignorado() {
+        // Coordenadas de outro espaco (DPI/monitor): nada de cortar metade da tela.
+        assert_eq!(crop_insets((0, 0, 1000, 700), (300, 200, 700, 500), (1000, 700)), (0, 0, 0, 0));
+        // Dimensoes degeneradas.
+        assert_eq!(crop_insets((0, 0, 0, 0), (0, 0, 0, 0), (100, 100)), (0, 0, 0, 0));
+    }
 }

@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.9.2] - 2026-12-01
+
+### Corrigido (compartilhamento de tela)
+
+- **Tela preta para quem assistia (só com criptografia ponta a ponta)**: o pedido dos eventos de
+  tempo de publicação era feito **depois** de o stream ir ao ar. O handler de tempo instala um
+  *frame transformer* no mesmo `video_sender` que o `FrameCryptor` já ocupava, e essa instalação
+  sobrescrevia o cifrador: o quadro saía do encoder, era marcado como pronto e morria ali. A
+  chamada agora acontece **antes** do publish, então o gerenciador de E2EE encadeia
+  cifrador → trailer no mesmo sender (`golive/publish.rs`, `golive/camera.rs`). O caminho sem
+  criptografia (Raw) nem pede os eventos, e a câmera passou a seguir a mesma ordem — o mesmo
+  defeito existia nela.
+- **Moldura amarela em volta da janela compartilhada**: no Windows 10 o sistema não deixa remover
+  a borda de captura de janela (o `SetIsBorderRequired` é do Windows 11), e o frame que o Windows
+  Graphics Capture entrega inclui a moldura invisível de 8 px. A captura de janela passou a
+  comparar `DWMWA_EXTENDED_FRAME_BOUNDS` com o retângulo da janela e recorta a diferença antes de
+  converter e escalar o quadro, então o que chega ao outro lado é só o conteúdo do app.
+
+### Corrigido (atualização)
+
+- **O pill fechava o app sem atualizar**: o lançamento do instalador não reportava de volta e a
+  fase `Restarting` ficava presa para sempre — a janela dizia "reiniciando" e nada acontecia.
+  Agora o canal da thread continua aberto durante a fase; ao lançar o instalador, o app espera um
+  instante e sai (quem troca os arquivos é o instalador), e uma falha de lançamento volta para
+  "pronta para instalar" com o motivo escrito na janela de atualização, em vez de morrer calado.
+  Um vigia de 10 s cobre a thread que travar no meio.
+- **Log do hub sem pedaço de IP**: o resumo de uma linha do LiveKit era cortado em 200 bytes
+  **antes** de o mascaramento de IP rodar, e um endereço partido no meio do corte deixava um
+  fragmento legível no arquivo. Agora o mascaramento acontece antes do corte, na linha inteira.
+
+### Testes
+
+- `crop_insets` (moldura da janela maximizada, janela solta, quadro já recortado, coordenadas de
+  outro espaço e dimensões degeneradas), `restarting_sai_sem_canal`, e os dois casos do resumo do
+  LiveKit (`ips=[ip]` e o IP que atravessa o corte de 200 bytes).
+
 ## [1.9.1] - 2026-12-01
 
 ### Corrigido (segurança, achados da auditoria da 1.9.0)

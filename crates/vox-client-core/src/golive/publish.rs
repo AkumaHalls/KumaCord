@@ -635,8 +635,14 @@ struct VideoPublication {
 
 impl VideoPublication {
     #[allow(clippy::too_many_arguments)]
-    async fn publish(room: &Room, path: VideoPath, source: NativeVideoSource, width: u32, height: u32, fps: u32, max_bitrate: u64, encoder: VideoEncoderBackend) -> Result<Self> {
+    async fn publish(room: &Room, path: VideoPath, source: NativeVideoSource, width: u32, height: u32, fps: u32, max_bitrate: u64, encoder: VideoEncoderBackend, with_timing: bool) -> Result<(Self, Option<PublishTimingEventStream>)> {
         let track = LocalVideoTrack::create_video_track("screenshare", RtcVideoSource::Native(source.clone()));
+        // The publish-timing observer is a sender frame transformer, and the E2EE frame cryptor is
+        // another one: WebRTC keeps only the last transformer installed on a sender. Asking for
+        // the events **before** `publish_track` makes the E2EE manager chain the two when it
+        // installs the cryptor. Installing the observer afterwards would replace the cryptor and
+        // ship the share unencrypted, which viewers with E2EE render as a black tile.
+        let timing = with_timing.then(|| track.publish_timing_events());
         let publish = TrackPublishOptions {
             source: TrackSource::Screenshare,
             video_codec: VideoCodec::H264,
@@ -660,7 +666,7 @@ impl VideoPublication {
             "screenshare video published (host upload: ~{:.1} Mbps per viewer at full quality)",
             max_bitrate as f64 / 1e6
         );
-        Ok(Self { path, source, track, publication, fps, max_bitrate, encoder })
+        Ok((Self { path, source, track, publication, fps, max_bitrate, encoder }, timing))
     }
 
     fn compatible(&self, fps: u32, max_bitrate: u64, encoder: VideoEncoderBackend) -> bool {
@@ -1095,14 +1101,24 @@ impl ActiveShare {
                         if pubs.encoded.is_none() {
                             // The encoder may already be producing; frames pushed before the track
                             // is published are dropped and the first subscriber's PLI gets an IDR.
-                            let v = VideoPublication::publish(room, VideoPath::Encoded, video_source, width, height, fps, max_bitrate, VideoEncoderBackend::PreEncoded).await?;
+                            // The timing stream is requested before publication so the E2EE frame
+                            // cryptor chains with it instead of being replaced by it.
+                            let (v, stream) = VideoPublication::publish(room, VideoPath::Encoded, video_source, width, height, fps, max_bitrate, VideoEncoderBackend::PreEncoded, true).await?;
+                            if let Some(stream) = stream {
+                                *timing.lock() = Some(stream);
+                            }
                             pubs.encoded = Some(v);
                         }
                         // Per-frame "WebRTC encoded it" events (see `DropTracker`). This installs a
                         // sender frame transformer that only observes: packet trailers stay off, so
                         // the bitstream viewers get is unchanged.
                         let track = &pubs.encoded.as_ref().expect("published above").track;
-                        *timing.lock() = Some(track.publish_timing_events());
+                        if timing.lock().is_none() {
+                            // The publication was reused: its handler was installed (and chained
+                            // with the E2EE cryptor) when it was first published, so this only
+                            // opens a new subscription.
+                            *timing.lock() = Some(track.publish_timing_events());
+                        }
                         info!(backend = %backend_name, encoder = %label, max_kbps = max_bitrate / 1000, "share path: pre-encoded H.264 (no software encoder)");
                         return Ok((VideoPath::Encoded, producer, counters, Some((backend_name, feedback)), attempt));
                     }
@@ -1119,7 +1135,9 @@ impl ActiveShare {
         pubs.drop_incompatible(room, VideoPath::Raw, fps, max_bitrate, encoder).await;
         if pubs.raw.is_none() {
             let video_source = NativeVideoSource::new(VideoResolution { width, height }, true);
-            pubs.raw = Some(VideoPublication::publish(room, VideoPath::Raw, video_source, width, height, fps, max_bitrate, encoder).await?);
+            // Raw path: libwebrtc encodes, the E2EE cryptor is the only transformer wanted here.
+            let (v, _) = VideoPublication::publish(room, VideoPath::Raw, video_source, width, height, fps, max_bitrate, encoder, false).await?;
+            pubs.raw = Some(v);
         }
         let video_source = pubs.raw.as_ref().expect("published above").source.clone();
         let producer = start_raw(source, opts, width, height, video_source, counters.clone(), false, preview)?;

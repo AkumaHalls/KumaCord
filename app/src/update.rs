@@ -15,8 +15,8 @@
 //!   reinício automático.
 
 use std::io::Read;
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use eframe::egui::Color32;
@@ -48,6 +48,16 @@ const AUTO_CHECK_MINUTES: u64 = 30;
 /// Por quantos segundos a seta do canto chama atenção (balanço + anel pulsando).
 /// Depois disso ela fica parada: um badge não deve custar repaint a sessão inteira.
 const BADGE_CALL_SECS: f64 = 25.0;
+/// Quantos quadros a tela de reinício pinta antes de o app sair. O instalador já está
+/// rodando; sair rápido libera o exe para a troca dos arquivos.
+const RESTART_FRAMES: u32 = 4;
+
+/// `Restarting` já pintou o suficiente? Função pura para a regressão: a saída não pode
+/// depender de haver um canal de mensagens em voo (foi assim que o app ficou aberto e
+/// só o `taskkill` do instalador o fechava).
+fn restart_due(phase: &Phase, blink: u32) -> bool {
+    matches!(phase, Phase::Restarting) && blink > RESTART_FRAMES
+}
 
 /// O brilho da notificação: o dourado virou o blurple do Discord (a marca do espelho
 /// v1.1.1) sobre o dark novo — contraste alto, sem inventar cor solta pelo app.
@@ -130,7 +140,8 @@ enum Msg {
     Verifying,
     /// Baixou e conferiu: o instalador está em `path`, esperando o clique.
     Pending { manifest: Box<Manifest>, path: std::path::PathBuf },
-    Restarting,
+    /// O instalador não abriu: a atualização volta a esperar o clique com o motivo à vista.
+    ApplyFailed { manifest: Box<Manifest>, path: std::path::PathBuf, error: String },
 }
 
 /// O estado do updater na `App` (uma por sessão).
@@ -144,6 +155,11 @@ pub struct UpdateUi {
     window_open: bool,
     /// A última resposta de uma checagem manual (o Sobre mostra).
     manual_status: Option<String>,
+    /// O instalador já verificado não abriu (o Sobre mostra e a atualização volta a
+    /// esperar o clique; `None` = nada deu errado no lançamento).
+    apply_error: Option<String>,
+    /// Quando o lançamento do instalador começou (relógio do watchdog do `Restarting`).
+    restart_at: Option<Instant>,
     /// v1.0.3: quando a versão disponível foi oferecida pela primeira vez
     /// `(version, unix ms)` — vem do settings e volta pra ele (o prazo conta
     /// daqui, não de cada boot, então adiar não reinicia a carência).
@@ -250,23 +266,30 @@ impl App {
         matches!(self.update.phase, Phase::Pending { .. })
     }
 
-    /// O caminho do instalador que está esperando o clique.
-    pub fn update_pending_path(&self) -> Option<std::path::PathBuf> {
-        match &self.update.phase {
-            Phase::Pending { path, .. } => Some(path.clone()),
-            _ => None,
-        }
-    }
-
     /// O usuário clicou na seta: aplica a atualização já verificada.
     pub fn update_apply_start(&mut self) {
-        let Some(path) = self.update_pending_path() else {
-            return;
-        };
+        if matches!(self.update.phase, Phase::Restarting) {
+            return; // já está saindo; um segundo clique não lança outro instalador
+        }
+        let Phase::Pending { manifest, path } = &self.update.phase else { return };
+        let (manifest, path) = (manifest.clone(), path.clone());
+        self.update.apply_error = None;
+        self.update.restart_at = Some(Instant::now());
         self.update.phase = Phase::Restarting;
-        std::thread::spawn(move || {
-            if let Err(e) = launch_installer(&path) {
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        self.update.rx = Some(rx);
+        std::thread::spawn(move || match launch_installer(&path) {
+            Ok(()) => {
+                // O instalador já está rodando e é ele quem substitui os arquivos; sair
+                // sozinho libera o exe. O app não depende do `taskkill` do instalador (era
+                // assim que uma falha de lançamento deixava a tela presa em "reiniciando").
+                std::thread::sleep(Duration::from_millis(900));
+                tracing::info!("update: saindo para o instalador");
+                std::process::exit(0);
+            }
+            Err(e) => {
                 tracing::warn!(error = %e, "update: falha ao aplicar a atualização");
+                let _ = tx.send(Msg::ApplyFailed { manifest, path, error: format!("Não deu para abrir o instalador: {e}") });
             }
         });
     }
@@ -394,9 +417,23 @@ impl App {
 
     /// Consome as mensagens da thread em voo (uma por quadro).
     pub fn update_poll(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.update.rx.take() else { return };
+        let Some(rx) = self.update.rx.take() else {
+            // Sem thread em voo, mas a fase `Restarting` pode ter sido armada pelo clique na
+            // seta (que não abre canal): a saída tem de acontecer mesmo assim.
+            self.update_restart_tick(ctx);
+            return;
+        };
         let mut keep = None;
-        for msg in rx.try_iter() {
+        let mut hung_up = false;
+        loop {
+            let msg = match rx.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    hung_up = true;
+                    break;
+                }
+            };
             match msg {
                 Msg::UpToDate => {
                     self.update.phase = Phase::UpToDate;
@@ -446,12 +483,26 @@ impl App {
                 Msg::Verifying => self.update.phase = Phase::Verifying,
                 Msg::Pending { manifest, path } => {
                     tracing::info!(version = %manifest.version, "update: pronto, esperando o clique");
+                    self.update.apply_error = None;
                     self.update.phase = Phase::Pending { manifest, path };
                 }
-                Msg::Restarting => {
-                    self.update.phase = Phase::Restarting;
+                Msg::ApplyFailed { manifest, path, error } => {
+                    tracing::warn!(error = %error, "update: instalador não abriu");
+                    // A atualização continua baixada e conferida: volta para "pronta" e
+                    // mostra o motivo, em vez de deixar a tela presa em "reiniciando".
+                    self.update.apply_error = Some(error);
+                    self.update.window_open = true;
+                    self.update.phase = Phase::Pending { manifest, path };
                 }
             }
+        }
+        // A thread sumiu sem avisar (pânico antes de reportar o erro): com a fase ainda em
+        // `Restarting` o app ficaria preso; volta para uma fase com motivo visível.
+        if hung_up && matches!(self.update.phase, Phase::Restarting) {
+            self.update.phase = Phase::Failed;
+            self.update.window_open = true;
+            self.update.manual_status =
+                Some("Não deu para abrir o instalador da atualização. Tente de novo em Configurações → Sobre.".into());
         }
         // Enquanto algo está em voo, a UI precisa continuar animando.
         if matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Restarting) {
@@ -471,14 +522,37 @@ impl App {
         if self.update.rx.is_none() {
             self.update.rx = keep;
         }
-        // Reinício: dá um instante para a mensagem pintar e sai — o instalador
-        // (já lançado com um atraso de 1 s) substitui os arquivos e reabre o app.
-        if matches!(self.update.phase, Phase::Restarting) {
-            if self.update.blink > 4 {
-                tracing::info!("update: saindo para o instalador");
-                std::process::exit(0);
-            }
+        // Com um lançamento em voo quem sai é a thread (sucesso) ou `Msg::ApplyFailed`
+        // (erro visível); a saída por contagem só cobre uma fase `Restarting` sem canal,
+        // que antes ficava presa para sempre.
+        self.update_restart_tick(ctx);
+    }
+
+    /// Reinício: dá um instante para a mensagem pintar e sai — o instalador (já lançado)
+    /// substitui os arquivos e reabre o app. Sem canal em voo, a saída é por contagem; com
+    /// um lançamento em voo, quem decide é a thread (e um watchdog impede a fase de ficar
+    /// presa se ela travar).
+    fn update_restart_tick(&mut self, ctx: &egui::Context) {
+        if !matches!(self.update.phase, Phase::Restarting) {
+            self.update.restart_at = None;
+            return;
         }
+        ctx.request_repaint_after(Duration::from_millis(150));
+        if self.update.rx.is_some() {
+            if self.update.restart_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+                tracing::warn!("update: o lançamento do instalador não respondeu");
+                self.update.phase = Phase::Failed;
+                self.update.window_open = true;
+                self.update.manual_status = Some("O instalador não abriu. Tente de novo em Configurações → Sobre.".into());
+                self.update.rx = None;
+            }
+            return;
+        }
+        if restart_due(&self.update.phase, self.update.blink) {
+            tracing::info!("update: saindo para o instalador");
+            std::process::exit(0);
+        }
+        self.update.blink = self.update.blink.wrapping_add(1);
     }
 
     /// O banner em qualquer tela (não é toast: não some sozinho).
@@ -849,6 +923,9 @@ impl App {
                             .font(theme::body(12.5))
                             .color(theme::NEVOA()),
                     );
+                    if let Some(motivo) = &self.update.apply_error {
+                        ui.label(egui::RichText::new(motivo.as_str()).font(theme::body(12.5)).color(theme::AO_VIVO_TINTA()));
+                    }
                     ui.add_space(8.0);
                     if ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::DOWNLOAD_SIMPLE), "Instalar agora").clicked() {
                         self.update_apply_start();
@@ -1220,6 +1297,20 @@ mod tests {
         // (b) ninguém abriu canal novo: `keep` (o antigo) é o que fica.
         let (_tx2, rx_antigo): (std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Msg>) = std::sync::mpsc::channel();
         assert!(esquecer(None, Some(rx_antigo)).is_some(), "sem canal novo, o antigo continua");
+    }
+
+    /// A regressão do pill: sem canal em voo (o clique na seta não abre canal), `Restarting`
+    /// ainda tem de sair sozinho. Antes o `update_poll` retornava cedo com `rx = None` e o
+    /// app só fechava porque o instalador rodava `taskkill`.
+    #[test]
+    fn restarting_sai_sem_canal() {
+        for blink in 0..=RESTART_FRAMES {
+            assert!(!restart_due(&Phase::Restarting, blink), "ainda pinta o quadro {blink}");
+        }
+        assert!(restart_due(&Phase::Restarting, RESTART_FRAMES + 1));
+        let pendente = Phase::Pending { manifest: Box::new(manifest("1.0.0")), path: "/tmp/x".into() };
+        assert!(!restart_due(&pendente, RESTART_FRAMES + 1), "só Restarting sai");
+        assert!(!restart_due(&Phase::Idle, u32::MAX));
     }
 
     #[test]

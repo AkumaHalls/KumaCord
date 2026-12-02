@@ -198,8 +198,12 @@ struct CameraTrack {
 }
 
 impl CameraTrack {
-    async fn publish(room: &Room, path: VideoPath, source: NativeVideoSource, fps: u32, max_bitrate: u64, encoder: VideoEncoderBackend) -> Result<Self> {
+    async fn publish(room: &Room, path: VideoPath, source: NativeVideoSource, fps: u32, max_bitrate: u64, encoder: VideoEncoderBackend, with_timing: bool) -> Result<(Self, Option<PublishTimingEventStream>)> {
         let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source.clone()));
+        // See `VideoPublication::publish`: the timing observer and the E2EE frame cryptor are both
+        // sender transformers, so the observer has to be requested before publication for the
+        // E2EE manager to chain them (otherwise the camera goes out in the clear).
+        let timing = with_timing.then(|| track.publish_timing_events());
         let opts = TrackPublishOptions {
             source: TrackSource::Camera,
             video_codec: VideoCodec::H264,
@@ -214,7 +218,7 @@ impl CameraTrack {
             .await
             .map_err(|e| anyhow!("publish camera ({path:?} path): {e}"))?;
         info!(?path, fps, max_kbps = max_bitrate / 1000, "camera video published");
-        Ok(Self { path, source, track, publication, fps, max_bitrate, encoder })
+        Ok((Self { path, source, track, publication, fps, max_bitrate, encoder }, timing))
     }
 
     async fn unpublish(self, room: &Room) {
@@ -422,8 +426,13 @@ impl ActiveCamera {
         };
         pubs.drop_incompatible(room, path, opts.fps, max_bitrate, encoder).await;
         if pubs.slot(path).is_none() {
-            match CameraTrack::publish(room, path, video_source, opts.fps, max_bitrate, encoder).await {
-                Ok(t) => *pubs.slot(path) = Some(t),
+            match CameraTrack::publish(room, path, video_source, opts.fps, max_bitrate, encoder, path == VideoPath::Encoded).await {
+                Ok((t, stream)) => {
+                    if let Some(stream) = stream {
+                        *timing.lock() = Some(stream);
+                    }
+                    *pubs.slot(path) = Some(t);
+                }
                 Err(e) => {
                     drop(capture);
                     return Err(fail(e, "Não foi possível publicar a câmera na sala.".into(), pubs));
@@ -431,8 +440,9 @@ impl ActiveCamera {
             }
         }
         let t = pubs.slot(path).as_ref().expect("published above");
-        if path == VideoPath::Encoded {
-            // Per-frame "WebRTC encoded it" events for the drop guard (observe-only).
+        if path == VideoPath::Encoded && timing.lock().is_none() {
+            // Reused publication (camera restarted in this session): the handler is already
+            // installed and chained with the E2EE cryptor, so this only opens a new subscription.
             *timing.lock() = Some(t.track.publish_timing_events());
         }
         let track = t.track.clone();
