@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.9.3] - 2026-12-02
+
+### Corrigido (atualização)
+
+- **O instalador não tenta mais gravar por cima do exe em uso**: era essa a causa do "erro ao abrir o
+  arquivo pra gravação" e do app voltar na versão antiga. O setup agora extrai o binário novo como
+  `KumaCord.exe.new`, espera o app sair (e mata a árvore se a versão antiga não sair sozinha), move o
+  exe atual para `.old` e só então renomeia o `.new` para o nome final. O Windows permite renomear
+  uma imagem em execução; gravar por cima dela, não. Se o nome não puder ser trocado (antivírus ou
+  bloqueio duro), o setup **falha com o exe antigo intacto**, mostra o motivo e sai com código 2 —
+  em vez de continuar e registrar a versão nova como se tivesse atualizado.
+- **Registro só depois da troca**: "Aplicativos e recursos" passa a dizer 1.9.3 apenas quando o
+  executável novo já está no lugar. Antes, o registro era gravado mesmo quando o `File` falhava, e o
+  app reabria a versão velha com a tela dizendo que estava atualizado.
+- **Desinstalador com o app aberto**: espera o app sair, mata se preciso e renomeia o exe em uso
+  antes de apagar. Cancelar a desinstalação não fecha mais o KumaCord (o kill saiu do `un.onInit` e
+  só acontece depois da confirmação).
+- **Log da instalação**: cada etapa e o motivo de qualquer falha ficam em
+  `%LOCALAPPDATA%\KumaCord\install.log`, para diagnosticar sem adivinhação.
+- **Instalador não reabre a versão antiga como sucesso**: em falha, o app só é reaberto se não
+  estiver rodando, e a janela de erro explica que a versão atual continua funcionando.
+- **Atualização baixada que sumiu não trava mais o clique**: se o arquivo temporário for apagado
+  (limpeza do Windows ou reinício), o app baixa e confere de novo em vez de falhar ao abrir.
+- **Falha de download não esconde a atualização**: o banner volta para "disponível" com o motivo,
+  em vez de sumir por 30 minutos até a próxima checagem automática.
+- **Atualização obrigatória não prende em laço**: o app registra quando dispara uma instalação. Se
+  voltar na versão antiga, entende que o instalador não aplicou, devolve a carência e mostra o
+  banner normal — em vez de abrir a tela obrigatória a cada boot sobre uma atualização que não entra.
+- **Endereço do instalador conferido pelo prefixo exato**: o feed só é aceito se apontar para
+  `https://github.com/AkumaHalls/KumaCord/releases/`; antes, um `contains` deixava passar URLs com o
+  repositório no meio do caminho. A assinatura minisign continua sendo o portão final.
+- **Setups velhos no temp são limpos**: arquivos `KumaCord-*-setup.exe` com mais de meia hora são
+  apagados no boot; o download recém-feito (de outra instância viva) fica.
+
+### Testes
+
+- Instalador NSIS 3.9.9 de teste: instalação limpa, atualização com o app aberto, lock duro
+  (exit 2, hash antigo intacto, sem `.new`/`.old` residual), recuperação de `.old` órfão, reparo sem
+  exe e desinstalação com o app aberto. Renomear um exe em execução foi verificado isoladamente.
+
 ## [1.9.2] - 2026-12-01
 
 ### Corrigido (compartilhamento de tela)

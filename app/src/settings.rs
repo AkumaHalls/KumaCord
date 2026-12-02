@@ -233,6 +233,11 @@ pub struct Settings {
     /// (version, unix ms). Depois do prazo de carencia (grace_hours do feed, padrao 72h) a
     /// atualizacao vira obrigatoria. Older files get None.
     pub update_first_seen: Option<(String, u64)>,
+    /// v1.9.3: versão cuja instalação foi disparada e quando (version, unix ms).
+    /// No boot seguinte, se a versão ainda é a antiga, a tentativa falhou e a
+    /// carência é devolvida — para a atualização obrigatória não prender o app
+    /// num laço de "instalar → falhar → instalar" a cada abertura.
+    pub update_attempt: Option<(String, u64)>,
     /// "Seus servidores salvos" (v0.9.1). Kept in `servers.json` next to this file, not in it: an
     /// older app rewrites settings.json without it (see `servers.rs`). `server`, `username`,
     /// `remember_password` and `password_enc` above mirror its most recently used entry.
@@ -289,6 +294,7 @@ impl Default for Settings {
             reduce_motion: false,
             theme: crate::theme::Mode::Dark,
             update_first_seen: None,
+            update_attempt: None,
             servers: Default::default(),
         }
     }

@@ -137,6 +137,10 @@ $($notes.TrimEnd())
 - `KumaCord-$Version-Windows.zip` (portatil; sem atualizacao automatica)
 
 O app instalado avisa e atualiza sozinho quando ha versao nova.
+
+Se a atualizacao automatica nao concluir, saia pelo icone da bandeja (Sair), confirme que o
+KumaCord nao aparece no Gerenciador de Tarefas e rode o setup manualmente. O log da instalacao
+fica em `%LOCALAPPDATA%\KumaCord\install.log`.
 "@
 $body | Set-Content (Join-Path $dist "release-body.md") -Encoding utf8
 Write-Host "release-body.md pronto"

@@ -28,6 +28,11 @@ use crate::app::App;
 
 /// O feed da última release (latest.json, anexado pelo GitHub Actions a cada tag `v*`).
 pub const FEED_URL: &str = "https://github.com/AkumaHalls/KumaCord/releases/latest/download/latest.json";
+/// Prefixo exato aceito para o instalador. `contains` deixava passar
+/// `https://evil.example/?github.com/AkumaHalls/KumaCord/releases/`; aqui a URL
+/// tem de começar no host e no caminho oficiais (a assinatura continua sendo o
+/// portão final, mas o download não pode nem começar fora do repositório).
+const OFFICIAL_RELEASES: &str = "https://github.com/AkumaHalls/KumaCord/releases/";
 /// Override de teste: um feed servido localmente continua sujeito à assinatura.
 const FEED_ENV: &str = "AKUMALABS_UPDATE_FEED";
 /// Override de teste: força o estado "prazo acabou" (a atualização obrigatória).
@@ -122,8 +127,10 @@ enum Phase {
     Available(Box<Manifest>),
     /// Baixando: bytes prontos, total (quando o servidor diz).
     Downloading { manifest: Box<Manifest>, done: u64, total: Option<u64> },
-    /// Baixou; conferindo hash e assinatura antes de instalar.
-    Verifying,
+    /// Baixou; conferindo hash e assinatura antes de instalar. Leva o manifest
+    /// junto: uma falha na conferência devolve a versão ao estado "disponível"
+    /// (e a seta continua mostrando qual versão está sendo conferida).
+    Verifying(Box<Manifest>),
     /// Conferido e pronto: o instalador espera o clique (seta no canto), como o
     /// "update ready" do Discord — o app segue rodando enquanto a decisão não vem.
     Pending { manifest: Box<Manifest>, path: std::path::PathBuf },
@@ -177,13 +184,16 @@ pub struct UpdateUi {
     badge_seen: Option<f64>,
     /// O brilho do anel da seta (0 a 1), calculado no quadro em que ele é pedido.
     badge_pulse: Option<f32>,
+    /// Quando este processo abriu (unix ms): distingue uma tentativa de
+    /// instalação desta sessão de uma que ficou registrada de um boot anterior.
+    boot_ms: u64,
 }
 
 impl UpdateUi {
     /// A `App` monta o estado com a carência que vinha do settings; os demais
     /// campos ficam privados ao módulo e nascem no default.
     pub fn with_first_seen(first_seen: Option<(String, u64)>) -> Self {
-        Self { first_seen, ..Default::default() }
+        Self { first_seen, boot_ms: crate::app::now_ms() as u64, ..Default::default() }
     }
 }
 
@@ -230,6 +240,7 @@ fn badge_of(phase: &Phase) -> Option<BadgeState> {
             Some(BadgeState::Downloading { version: m.version.clone(), done: *done, total: *total })
         }
         Phase::Pending { manifest: m, .. } => Some(BadgeState::Ready(m.version.clone())),
+        Phase::Verifying(m) => Some(BadgeState::Verifying(m.version.clone())),
         _ => None,
     }
 }
@@ -248,7 +259,7 @@ impl App {
 
     /// Alguma checagem/download em voo?
     pub fn update_busy(&self) -> bool {
-        matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Restarting)
+        matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying(_) | Phase::Restarting)
     }
 
     /// A versão nova que está esperando decisão, se houver.
@@ -256,6 +267,7 @@ impl App {
         match &self.update.phase {
             Phase::Available(m)
             | Phase::Downloading { manifest: m, .. }
+            | Phase::Verifying(m)
             | Phase::Pending { manifest: m, .. } => Some(m.version.clone()),
             _ => None,
         }
@@ -273,9 +285,25 @@ impl App {
         }
         let Phase::Pending { manifest, path } = &self.update.phase else { return };
         let (manifest, path) = (manifest.clone(), path.clone());
+        if !path.exists() {
+            // O temp do Windows pode ser limpo por fora (ou pelo nosso próprio
+            // boot). Em vez de falhar no spawn, volta para "disponível" e baixa
+            // de novo — o hash e a assinatura continuam valendo.
+            tracing::warn!("update: o instalador baixado sumiu; baixando de novo");
+            self.update.apply_error = Some("O instalador baixado sumiu; baixando de novo.".into());
+            self.update.phase = Phase::Available(manifest);
+            self.update.update_install_was_requested = true;
+            self.update_install_start();
+            return;
+        }
         self.update.apply_error = None;
         self.update.restart_at = Some(Instant::now());
         self.update.phase = Phase::Restarting;
+        // Registra a tentativa antes de sair: se o instalador não aplicar e o
+        // app voltar na versão antiga, o próximo boot devolve a carência em vez
+        // de reabrir a tela obrigatória em cima de um update que não entra.
+        self.settings.update_attempt = Some((manifest.version.clone(), crate::app::now_ms() as u64));
+        self.save_settings();
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         self.update.rx = Some(rx);
         std::thread::spawn(move || match launch_installer(&path) {
@@ -306,7 +334,7 @@ impl App {
         match &self.update.phase {
             Phase::Available(_) => self.update.window_open = true,
             Phase::Pending { .. } => self.update_apply_start(),
-            Phase::Downloading { .. } | Phase::Verifying | Phase::Checking => {
+            Phase::Downloading { .. } | Phase::Verifying(_) | Phase::Checking => {
                 tracing::info!("update: o Sobre pediu a atualização enquanto ela está em curso");
                 self.update.window_open = true;
             }
@@ -371,6 +399,8 @@ impl App {
             }
             return;
         }
+        // Limpa setups de versões antigas no temp (uma vez por processo).
+        cleanup_stale_setups();
         if !matches!(self.update.phase, Phase::Idle | Phase::UpToDate | Phase::Failed) {
             // Já há algo em voo. Antes o clique caía no vazio e o botão parecia morto:
             // agora ele diz o que está acontecendo (e abre a janela com o progresso).
@@ -436,6 +466,11 @@ impl App {
             };
             match msg {
                 Msg::UpToDate => {
+                    // Chegamos na versão do feed: a tentativa registrada já cumpriu
+                    // o papel (ou nunca vai ser usada) e não pode ficar no settings.
+                    if self.settings.update_attempt.take().is_some() {
+                        self.save_settings();
+                    }
                     self.update.phase = Phase::UpToDate;
                     self.update.manual_status = Some("Você está na versão mais recente.".into());
                     if self.update.window_open && matches!(self.update.phase, Phase::UpToDate) {
@@ -454,6 +489,19 @@ impl App {
                         self.save_settings();
                         tracing::info!(version = %m.version, "update: carência de {}h começa agora", m.grace_hours());
                     }
+                    // Tentativa de instalação registrada num boot anterior e ainda
+                    // estamos na versão antiga: o instalador não aplicou. Devolve a
+                    // carência (em vez de manter a tela obrigatória a cada abertura)
+                    // e limpa a marca para não reiniciar o prazo em todo boot.
+                    if let Some((v, ts)) = self.settings.update_attempt.clone() {
+                        if v == m.version && ts < self.update.boot_ms {
+                            tracing::warn!(version = %v, "update: a tentativa anterior não aplicou; carência reiniciada");
+                            self.update.first_seen = Some((m.version.clone(), crate::app::now_ms() as u64));
+                            self.settings.update_first_seen = self.update.first_seen.clone();
+                            self.settings.update_attempt = None;
+                            self.save_settings();
+                        }
+                    }
                     self.update.phase = Phase::Available(m);
                     // Obrigatória (prazo vencido): a tela abre sozinha, sem espera.
                     if self.update_mandatory() {
@@ -471,8 +519,23 @@ impl App {
                     }
                 }
                 Msg::Failed(e) => {
-                    self.update.manual_status = Some(format!("Não deu para verificar: {e}"));
-                    self.update.phase = Phase::Failed;
+                    // Falha de download de uma versão já conhecida não pode sumir
+                    // com ela: volta para "disponível" para o usuário tentar de
+                    // novo (o banner continua ali) em vez de esperar 30 min.
+                    let known = match &self.update.phase {
+                        Phase::Downloading { manifest, .. } => Some((**manifest).clone()),
+                        Phase::Verifying(manifest) => Some((**manifest).clone()),
+                        _ => None,
+                    };
+                    self.update.manual_status = Some(if known.is_some() {
+                        format!("Não deu para baixar a atualização: {e}")
+                    } else {
+                        format!("Não deu para verificar: {e}")
+                    });
+                    self.update.phase = match known {
+                        Some(m) => Phase::Available(Box::new(m)),
+                        None => Phase::Failed,
+                    };
                 }
                 Msg::Progress { done, total } => {
                     if let Phase::Downloading { done: d, total: t, .. } = &mut self.update.phase {
@@ -480,7 +543,11 @@ impl App {
                         *t = total;
                     }
                 }
-                Msg::Verifying => self.update.phase = Phase::Verifying,
+                Msg::Verifying => {
+                    if let Phase::Downloading { manifest, .. } = &self.update.phase {
+                        self.update.phase = Phase::Verifying(manifest.clone());
+                    }
+                }
                 Msg::Pending { manifest, path } => {
                     tracing::info!(version = %manifest.version, "update: pronto, esperando o clique");
                     self.update.apply_error = None;
@@ -488,24 +555,39 @@ impl App {
                 }
                 Msg::ApplyFailed { manifest, path, error } => {
                     tracing::warn!(error = %error, "update: instalador não abriu");
+                    // O instalador nem chegou a rodar: a marca de tentativa (feita para
+                    // o caso de o app sair e voltar na versão antiga) não vale aqui.
+                    if self.settings.update_attempt.take().is_some() {
+                        self.save_settings();
+                    }
                     // A atualização continua baixada e conferida: volta para "pronta" e
                     // mostra o motivo, em vez de deixar a tela presa em "reiniciando".
+                    // Se o arquivo sumiu, "pronta" seria um clique morto: volta para
+                    // "disponível" e o próximo clique baixa de novo.
                     self.update.apply_error = Some(error);
                     self.update.window_open = true;
-                    self.update.phase = Phase::Pending { manifest, path };
+                    let ainda_existe = path.exists();
+                    self.update.phase = if ainda_existe {
+                        Phase::Pending { manifest, path }
+                    } else {
+                        Phase::Available(manifest)
+                    };
                 }
             }
         }
         // A thread sumiu sem avisar (pânico antes de reportar o erro): com a fase ainda em
         // `Restarting` o app ficaria preso; volta para uma fase com motivo visível.
         if hung_up && matches!(self.update.phase, Phase::Restarting) {
+            if self.settings.update_attempt.take().is_some() {
+                self.save_settings();
+            }
             self.update.phase = Phase::Failed;
             self.update.window_open = true;
             self.update.manual_status =
                 Some("Não deu para abrir o instalador da atualização. Tente de novo em Configurações → Sobre.".into());
         }
         // Enquanto algo está em voo, a UI precisa continuar animando.
-        if matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Restarting) {
+        if matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying(_) | Phase::Restarting) {
             ctx.request_repaint_after(Duration::from_millis(150));
             self.update.blink = self.update.blink.wrapping_add(1);
             keep = Some(rx);
@@ -590,11 +672,7 @@ impl App {
     /// atualização, que é o que o "update ready" do Discord faz: um sinal na tela
     /// principal, do começo ao fim.
     pub fn update_badge_state(&self) -> Option<BadgeState> {
-        // `Verifying` não carrega o manifest; a versão vem do resto do estado.
-        match &self.update.phase {
-            Phase::Verifying => self.update_available_version().map(BadgeState::Verifying),
-            fase => badge_of(fase),
-        }
+        badge_of(&self.update.phase)
     }
 
     /// O texto curto do pill, por fase.
@@ -778,7 +856,7 @@ impl App {
         }
         let mandatory = self.update_mandatory();
         let hours_left = self.update_hours_left();
-        let busy = matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Restarting);
+        let busy = matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying(_) | Phase::Restarting);
         // O que cada fase mostra, extraído antes (o match de baixo não pode
         // segurar `self` emprestado enquanto os botões chamam métodos mutáveis).
         let available: Option<Manifest> = match &self.update.phase {
@@ -789,7 +867,7 @@ impl App {
             Phase::Downloading { done, total, .. } => Some((*done, *total)),
             _ => None,
         };
-        let verifying = matches!(self.update.phase, Phase::Verifying);
+        let verifying = matches!(self.update.phase, Phase::Verifying(_));
         let restarting = matches!(self.update.phase, Phase::Restarting);
         // Baixou e conferiu: o instalador espera o clique. A janela tem de oferecer o
         // botão também aqui — sem esta fase, quem chegou pelo download automático via
@@ -1099,8 +1177,13 @@ fn check_thread(tx: Sender<Msg>) {
     let url = feed_url();
     tracing::info!(%url, "update: verificando");
     let result = (|| -> Result<Msg, String> {
-        let body = http_get(&url, FEED_TIMEOUT).map_err(|e| format!("sem conexão com o GitHub ({e})"))?;
-        let body = body.text().map_err(|e| format!("resposta ilegível ({e})"))?;
+        let rsp = http_get(&url, FEED_TIMEOUT).map_err(|e| format!("sem conexão com o GitHub ({e})"))?;
+        // O feed tem ~2 KB. O teto evita que um feed enorme (servidor trocado
+        // ou resposta errada) seja lido inteiro para a memória do app.
+        let mut body = String::new();
+        rsp.take(256 * 1024)
+            .read_to_string(&mut body)
+            .map_err(|e| format!("resposta ilegível ({e})"))?;
         let manifest: Manifest = serde_json::from_str(&body).map_err(|_| "o feed de atualização está em formato desconhecido".to_string())?;
         if !is_newer(&manifest.version) {
             tracing::info!("update: em dia");
@@ -1110,7 +1193,7 @@ fn check_thread(tx: Sender<Msg>) {
         // teste (AKUMALABS_UPDATE_FEED), qualquer URL - a assinatura minisign
         // continua sendo o portao de verdade em ambos os casos.
         let testing = std::env::var(FEED_ENV).is_ok_and(|v| !v.is_empty());
-        if !testing && (!manifest.url.starts_with("https://") || !manifest.url.contains("github.com/AkumaHalls/KumaCord/releases/")) {
+        if !testing && !manifest.url.starts_with(OFFICIAL_RELEASES) {
             return Err("o feed aponta para um endereço fora do repositório oficial".into());
         }
         tracing::info!(version = %manifest.version, "update: versão nova");
@@ -1122,65 +1205,96 @@ fn check_thread(tx: Sender<Msg>) {
     }
 }
 
+/// Setup baixado por uma versão anterior não serve para nada e pode ocupar
+/// dezenas de MB no temp. Roda uma vez por processo, antes de qualquer
+/// download: o setup desta sessão (se houver) ainda não existe nesse momento.
+fn cleanup_stale_setups() {
+    static CLEANED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CLEANED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("KumaCord-") && name.ends_with("-setup.exe") {
+            // Recém-gravado pode ser o setup desta sessão (ou o de outra instância
+            // viva): só apaga o que já tem meia hora de idade.
+            let recent = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(30 * 60));
+            if !recent {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn install_thread(tx: Sender<Msg>, manifest: Manifest) {
-    let result = (|| -> Result<(), String> {
-        // Baixa para o temp, conferindo o hash na stream.
-        // A versão vem do feed (texto remoto) e vira nome de arquivo: só o que não é caminho
-        // entra nele, para `..\` no feed não escrever fora do temp antes da conferência.
-        let safe: String = manifest
-            .version
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
-        let safe = if safe.is_empty() { "update".to_string() } else { safe };
-        let dest = std::env::temp_dir().join(format!("KumaCord-{safe}-setup.exe"));
-        let mut rsp = http_get(&manifest.url, SETUP_TIMEOUT).map_err(|e| format!("o download não começou ({e})"))?;
-        let total = rsp.content_length();
-        let mut file = std::fs::File::create(&dest).map_err(|e| format!("não deu para criar o arquivo temporário ({e})"))?;
-        use sha2::{Digest as _, Sha256};
-        let mut hasher = Sha256::new();
-        let mut done: u64 = 0;
-        loop {
-            let mut chunk = [0u8; 64 * 1024];
-            let n = rsp.read(&mut chunk).map_err(|e| format!("o download parou no meio ({e})"))?;
-            if n == 0 {
-                break;
-            }
-            done += n as u64;
-            if done as usize > MAX_DOWNLOAD {
-                let _ = std::fs::remove_file(&dest);
-                return Err("o arquivo baixado é maior do que o esperado".into());
-            }
-            hasher.update(&chunk[..n]);
-            std::io::Write::write_all(&mut file, &chunk[..n]).map_err(|e| format!("o disco encheu ou negou o arquivo ({e})"))?;
-            let _ = tx.send(Msg::Progress { done, total });
-        }
-        drop(file);
-        let _ = tx.send(Msg::Verifying);
-        // SHA-256 do manifesto.
-        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if !got.eq_ignore_ascii_case(manifest.sha256.trim()) {
-            let _ = std::fs::remove_file(&dest);
-            return Err("o arquivo baixado não confere com o hash publicado (download corrompido)".into());
-        }
-        // Assinatura minisign (a chave pública está compilada no app).
-        let bytes = std::fs::read(&dest).map_err(|e| format!("não deu para reler o instalador ({e})"))?;
-        let pk = public_key().ok_or("a chave de assinatura embutida é inválida")?;
-        let sig = minisign_verify::Signature::decode(&manifest.signature).map_err(|_| "a assinatura publicada é ilegível".to_string())?;
-        pk.verify(&bytes, &sig, false).map_err(|_| "a assinatura do instalador não é válida (arquivo rejeitado)".to_string())?;
-        tracing::info!(path = %dest.display(), "update: instalador verificado; esperando o clique");
-        // Discord model: o instalador verificado espera o usuário (a seta no canto)
-        // em vez de disparar sozinho — o app segue rodando enquanto a decisão não vem.
-        let _ = tx.send(Msg::Pending {
-            manifest: Box::new(manifest),
-            path: dest,
-        });
-        Ok(())
-    })();
-    if let Err(e) = result {
+    // A versão vem do feed (texto remoto) e vira nome de arquivo: só o que não é
+    // caminho entra nele, para `..\` no feed não escrever fora do temp antes da
+    // conferência.
+    let safe: String = manifest
+        .version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let safe = if safe.is_empty() { "update".to_string() } else { safe };
+    let dest = std::env::temp_dir().join(format!("KumaCord-{safe}-setup.exe"));
+    if let Err(e) = download_setup(&tx, &manifest, &dest) {
+        // Setup parcial não fica no temp: ocuparia espaço e poderia ser
+        // confundido com um download bom numa próxima tentativa.
+        let _ = std::fs::remove_file(&dest);
         tracing::warn!(error = %e, "update: instalação falhou");
         let _ = tx.send(Msg::Failed(e));
     }
+}
+
+fn download_setup(tx: &Sender<Msg>, manifest: &Manifest, dest: &std::path::Path) -> Result<(), String> {
+    // Baixa para o temp, conferindo o hash na stream.
+    let mut rsp = http_get(&manifest.url, SETUP_TIMEOUT).map_err(|e| format!("o download não começou ({e})"))?;
+    let total = rsp.content_length();
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("não deu para criar o arquivo temporário ({e})"))?;
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    let mut done: u64 = 0;
+    loop {
+        let mut chunk = [0u8; 64 * 1024];
+        let n = rsp.read(&mut chunk).map_err(|e| format!("o download parou no meio ({e})"))?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        if done as usize > MAX_DOWNLOAD {
+            return Err("o arquivo baixado é maior do que o esperado".into());
+        }
+        hasher.update(&chunk[..n]);
+        std::io::Write::write_all(&mut file, &chunk[..n]).map_err(|e| format!("o disco encheu ou negou o arquivo ({e})"))?;
+        let _ = tx.send(Msg::Progress { done, total });
+    }
+    drop(file);
+    let _ = tx.send(Msg::Verifying);
+    // SHA-256 do manifesto.
+    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(manifest.sha256.trim()) {
+        return Err("o arquivo baixado não confere com o hash publicado (download corrompido)".into());
+    }
+    // Assinatura minisign (a chave pública está compilada no app).
+    let bytes = std::fs::read(dest).map_err(|e| format!("não deu para reler o instalador ({e})"))?;
+    let pk = public_key().ok_or("a chave de assinatura embutida é inválida")?;
+    let sig = minisign_verify::Signature::decode(&manifest.signature).map_err(|_| "a assinatura publicada é ilegível".to_string())?;
+    pk.verify(&bytes, &sig, false).map_err(|_| "a assinatura do instalador não é válida (arquivo rejeitado)".to_string())?;
+    tracing::info!(path = %dest.display(), "update: instalador verificado; esperando o clique");
+    // Discord model: o instalador verificado espera o usuário (a seta no canto)
+    // em vez de disparar sozinho — o app segue rodando enquanto a decisão não vem.
+    let _ = tx.send(Msg::Pending {
+        manifest: Box::new(manifest.clone()),
+        path: dest.to_path_buf(),
+    });
+    Ok(())
 }
 
 /// Lança o instalador já verificado. O instalador mata este app no primeiro passo
@@ -1190,11 +1304,17 @@ fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new(path)
-            .arg("/S")
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("não deu para executar o instalador ({e})"))?;
+        let mut cmd = std::process::Command::new(path);
+        cmd.arg("/S").creation_flags(0x0800_0000);
+        // Instala NA PASTA ATUAL do app, não na que o registro/default disserem:
+        // um registro velho (ou ausente) fazia o setup gravar em outro lugar e
+        // reabrir a cópia errada. O NSIS exige /D por último e sem aspas; o
+        // `raw_arg` põe o texto literal na linha de comando (o `arg` poria aspas
+        // e o /D com espaços quebraria).
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            cmd.raw_arg(format!("/D={}", dir.display()));
+        }
+        cmd.spawn().map_err(|e| format!("não deu para executar o instalador ({e})"))?;
     }
     #[cfg(not(windows))]
     {
@@ -1238,6 +1358,7 @@ mod tests {
         for (fase, quer) in [
             (Phase::Available(Box::new(manifest("9.9.9"))), true),
             (downloading("9.9.9", 1024, Some(72_800_000)), true),
+            (Phase::Verifying(Box::new(manifest("9.9.9"))), true),
             (Phase::Pending { manifest: Box::new(manifest("9.9.9")), path: "/tmp/x".into() }, true),
             // Sem atualização nenhuma: nada de seta.
             (Phase::Idle, false),
@@ -1269,11 +1390,12 @@ mod tests {
         assert!(pronta.hover().contains("clique para instalar"), "{}", pronta.hover());
     }
 
-    /// `Verifying` não carrega o manifest, então a fase pura não sabe a versão — quem
-    /// preenche é `update_badge_state`, que olha o resto do estado.
+    /// `Verifying` leva o manifest: a seta mostra a versão enquanto confere e uma
+    /// falha de hash/assinatura consegue devolver a versão ao estado disponível.
     #[test]
-    fn verifying_nao_tem_versao_na_fase_pura() {
-        assert!(badge_of(&Phase::Verifying).is_none(), "a versão vem de outro lugar");
+    fn verifying_mostra_a_versao() {
+        let v = badge_of(&Phase::Verifying(Box::new(manifest("1.2.3")))).unwrap();
+        assert!(v.hover().contains("1.2.3"), "{}", v.hover());
     }
 
     /// O bug raiz: o `poll` regravava o canal antigo por cima do novo, e a thread do
