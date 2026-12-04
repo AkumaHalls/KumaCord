@@ -37,6 +37,10 @@ pub struct Config {
     /// Delete chat images older than this many days (the messages stay, with "[imagem]").
     /// 0 (the default) keeps them forever.
     pub attachment_retention_days: u32,
+    /// v1.9.4: the oldest app version allowed to log in (e.g. `"1.9.4"`). Empty (the
+    /// default) = any version. Below it, login is refused with a message pointing to the
+    /// download page; clients older than the `app_version` field count as below.
+    pub min_client_version: String,
     pub livekit: LiveKitConfig,
 }
 
@@ -85,6 +89,7 @@ impl Default for Config {
             max_attachment_storage_gb: 5.0,
             attachment_daily_mb: 200,
             attachment_retention_days: 0,
+            min_client_version: String::new(),
             livekit: LiveKitConfig::default(),
         }
     }
@@ -138,6 +143,13 @@ pub fn load_or_create(dir: &Path) -> Result<Config> {
     }
     cfg.public_host = cfg.public_host.trim().to_string();
     cfg.owner = cfg.owner.trim().to_string();
+    cfg.min_client_version = cfg.min_client_version.trim().to_string();
+    if !cfg.min_client_version.is_empty() && vox_proto::parse_version(&cfg.min_client_version).is_none() {
+        anyhow::bail!("{}: min_client_version must look like \"1.9.4\"", path.display());
+    }
+    if !cfg.min_client_version.is_empty() {
+        tracing::warn!(min = %cfg.min_client_version, "min_client_version is set: older clients cannot log in");
+    }
     Ok(cfg)
 }
 
@@ -198,6 +210,11 @@ attachment_daily_mb = 200
 # Delete images older than this many days (0 = keep forever). With it set, a full storage also
 # makes room by deleting the oldest images.
 attachment_retention_days = 0
+# Oldest app version allowed to log in (empty = any). When set, below it the hub refuses the
+# login with a message pointing to https://kumacord.akuma-labs.duckdns.org. Clients older than
+# 1.9.4 do not say their version and count as below.
+# min_client_version = "1.9.4"
+min_client_version = ""
 
 [livekit]
 # Generated on first run. Keep secret.

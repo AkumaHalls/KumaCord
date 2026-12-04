@@ -39,6 +39,12 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 /// O feed do GitHub (`latest.json`, anexado a cada tag pelo CI).
 const FEED_URL: &str = "https://github.com/AkumaHalls/KumaCord/releases/latest/download/latest.json";
 
+/// v1.9.4: onde um cliente que não consegue se atualizar baixa o instalador. O hub
+/// serve `/download` (redireciona para o asset de nome fixo), então a URL pública
+/// nunca precisa apontar para o GitHub.
+pub const DOWNLOAD_PAGE: &str = "https://kumacord.akuma-labs.duckdns.org";
+const DOWNLOAD_ASSET: &str = "https://github.com/AkumaHalls/KumaCord/releases/latest/download/KumaCord-setup.exe";
+
 /// O que a landing mostra. Só o que ela usa de verdade: a página é pública, então o
 /// feed não é repassado cru — apenas estes campos.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -101,6 +107,13 @@ pub async fn logo_256() -> impl IntoResponse {
 /// `GET /logo-512.png` — a logo em dobro, para telas de densidade alta.
 pub async fn logo_512() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_512)
+}
+
+/// `GET /download` — o instalador da release mais recente. O nome do asset é fixo
+/// (`KumaCord-setup.exe`), então esta URL nunca muda; um redirecionamento mantém o
+/// binário no GitHub sem expor o endereço na página ou nas mensagens do hub.
+pub async fn download() -> impl IntoResponse {
+    axum::response::Redirect::temporary(DOWNLOAD_ASSET)
 }
 
 /// `GET /api/update` — o feed para a página, com cache.
@@ -176,7 +189,8 @@ mod tests {
         assert!(LANDING_HTML.starts_with("<!DOCTYPE html>"), "o HTML tem de ser uma página");
         assert!(LANDING_HTML.contains("Baixar para Windows"), "o botão principal existe");
         assert!(LANDING_HTML.contains("/api/update"), "a página pergunta a versão ao hub");
-        assert!(LANDING_HTML.contains("KumaCord-setup.exe"), "o link é o de nome fixo");
+        assert!(LANDING_HTML.contains("href=\"/download\""), "o botão baixa pelo hub (/download)");
+        assert!(!LANDING_HTML.contains("github.com/AkumaHalls/KumaCord/releases"), "a página não expõe o GitHub");
         assert!(LANDING_HTML.contains("lang=\"pt-BR\""), "a página é em português");
         assert!(LANDING_HTML.contains("/logo-256.png"), "a logo pequena (marca) é servida pelo hub");
         assert!(LANDING_HTML.contains("/logo-512.png"), "a logo grande (herói) é servida pelo hub");
@@ -202,6 +216,17 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(ct.contains("text/html"), "é HTML, achou: {ct:?}");
+    }
+
+    /// `/download` é o link público do instalador: 307 para o asset de nome fixo,
+    /// sem o endereço do GitHub aparecer na página.
+    #[tokio::test]
+    async fn o_download_redireciona_para_o_asset_fixo() {
+        use axum::response::IntoResponse;
+        let resp = download().await.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT, "307 mantém o método");
+        let loc = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(loc, DOWNLOAD_ASSET, "o destino é o asset fixo da release");
     }
 
     /// O rebranding: o código fechou e o servidor não roda mais no PC de ninguém.

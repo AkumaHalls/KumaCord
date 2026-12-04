@@ -402,6 +402,30 @@ fn icon_at(painter: &egui::Painter, x: &mut f32, cy: f32, icon: &str, color: Col
     r
 }
 
+/// One scrollable column for the sidebar (v1.9.4). Content is inset 8 px; the bar sits 8 px in
+/// from the panel edge so it never lands on the resize strip (a drag there resizes the panel).
+///
+/// `scope_builder`, NOT `new_child`: the list is a child ui with a fixed max_rect and `new_child`
+/// never reports its size back, so the `ScrollArea` measured the content as 0×0 and refused to
+/// scroll — the wheel arrived and nothing moved. See the regression test at the bottom.
+///
+/// Returns `(content height, viewport height, offset)`, what that test watches.
+fn sidebar_scroll(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> (f32, f32, f32) {
+    ui.spacing_mut().scroll.bar_outer_margin = 8.0;
+    let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(ui.max_rect().shrink2(Vec2::new(8.0, 0.0))),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(8.0);
+                add_contents(ui);
+                ui.add_space(12.0);
+            },
+        );
+    });
+    (out.content_size.y, out.inner_rect.height(), out.state.offset.y)
+}
+
 impl App {
     pub(super) fn left_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("server_head").resizable(false)
@@ -414,13 +438,7 @@ impl App {
                 .show(ui, |ui| self.voice_panel(ui));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink2(Vec2::new(8.0, 0.0))));
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(8.0);
-                self.channel_lists(ui);
-                ui.add_space(12.0);
-            });
+            sidebar_scroll(ui, |ui| self.channel_lists(ui));
         });
     }
 
@@ -1809,6 +1827,61 @@ mod tests {
         assert_eq!(badge_name_color(None, own), own, "tudo lido: a cor da categoria");
         assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 0, unread: true }), own), theme::TEXTO());
         assert_eq!(badge_name_color(Some(CollapsedBadge { mentions: 2, unread: true }), own), theme::TEXTO());
+    }
+
+    /// v1.9.4, the bug a member hit on a small window: with more rooms than fit, the sidebar
+    /// could not be scrolled — the wheel reached the app and nothing moved. The list was drawn
+    /// through `new_child`, which never reports its size back, so the `ScrollArea` measured the
+    /// content as 0×0 and had nothing to scroll. This drives the real column at a 760×440 window's
+    /// sidebar size: it must measure the content and follow the wheel down and back up.
+    #[test]
+    fn a_small_window_still_measures_and_scrolls_the_sidebar() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        // The sidebar's middle at 760×440: 247 wide, 318 tall (between the header and the "você").
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(247.0, 318.0));
+        let pointer = Pos2::new(120.0, 200.0);
+        let frame = |wheel: f32, t: f64| egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            events: {
+                let mut events = vec![egui::Event::PointerMoved(pointer)];
+                if wheel != 0.0 {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, wheel),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                events
+            },
+            ..Default::default()
+        };
+        let rooms = |ui: &mut egui::Ui| {
+            for i in 0..30 {
+                ui.label(format!("sala {i}"));
+            }
+        };
+        let mut probe = (0.0, 0.0, 0.0);
+        let mut run = |probe: &mut (f32, f32, f32), wheel_at: usize, wheel: f32, frames: u32, t: &mut f64| {
+            for f in 0..frames {
+                let mut out = ctx.run_ui(frame(if f as usize == wheel_at { wheel } else { 0.0 }, *t), |ui| {
+                    *probe = sidebar_scroll(ui, |ui| rooms(ui));
+                });
+                out.textures_delta.clear();
+                *t += 1.0 / 60.0;
+            }
+        };
+        let mut t = 0.0;
+        run(&mut probe, usize::MAX, 0.0, 2, &mut t); // the rows are laid out once before the wheel
+        assert!(probe.0 > probe.1, "o conteúdo da sidebar foi medido como {:?} contra uma janela de {:?}", probe.0, probe.1);
+        run(&mut probe, 2, -120.0, 30, &mut t); // one notch down, then let the smooth scroll settle
+        let down = probe.2;
+        assert!(down > 20.0, "a roda para baixo não rolou a sidebar: offset {down}");
+        run(&mut probe, 2, 120.0, 30, &mut t); // and one notch back up
+        assert!(probe.2 < 4.0, "a roda para cima não voltou ao topo: offset {}", probe.2);
     }
 }
 

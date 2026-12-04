@@ -1,5 +1,52 @@
 # Changelog
 
+## [1.9.4] - 2026-12-03
+
+Baixe em https://kumacord.akuma-labs.duckdns.org — o instalador roda por cima da versão antiga
+e mantém suas conversas, canais e configurações.
+
+### Corrigido
+
+- **A barra lateral voltou a rolar**: em janelas baixas (ou com muitos canais e categorias), a
+  lista media 0×0 e a roda do mouse não movia nada. A causa era o `ScrollArea` não receber a
+  altura do conteúdo filho; o conteúdo agora é medido de verdade e a barra fica 8 px para dentro,
+  sem cair na alça de redimensionar o painel.
+- **As "novidades desta versão" aparecem de novo**: a janela de atualização lia o `latest.json`
+  só na fase "disponível", mas o app baixa sozinho no mesmo quadro — a tela já abria em
+  "baixando" e as notas nunca renderizavam. O manifest agora é guardado à parte da fase e as
+  notas (com este endereço) aparecem em qualquer ponto do download, inclusive quando falha.
+
+### Atualização
+
+- **Atualização obrigatória de verdade**: a tela vira um modal — fundo escurecido, o app atrás
+  bloqueado — com "Atualizar agora", "Sair do app" e o link manual do instalador sempre visível,
+  para quem estiver com o updater quebrado. Antes era uma janela comum, dava para usar o app e
+  fechá-la sem atualizar.
+- **O feed manda atualizar em 1 hora**: a versão 1.9.4 publica `grace_hours = 1` e
+  `min_version = 1.9.4`. Quem estiver em 1.9.3 ou menos recebe a tela obrigatória na hora, e
+  quem já tem 1.9.4 tem uma hora de carência para instalar a próxima.
+- **Quem não consegue baixar tem caminho manual**: o mesmo endereço do site aparece nas notas,
+  no card obrigatório e na resposta do servidor.
+- **O cliente não entra sem atualizar**: quando a atualização é obrigatória, o botão de login vira
+  "Atualize para entrar" e o comando é recusado mesmo se vier do Enter ou do auto-login — a tela
+  modal já cobre o app, e a guarda fecha a janela em que a checagem chega.
+
+### Servidor
+
+- **`min_client_version` no `config.toml`**: nesta publicação o servidor oficial sobe com
+  `min_client_version = "1.9.4"`. O login de um cliente abaixo do mínimo é recusado com `426` e a
+  mensagem "Versão desatualizada. Baixe a nova em https://kumacord.akuma-labs.duckdns.org".
+  Clientes anteriores à 1.9.4 não enviam a versão e contam como abaixo. O log não registra IP.
+- **`/download` no hub**: redireciona para o instalador de nome fixo
+  (`KumaCord-setup.exe`) da release mais recente. O botão da página inicial usa essa rota, então
+  a página não expõe mais o endereço do GitHub.
+
+### Testes
+
+- Regressão da barra lateral (conteúdo medido × janela), do card de notas sobrevivendo a todas as
+  fases do download, do mínimo do feed forçando a atualização, do parser de versão compartilhado
+  entre hub e cliente, e do portão `min_client_version` (versão ausente, abaixo, igual, acima).
+
 ## [1.9.3] - 2026-12-02
 
 ### Corrigido (atualização)

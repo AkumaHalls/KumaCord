@@ -2149,6 +2149,7 @@ impl Creds {
             device_token: self.device_token.clone(),
             remember_device,
             invite: self.invite.clone(),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             ..Default::default()
         }
     }

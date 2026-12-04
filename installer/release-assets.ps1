@@ -15,8 +15,15 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$MinisignKey = "",
-    [string]$RepoRoot = ""
+    [string]$RepoRoot = "",
+    # Quanto tempo o usuario pode adiar (horas). 1 = todo mundo atualiza no mesmo dia;
+    # clientes antigos leem o campo, entao isso tambem os forca (o updater deles funciona).
+    [int]$GraceHours = 1,
+    # Versao minima que ainda abre o app. Vazio = nao bloquear (o padrao e o proprio
+    # $Version: quem estiver abaixo dela cai na tela obrigatoria na hora).
+    [string]$MinVersion = ""
 )
+if (-not $MinVersion) { $MinVersion = $Version }
 
 $ErrorActionPreference = "Stop"
 if (-not $RepoRoot) { $RepoRoot = (Get-Location).Path }
@@ -113,11 +120,13 @@ if (-not $notes.Trim()) { $notes = "Veja o CHANGELOG.md do projeto para os detal
 #    A URL usa o nome fixo: `releases/latest/download/KumaCord-setup.exe` aponta
 #    para a release mais recente, entao o feed nao carrega a versao no caminho.
 $manifest = [ordered]@{
-    version   = $Version
-    notes     = $notes.TrimEnd()
-    url       = "https://github.com/AkumaHalls/KumaCord/releases/latest/download/KumaCord-setup.exe"
-    sha256    = $sha
-    signature = $signature
+    version     = $Version
+    notes       = $notes.TrimEnd()
+    url         = "https://github.com/AkumaHalls/KumaCord/releases/latest/download/KumaCord-setup.exe"
+    sha256      = $sha
+    signature   = $signature
+    grace_hours = $GraceHours
+    min_version = $MinVersion
 }
 ($manifest | ConvertTo-Json) | Set-Content (Join-Path $dist "latest.json") -Encoding utf8
 Write-Host "latest.json pronto"

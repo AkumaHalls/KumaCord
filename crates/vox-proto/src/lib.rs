@@ -31,6 +31,19 @@ pub use sound::*;
 /// Bump when a breaking change is made to any type in this crate.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// `a.b.c` (with an optional leading `v`) as numbers. Shared by the hub's
+/// `min_client_version` gate and the client's update feed, so both sides read a
+/// version the same way. A missing patch ("1.9") counts as zero.
+pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let t = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = t.split('.');
+    let a = parts.next()?.parse().ok()?;
+    let b = parts.next()?.parse().ok()?;
+    let raw = parts.next().unwrap_or("0");
+    let c = raw.split(['-', '+']).next().unwrap_or("0").parse().unwrap_or(0);
+    Some((a, b, c))
+}
+
 // ---------- HTTP ----------
 
 /// `POST /api/login`
@@ -65,6 +78,11 @@ pub struct LoginRequest {
     /// ignores the field and answers "wrong server password".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<String>,
+    /// The app version (`CARGO_PKG_VERSION`), v1.9.4. A hub with `min_client_version`
+    /// set refuses anything below it (and anything that does not say its version, which
+    /// means a client older than this field). Older hubs ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 /// Login answer: this name has a personal password and none was sent (or the device token is no
@@ -1510,6 +1528,21 @@ mod tests {
 
     fn user(id: i64) -> User {
         User::new(UserId(id), format!("u{id}"))
+    }
+
+    /// v1.9.4: o hub (`min_client_version`) e o cliente (feed de atualização) comparam
+    /// versões com o MESMO parser — se os dois lados lessem diferente, um cliente novo
+    /// poderia ser barrado por um hub que leu a versão de outro jeito.
+    #[test]
+    fn versoes_sao_lidas_igual_dos_dois_lados() {
+        assert_eq!(parse_version("1.9.4"), Some((1, 9, 4)));
+        assert_eq!(parse_version("v1.9.4"), Some((1, 9, 4)));
+        assert_eq!(parse_version(" V1.9 "), Some((1, 9, 0)), "sem patch conta como 0");
+        assert_eq!(parse_version("1.9.4-beta.1"), Some((1, 9, 4)), "o sufixo não muda a ordem");
+        // Número, não texto: 1.10.0 vem DEPOIS de 1.9.9 (o erro clássico de comparar string).
+        assert!(parse_version("1.10.0") > parse_version("1.9.9"));
+        assert_eq!(parse_version("lixo"), None);
+        assert_eq!(parse_version(""), None);
     }
 
     #[test]

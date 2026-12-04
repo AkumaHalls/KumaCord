@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/favicon.ico", get(crate::landing::favicon))
         .route("/logo-256.png", get(crate::landing::logo_256))
         .route("/logo-512.png", get(crate::landing::logo_512))
+        .route("/download", get(crate::landing::download))
         .route("/api/update", get(crate::landing::update_feed))
         .with_state(state)
 }
@@ -259,6 +260,18 @@ async fn health(State(s): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+/// v1.9.4: o cliente pode entrar? `min` vazio (o padrão) deixa todo mundo entrar.
+/// Um pedido sem `app_version` vem de um build anterior ao campo (1.9.3 ou menos) e
+/// conta como abaixo do mínimo; uma versão ilegível também não deixa passar (o
+/// mínimo da config já foi validado na carga, então só o cliente pode vir torto).
+fn below_min_client(min: &str, client: Option<&str>) -> bool {
+    let Some(min) = vox_proto::parse_version(min) else { return false };
+    match client.and_then(vox_proto::parse_version) {
+        None => true,
+        Some(v) => v < min,
+    }
+}
+
 async fn login(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -276,6 +289,17 @@ async fn login(
     let len = username.chars().count();
     if !(2..=32).contains(&len) || username.chars().any(char::is_control) {
         return Err(ApiErr::new(StatusCode::BAD_REQUEST, "username must be 2-32 characters"));
+    }
+    // v1.9.4: retire clients the operator no longer supports. A request without
+    // `app_version` comes from a build older than the field (1.9.3 or earlier).
+    let min = s.cfg.min_client_version.as_str();
+    if below_min_client(min, req.app_version.as_deref()) {
+        // Sem IP no log: só o nome e a versão dizem quem precisa atualizar.
+        tracing::warn!(username = %username, client = ?req.app_version, min = %min, "login refused: client version below min_client_version");
+        return Err(ApiErr::new(
+            StatusCode::UPGRADE_REQUIRED,
+            format!("Versão desatualizada. Baixe a nova em {}", crate::landing::DOWNLOAD_PAGE),
+        ));
     }
     let ip = ip_key(peer.ip());
     if let Some(wait) = s.throttle.must_wait(&ip) {
@@ -613,6 +637,21 @@ mod tests {
         let mut m = header::HeaderMap::new();
         m.insert(header::HOST, h.parse().unwrap());
         m
+    }
+
+    /// v1.9.4: o portão de versão do login. Vazio (o padrão) não barra ninguém; com
+    /// mínimo, quem não diz a versão (build 1.9.3 ou menos) e quem está abaixo caem;
+    /// igual ou acima entra.
+    #[test]
+    fn o_gate_de_versao_barra_quem_esta_abaixo() {
+        assert!(!below_min_client("", Some("1.0.0")), "sem mínimo: qualquer versão entra");
+        assert!(!below_min_client("", None), "sem mínimo: nem a versão é exigida");
+        assert!(below_min_client("1.9.4", None), "sem app_version = build antigo: barrado");
+        assert!(below_min_client("1.9.4", Some("1.9.3")), "abaixo: barrado");
+        assert!(!below_min_client("1.9.4", Some("1.9.4")), "igual: entra");
+        assert!(!below_min_client("1.9.4", Some("1.10.0")), "acima: entra");
+        assert!(below_min_client("1.9.4", Some("lixo")), "versão ilegível não passa");
+        assert!(!below_min_client("lixo", Some("0.0.1")), "mínimo inválido não tranca o servidor");
     }
 
     #[test]

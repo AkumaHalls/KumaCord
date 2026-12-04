@@ -779,6 +779,15 @@ impl App {
         if self.form.busy {
             return;
         }
+        // v1.9.4: uma versão abaixo do mínimo do feed não entra no servidor — nem
+        // pelo botão, nem pelo Enter, nem pelo auto-login do servidor próprio. A
+        // tela de atualização é modal e cobre a UI, mas o comando pode ter sido
+        // disparado no mesmo quadro em que a checagem chegou; a guarda é a última
+        // palavra. Sem feed (offline) nada é obrigatório e o login segue normal.
+        if self.update_mandatory() {
+            self.form.error = Some("Atualize o KumaCord antes de entrar no servidor.".into());
+            return;
+        }
         let (typed, user) = (self.form.url.trim().to_string(), self.form.user.trim().to_string());
         // AkumaLabs: the field is invite-only; nothing typed there is ever taken as an address.
         // The one exception is the fixed home itself, which a saved-server click fills in.
@@ -2407,14 +2416,17 @@ impl eframe::App for App {
             egui::CentralPanel::default_margins().show(ui, |ui| crate::ui_kit::gallery(ui, g));
             return;
         }
+        // Consome o resultado da checagem antes de desenhar a tela: se o feed já
+        // disse que a versão é obrigatória, o login deste quadro vê o card e o
+        // botão já nasce bloqueado (v1.9.4).
+        let ctx = ui.ctx().clone();
+        self.update_poll(&ctx);
         match self.screen {
             Screen::Connect => self.connect_screen(ui),
             Screen::Main => self.main_screen(ui),
         }
-        let ctx = ui.ctx().clone();
-        // Self-update (KumaDrive model): poll the threads, then the banner over
-        // everything and the update window on top of it.
-        self.update_poll(&ctx);
+        // Self-update (KumaDrive model): the banner over everything and the
+        // update window on top of it.
         self.auto_update_tick(&ctx);
         self.update_badge(&ctx);
         self.conn_tick(&ctx);

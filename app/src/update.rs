@@ -88,28 +88,30 @@ struct Manifest {
     /// obrigatória (`None` = [`DEFAULT_GRACE_HOURS`]).
     #[serde(default)]
     grace_hours: Option<u64>,
+    /// A versão mínima que ainda pode abrir o app (v1.9.4). Abaixo dela não há
+    /// carência: a tela obrigatória abre na hora. Clientes antigos ignoram o campo
+    /// (serde), então quem os força é o `grace_hours`.
+    #[serde(default)]
+    min_version: Option<String>,
 }
 
 impl Manifest {
     fn grace_hours(&self) -> u64 {
         self.grace_hours.unwrap_or(DEFAULT_GRACE_HOURS).max(1)
     }
-}
 
-/// `Some((a, b, c))` quando o texto é um "a.b.c" (com ou sem `v` inicial).
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
-    let t = v.trim().trim_start_matches(['v', 'V']);
-    let mut parts = t.split('.');
-    let a = parts.next()?.parse().ok()?;
-    let b = parts.next()?.parse().ok()?;
-    let raw = parts.next().unwrap_or("0");
-    let c = raw.split(['-', '+']).next().unwrap_or("0").parse().unwrap_or(0);
-    Some((a, b, c))
+    /// A versão compilada está abaixo do mínimo do feed?
+    fn below_minimum(&self) -> bool {
+        let (Some(min), Some(now)) = (self.min_version.as_deref().and_then(vox_proto::parse_version), vox_proto::parse_version(env!("CARGO_PKG_VERSION"))) else {
+            return false;
+        };
+        now < min
+    }
 }
 
 /// A versão do feed é mais nova que a compilada? (ilegível = não).
 fn is_newer(v: &str) -> bool {
-    parse_version(v) > parse_version(env!("CARGO_PKG_VERSION"))
+    vox_proto::parse_version(v) > vox_proto::parse_version(env!("CARGO_PKG_VERSION"))
 }
 
 // ---------------------------------------------------------------- estado
@@ -151,6 +153,33 @@ enum Msg {
     ApplyFailed { manifest: Box<Manifest>, path: std::path::PathBuf, error: String },
 }
 
+/// O que o card de atualização precisa desenhar, copiado antes do `Modal`/`Window`
+/// abrir: o conteúdo não pode segurar `self` emprestado enquanto um botão age.
+struct CardView {
+    mandatory: bool,
+    accent: Color32,
+    version: String,
+    notes: Option<String>,
+    hours_left: Option<u64>,
+    available: bool,
+    downloading: Option<(u64, Option<u64>)>,
+    verifying: bool,
+    restarting: bool,
+    pending: Option<String>,
+    failed: Option<String>,
+    apply_error: Option<String>,
+    blink: u32,
+}
+
+/// O clique do card (`None`: nada), aplicado fora do closure.
+enum CardAction {
+    Install,
+    Apply,
+    Retry,
+    Close,
+    Exit,
+}
+
 /// O estado do updater na `App` (uma por sessão).
 #[derive(Default)]
 pub struct UpdateUi {
@@ -184,6 +213,19 @@ pub struct UpdateUi {
     badge_seen: Option<f64>,
     /// O brilho do anel da seta (0 a 1), calculado no quadro em que ele é pedido.
     badge_pulse: Option<f32>,
+    /// A versão nova conhecida, independente da fase (v1.9.4).
+    ///
+    /// Antes as notas eram lidas só de `Phase::Available`. O download automático troca
+    /// a fase no mesmo quadro em que ela chega, então a janela abria em `Downloading`/
+    /// `Pending` e as "NOVIDADES DESTA VERSÃO" nunca apareciam — o bug relatado. O card
+    /// guarda o manifest até a versão chegar (ou a checagem dizer que já estamos nela).
+    card: Option<Box<Manifest>>,
+    /// O motivo da última falha (download, hash, assinatura), até uma nova tentativa.
+    ///
+    /// Uma falha de download devolve a fase para `Available` (o banner não some), e a
+    /// janela ficava sem dizer por quê: o usuário via o botão de novo, sem saber o que
+    /// houve. O motivo fica aqui, independente da fase (v1.9.4).
+    last_error: Option<String>,
     /// Quando este processo abriu (unix ms): distingue uma tentativa de
     /// instalação desta sessão de uma que ficou registrada de um boot anterior.
     boot_ms: u64,
@@ -368,9 +410,14 @@ impl App {
         Some((version, seen + manifest.grace_hours() * 3_600_000))
     }
 
-    /// A atualização é obrigatória: a carência acabou (ou o override de teste manda).
+    /// A atualização é obrigatória: abaixo do mínimo do feed, carência acabou, ou o
+    /// override de teste manda.
     pub fn update_mandatory(&self) -> bool {
         if std::env::var(MANDATORY_ENV).is_ok_and(|v| !v.is_empty()) {
+            return true;
+        }
+        // Versão abaixo do mínimo publicado: sem carência (v1.9.4).
+        if self.update.card.as_deref().is_some_and(Manifest::below_minimum) {
             return true;
         }
         match self.update_deadline_ms() {
@@ -428,6 +475,7 @@ impl App {
         let Phase::Available(m) = &self.update.phase else { return };
         let manifest: Manifest = (**m).clone();
         self.update.update_install_was_requested = true;
+        self.update.last_error = None;
         self.update.phase = Phase::Downloading { manifest: Box::new(manifest.clone()), done: 0, total: None };
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         self.update.rx = Some(rx);
@@ -439,6 +487,7 @@ impl App {
         let Phase::Available(m) = &self.update.phase else { return };
         let manifest: Manifest = (**m).clone();
         self.update.update_install_was_requested = false;
+        self.update.last_error = None;
         self.update.phase = Phase::Downloading { manifest: Box::new(manifest.clone()), done: 0, total: None };
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         self.update.rx = Some(rx);
@@ -471,6 +520,8 @@ impl App {
                     if self.settings.update_attempt.take().is_some() {
                         self.save_settings();
                     }
+                    self.update.card = None;
+                    self.update.last_error = None;
                     self.update.phase = Phase::UpToDate;
                     self.update.manual_status = Some("Você está na versão mais recente.".into());
                     if self.update.window_open && matches!(self.update.phase, Phase::UpToDate) {
@@ -480,6 +531,12 @@ impl App {
                 Msg::Available(m) => {
                     self.update.manual_status = Some(format!("Nova versão v{} disponível.", m.version));
                     self.update.notice_dismissed = false;
+                    // Uma versão nova (ou a mesma, reencontrada) apaga o motivo da falha
+                    // anterior: o card volta a falar do que importa.
+                    self.update.last_error = None;
+                    // O card (notas, versão, mínimo) sobrevive à troca de fase: é ele que a
+                    // janela desenha, em qualquer ponto do download.
+                    self.update.card = Some(m.clone());
                     // O prazo conta da primeira vez que a versão foi vista (persiste no
                     // settings): adiar hoje não recomeça a carência amanhã.
                     let first = self.update.first_seen.clone();
@@ -532,6 +589,7 @@ impl App {
                     } else {
                         format!("Não deu para verificar: {e}")
                     });
+                    self.update.last_error = Some(e);
                     self.update.phase = match known {
                         Some(m) => Phase::Available(Box::new(m)),
                         None => Phase::Failed,
@@ -851,179 +909,216 @@ impl App {
 
     /// A tela de atualização (par de versões, novidades, progresso, ações).
     pub fn update_window(&mut self, ctx: &egui::Context) {
+        // O card vem do manifest guardado, não da fase: o download automático troca de
+        // fase no mesmo quadro em que a versão chega, e era por isso que as notas nunca
+        // apareciam (a janela já abria em `Downloading`/`Pending`).
+        let Some(card) = self.update.card.clone() else {
+            return;
+        };
+        let mandatory = self.update_mandatory();
+        // Carência vencida ou versão abaixo do mínimo: a tela abre sozinha e vira modal.
+        if mandatory {
+            self.update.window_open = true;
+        }
         if !self.update.window_open {
             return;
         }
-        let mandatory = self.update_mandatory();
-        let hours_left = self.update_hours_left();
-        let busy = matches!(self.update.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying(_) | Phase::Restarting);
-        // O que cada fase mostra, extraído antes (o match de baixo não pode
-        // segurar `self` emprestado enquanto os botões chamam métodos mutáveis).
-        let available: Option<Manifest> = match &self.update.phase {
-            Phase::Available(m) => Some((**m).clone()),
-            _ => None,
+        let view = CardView {
+            mandatory,
+            accent: if mandatory { theme::AO_VIVO_TINTA() } else { GOLD },
+            version: card.version.clone(),
+            notes: card.notes.clone(),
+            hours_left: self.update_hours_left(),
+            available: matches!(self.update.phase, Phase::Available(_)),
+            downloading: match &self.update.phase {
+                Phase::Downloading { done, total, .. } => Some((*done, *total)),
+                _ => None,
+            },
+            verifying: matches!(self.update.phase, Phase::Verifying(_)),
+            restarting: matches!(self.update.phase, Phase::Restarting),
+            pending: match &self.update.phase {
+                Phase::Pending { manifest, .. } => Some(manifest.version.clone()),
+                _ => None,
+            },
+            failed: match self.update.last_error.clone() {
+                Some(e) => Some(e),
+                None if matches!(self.update.phase, Phase::Failed) => self.update.manual_status.clone(),
+                None => None,
+            },
+            apply_error: self.update.apply_error.clone(),
+            blink: self.update.blink,
         };
-        let downloading: Option<(u64, Option<u64>)> = match &self.update.phase {
-            Phase::Downloading { done, total, .. } => Some((*done, *total)),
-            _ => None,
-        };
-        let verifying = matches!(self.update.phase, Phase::Verifying(_));
-        let restarting = matches!(self.update.phase, Phase::Restarting);
-        // Baixou e conferiu: o instalador espera o clique. A janela tem de oferecer o
-        // botão também aqui — sem esta fase, quem chegou pelo download automático via
-        // "Novidades" ficava com uma janela sem ação nenhuma.
-        let pending: Option<String> = match &self.update.phase {
-            Phase::Pending { manifest, .. } => Some(manifest.version.clone()),
-            _ => None,
-        };
-        // Deu errado (rede, hash, disco): a janela não pode ficar muda — o mesmo buraco
-        // das fases sem branch, agora com o motivo e uma saída.
-        let failed: Option<String> = match &self.update.phase {
-            Phase::Failed => self.update.manual_status.clone(),
-            _ => None,
-        };
-        let blink = self.update.blink;
-        let mut open = true;
-        let accent = if mandatory { theme::AO_VIVO_TINTA() } else { GOLD };
         // The mirror of Discord's "What's New" modal: a dark card with real breathing
         // room (24 px), no stripes, no glow — the shadow is quiet black, the title is
         // 20 px, the version is a small pill and the notes sit in an inset card.
-        egui::Window::new("atualizacao")
-            .title_bar(false)
-            .resizable(false)
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PAREDE())
-                    .stroke(egui::Stroke::new(1.0, theme::RISCO()))
-                    .corner_radius(theme::radius::POPUP)
-                    .inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 16 })
-                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) }),
-            )
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                // Header: the sparkle inline with the title (no box, no stripe).
-                ui.horizontal(|ui| {
-                    ui.add_space(2.0);
-                    ui.label(egui::RichText::new(ph::SPARKLE).font(theme::body(20.0)).color(accent));
-                    ui.label(
-                        egui::RichText::new(if mandatory { "Atualização obrigatória" } else { "Novidades do KumaCord" })
-                            .font(theme::display(20.0))
-                            .color(theme::GIZ()),
-                    );
-                    // The version as a pill, right where the eye looks for it.
-                    if let Some(m) = &available {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 22.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, theme::radius::PILL, accent.gamma_multiply(0.15));
-                        let txt = ui.painter().layout_no_wrap(format!("v{}", m.version), theme::semibold(11.5), accent);
-                        ui.painter().galley(r.center() - txt.size() / 2.0, txt, accent);
-                    }
+        let frame = egui::Frame::new()
+            .fill(theme::PAREDE())
+            .stroke(egui::Stroke::new(1.0, theme::RISCO()))
+            .corner_radius(theme::radius::POPUP)
+            .inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 16 })
+            .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) });
+        let mut action = None;
+        if mandatory {
+            // Obrigatória: `Modal` escurece o fundo e come o clique — não dá para usar o
+            // app atrás da tela, e a única saída é atualizar ou sair (v1.9.4).
+            let _ = egui::Modal::new(egui::Id::new("update_modal"))
+                .backdrop_color(Color32::from_black_alpha(160))
+                .frame(frame)
+                .show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    action = self.update_card(ui, &view);
                 });
-                // Subtitle: one muted line under the title.
-                ui.label(
-                    egui::RichText::new(if mandatory {
-                        "O tempo de adiamento acabou: atualize para continuar usando o app."
-                    } else {
-                        "Uma versão mais recente foi publicada e o app pode atualizar sozinho."
-                    })
-                    .font(theme::body(13.0))
-                    .color(theme::NEVOA()),
-                );
+        } else {
+            egui::Window::new("atualizacao")
+                .title_bar(false)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(frame)
+                .show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    action = self.update_card(ui, &view);
+                });
+        }
+        match action {
+            Some(CardAction::Install) => self.update_install_start(),
+            Some(CardAction::Apply) => self.update_apply_start(),
+            Some(CardAction::Retry) => self.update_check_start(true),
+            Some(CardAction::Close) => self.update.window_open = false,
+            Some(CardAction::Exit) => {
+                tracing::info!("update: saindo (atualização obrigatória recusada)");
+                std::process::exit(0);
+            }
+            None => {}
+        }
+    }
+
+    /// O conteúdo do card. Devolve a ação clicada em vez de agir: quem desenha é o
+    /// `Modal`/`Window`, que já está com `self` emprestado.
+    fn update_card(&mut self, ui: &mut egui::Ui, v: &CardView) -> Option<CardAction> {
+        let accent = v.accent;
+        ui.spacing_mut().item_spacing.y = 8.0;
+        // Header: the sparkle inline with the title (no box, no stripe).
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(ph::SPARKLE).font(theme::body(20.0)).color(accent));
+            ui.label(
+                egui::RichText::new(if v.mandatory { "Atualização obrigatória" } else { "Novidades do KumaCord" })
+                    .font(theme::display(20.0))
+                    .color(theme::GIZ()),
+            );
+            // The version as a pill, right where the eye looks for it.
+            let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 22.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, theme::radius::PILL, accent.gamma_multiply(0.15));
+            let txt = ui.painter().layout_no_wrap(format!("v{}", v.version), theme::semibold(11.5), accent);
+            ui.painter().galley(r.center() - txt.size() / 2.0, txt, accent);
+        });
+        // Subtitle: one muted line under the title.
+        ui.label(
+            egui::RichText::new(if v.mandatory {
+                "Atualize para continuar usando o app."
+            } else {
+                "Uma versão mais recente foi publicada e o app pode atualizar sozinho."
+            })
+            .font(theme::body(13.0))
+            .color(theme::NEVOA()),
+        );
+        ui.add_space(4.0);
+        // As notas ficam no card em QUALQUER fase (era o defeito: só existiam em
+        // `Available`, e o download automático já tinha saído de lá).
+        let (fill, stroke) = (theme::NOITE(), egui::Stroke::new(1.0, theme::RISCO()));
+        egui::Frame::new().fill(fill).stroke(stroke).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("NOVIDADES DESTA VERSÃO").font(theme::semibold(10.5)).color(theme::NEVOA()));
                 ui.add_space(4.0);
-                if let Some(manifest) = &available {
-                    // The notes in an inset card (Discord's release-notes area).
-                    let (fill, stroke) = (theme::NOITE(), egui::Stroke::new(1.0, theme::RISCO()));
-                    egui::Frame::new().fill(fill).stroke(stroke).corner_radius(theme::radius::BUTTON).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("NOVIDADES DESTA VERSÃO").font(theme::semibold(10.5)).color(theme::NEVOA()));
-                            ui.add_space(4.0);
-                            let text = manifest.notes.as_deref().filter(|n| !n.trim().is_empty());
-                            match text {
-                                Some(n) if n.len() < 600 => {
-                                    ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
-                                }
-                                Some(n) => {
-                                    egui::ScrollArea::vertical().id_salt("update_notes").max_height(200.0).auto_shrink([false, false]).show(ui, |ui| {
-                                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
-                                    });
-                                }
-                                None => {
-                                    ui.add(egui::Label::new(egui::RichText::new("Melhorias e correções internas — os detalhes ficam no CHANGELOG.md do repositório.").font(theme::body(13.0)).color(theme::NEVOA())).wrap());
-                                }
-                            }
+                let text = v.notes.as_deref().filter(|n| !n.trim().is_empty());
+                match text {
+                    Some(n) if n.len() < 600 => {
+                        ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
+                    }
+                    Some(n) => {
+                        egui::ScrollArea::vertical().id_salt("update_notes").max_height(200.0).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(n).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
                         });
-                    });
-                    ui.add_space(2.0);
-                    // The deadline hint, quiet, above the footer.
-                    if let Some(h) = hours_left.filter(|_| !mandatory) {
-                        ui.label(
-                            egui::RichText::new(format!("Você pode adiar por mais {h}h; depois ela se torna obrigatória."))
-                                .font(theme::body(11.0))
-                                .color(theme::NEVOA()),
-                        );
                     }
-                    // Footer: a hairline, then the buttons on the right (Discord's row).
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                    ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, theme::RISCO()));
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        if gold_button(ui, &format!("Atualizar para v{}", manifest.version)).clicked() {
-                            self.update_install_start();
-                        }
-                        if !mandatory && ui_kit::button_sized(ui, Kind::Ghost, ui_kit::Size::Large, None, "Agora não").clicked() {
-                            self.update.window_open = false;
-                        }
-                        if mandatory && ui_kit::button_sized(ui, Kind::Secondary, ui_kit::Size::Large, None, "Sair do app").clicked() {
-                            tracing::info!("update: saindo (atualização obrigatória recusada)");
-                            std::process::exit(0);
-                        }
-                    });
-                } else if let Some((done, total)) = downloading {
-                    self.update_progress(ui, "Baixando e instalando…", done, total, blink, accent);
-                    ui.add_space(2.0);
-                    self.update_restarting_note(ui);
-                } else if verifying {
-                    let dots = ".".repeat(1 + (blink / 3) as usize % 3);
-                    ui.label(egui::RichText::new(format!("Verificando assinatura{dots}")).font(theme::semibold(13.0)).color(theme::GIZ()));
-                    self.update_restarting_note(ui);
-                } else if restarting {
-                    ui.label(egui::RichText::new("Reiniciando para atualizar…").font(theme::semibold(13.0)).color(theme::GIZ()));
-                    self.update_restarting_note(ui);
-                } else if let Some(pronto) = &pending {
-                    // Já baixou e conferiu: a janela oferece o clique em vez de ficar muda.
-                    ui.label(
-                        egui::RichText::new(format!("A v{pronto} já está baixada e conferida neste computador."))
-                            .font(theme::body(12.5))
-                            .color(theme::NEVOA()),
-                    );
-                    if let Some(motivo) = &self.update.apply_error {
-                        ui.label(egui::RichText::new(motivo.as_str()).font(theme::body(12.5)).color(theme::AO_VIVO_TINTA()));
-                    }
-                    ui.add_space(8.0);
-                    if ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::DOWNLOAD_SIMPLE), "Instalar agora").clicked() {
-                        self.update_apply_start();
-                    }
-                } else if let Some(motivo) = &failed {
-                    ui.label(
-                        egui::RichText::new(format!("Não deu para atualizar: {motivo}"))
-                            .font(theme::body(12.5))
-                            .color(theme::AO_VIVO_TINTA()),
-                    );
-                    ui.add_space(8.0);
-                    if ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::ARROWS_CLOCKWISE), "Tentar de novo").clicked() {
-                        self.update_check_start(true);
+                    None => {
+                        ui.add(egui::Label::new(egui::RichText::new("Melhorias e correções internas — os detalhes ficam no CHANGELOG.md do repositório.").font(theme::body(13.0)).color(theme::NEVOA())).wrap());
                     }
                 }
             });
-        // Só fecha de verdade quando não está ocupada (e nunca quando é obrigatória).
-        if !open && !busy && !mandatory {
-            self.update.window_open = false;
+        });
+        ui.add_space(2.0);
+        // A saída manual, sempre visível: quem está com o updater quebrado não pode
+        // depender dele para descobrir onde baixar o instalador.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new("Se não atualizar sozinho, baixe em").font(theme::body(11.0)).color(theme::NEVOA()));
+            ui.hyperlink_to(
+                egui::RichText::new(crate::brand::HOME_URL).font(theme::body(11.0)).color(accent),
+                crate::brand::HOME_URL,
+            );
+        });
+        // The deadline hint, quiet, above the footer.
+        if let Some(h) = v.hours_left.filter(|_| !v.mandatory) {
+            ui.label(
+                egui::RichText::new(format!("Você pode adiar por mais {h}h; depois ela se torna obrigatória."))
+                    .font(theme::body(11.0))
+                    .color(theme::NEVOA()),
+            );
         }
+        // O estado da fase, com o motivo quando deu errado.
+        if let Some((done, total)) = v.downloading {
+            self.update_progress(ui, "Baixando e instalando…", done, total, v.blink, accent);
+            ui.add_space(2.0);
+            self.update_restarting_note(ui);
+        } else if v.verifying {
+            let dots = ".".repeat(1 + (v.blink / 3) as usize % 3);
+            ui.label(egui::RichText::new(format!("Verificando assinatura{dots}")).font(theme::semibold(13.0)).color(theme::GIZ()));
+            self.update_restarting_note(ui);
+        } else if v.restarting {
+            ui.label(egui::RichText::new("Reiniciando para atualizar…").font(theme::semibold(13.0)).color(theme::GIZ()));
+            self.update_restarting_note(ui);
+        } else if let Some(pronto) = &v.pending {
+            ui.label(
+                egui::RichText::new(format!("A v{pronto} já está baixada e conferida neste computador."))
+                    .font(theme::body(12.5))
+                    .color(theme::NEVOA()),
+            );
+            if let Some(motivo) = &v.apply_error {
+                ui.label(egui::RichText::new(motivo.as_str()).font(theme::body(12.5)).color(theme::AO_VIVO_TINTA()));
+            }
+        } else if let Some(motivo) = &v.failed {
+            ui.label(
+                egui::RichText::new(format!("Não deu para atualizar: {motivo}"))
+                    .font(theme::body(12.5))
+                    .color(theme::AO_VIVO_TINTA()),
+            );
+        }
+        // Footer: a hairline, then the buttons on the right (Discord's row).
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, theme::RISCO()));
+        ui.add_space(8.0);
+        let mut action = None;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if v.mandatory && ui_kit::button_sized(ui, Kind::Secondary, ui_kit::Size::Large, None, "Sair do app").clicked() {
+                action = Some(CardAction::Exit);
+            }
+            if v.available && gold_button(ui, &format!("Atualizar para v{}", v.version)).clicked() {
+                action = Some(CardAction::Install);
+            }
+            if v.pending.is_some() && ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::DOWNLOAD_SIMPLE), "Instalar agora").clicked() {
+                action = Some(CardAction::Apply);
+            }
+            if v.failed.is_some() && !v.available && ui_kit::button_sized(ui, Kind::Primary, ui_kit::Size::Large, Some(ph::ARROWS_CLOCKWISE), "Tentar de novo").clicked() {
+                action = Some(CardAction::Retry);
+            }
+            if !v.mandatory && v.available && ui_kit::button_sized(ui, Kind::Ghost, ui_kit::Size::Large, None, "Agora não").clicked() {
+                action = Some(CardAction::Close);
+            }
+        });
+        action
     }
 
     /// O par "Instalada vA → Disponível vB".
@@ -1342,6 +1437,7 @@ mod tests {
             sha256: "abc".into(),
             signature: "assinado".into(),
             grace_hours: None,
+            min_version: None,
         }
     }
 
@@ -1448,5 +1544,54 @@ mod tests {
         let raw = "{\"version\":\"9.9.9\",\"notes\":null,\"url\":\"https://exemplo/x.exe\",\"sha256\":\"abc\",\"signature\":\"x\"}";
         let m: Manifest = serde_json::from_str(raw).unwrap();
         assert_eq!(m.grace_hours(), DEFAULT_GRACE_HOURS, "sem o campo, o padrão");
+    }
+
+    /// v1.9.4: abaixo do mínimo do feed a atualização é obrigatória na hora, sem
+    /// carência. Sem o campo (feed antigo) nada muda; ilegível também não bloqueia
+    /// ninguém — o texto do feed nunca pode trancar o app.
+    #[test]
+    fn a_versao_minima_do_feed_obriga_na_hora() {
+        let mut m = manifest("9.9.9");
+        m.min_version = Some("99.0.0".into());
+        assert!(m.below_minimum(), "abaixo do mínimo: obrigatória já");
+        m.min_version = Some("0.0.1".into());
+        assert!(!m.below_minimum(), "acima do mínimo: carência normal");
+        m.min_version = None;
+        assert!(!m.below_minimum(), "feed sem o campo: nada muda");
+        m.min_version = Some("lixo".into());
+        assert!(!m.below_minimum(), "mínimo ilegível não tranca o app");
+    }
+
+    /// v1.9.4: o feed novo é lido inteiro (a carência de 1h e o mínimo são o que
+    /// forçam a atualização de todos; um campo ignorado deixaria a frota parada).
+    #[test]
+    fn o_feed_novo_traz_carencia_e_minimo() {
+        let raw = "{\"version\":\"9.9.9\",\"notes\":\"notas\",\"url\":\"https://exemplo/x.exe\",\"sha256\":\"abc\",\"signature\":\"x\",\"grace_hours\":1,\"min_version\":\"9.9.9\"}";
+        let m: Manifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.grace_hours(), 1, "1h, não as 72h padrão");
+        assert_eq!(m.notes.as_deref(), Some("notas"));
+        assert_eq!(m.min_version.as_deref(), Some("9.9.9"));
+    }
+
+    /// O bug das notas (v1.9.4): a janela lia o manifest da fase e o download
+    /// automático trocava a fase no mesmo quadro — a tela abria em `Downloading` e
+    /// as "NOVIDADES DESTA VERSÃO" nunca apareciam. O card é a fonte única e só
+    /// "já estou na versão" o apaga; as fases do download não podem.
+    #[test]
+    fn o_card_sobrevive_as_fases_do_download() {
+        let mut card = manifest("9.9.9");
+        card.notes = Some("as notas que precisam aparecer".into());
+        let mut ui = UpdateUi { card: Some(Box::new(card)), ..Default::default() };
+        for fase in [
+            downloading("9.9.9", 0, None),
+            downloading("9.9.9", 1024, Some(72_800_000)),
+            Phase::Verifying(Box::new(manifest("9.9.9"))),
+            Phase::Pending { manifest: Box::new(manifest("9.9.9")), path: "/tmp/x".into() },
+            Phase::Restarting,
+        ] {
+            ui.phase = fase;
+            let notas = ui.card.as_deref().and_then(|m| m.notes.as_deref());
+            assert_eq!(notas, Some("as notas que precisam aparecer"), "a fase não apaga o card");
+        }
     }
 }

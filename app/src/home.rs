@@ -204,9 +204,30 @@ impl App {
             });
         }
 
-        ui.add_space(14.0);
-        let label = if self.form.busy { "Entrando..." } else { "Entrar no servidor" };
-        let clicked = self.cta(ui, label, !self.form.busy);
+        // v1.9.4: com a atualização obrigatória o botão não é um login — é um aviso.
+        // A janela modal já cobre a tela; isto mantém o estado coerente mesmo no
+        // quadro em que a checagem chega e o modal ainda não foi pintado.
+        let update_block = self.update_mandatory();
+        if update_block {
+            ui.add_space(10.0);
+            ui_kit::notice_frame(ui_kit::Notice::Warning).show(ui, |ui| {
+                ui.set_max_width(width - 26.0);
+                ui.label(
+                    egui::RichText::new("Esta versão precisa ser atualizada antes de entrar no servidor.")
+                        .font(theme::body(12.5))
+                        .color(theme::GIZ()),
+                );
+            });
+        }
+        ui.add_space(if update_block { 10.0 } else { 14.0 });
+        let label = if update_block {
+            "Atualize para entrar"
+        } else if self.form.busy {
+            "Entrando..."
+        } else {
+            "Entrar no servidor"
+        };
+        let clicked = self.cta(ui, label, !self.form.busy && !update_block);
         if clicked || submit {
             self.connect();
         }
