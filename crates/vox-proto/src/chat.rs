@@ -94,6 +94,9 @@ pub struct ReplyRef {
     /// How many images it has.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub images: u32,
+    /// How many clips it has (v2).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clips: u32,
     /// The original was deleted: show "mensagem apagada".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
@@ -436,7 +439,7 @@ mod tests {
         let mut m = msg();
         m.mentions = vec![UserId(5), UserId(6)];
         m.mention_everyone = true;
-        m.reply = Some(ReplyRef { id: MessageId(3), author: Some(User::new(UserId(5), "Joao")), excerpt: "oi".into(), images: 1, deleted: false });
+        m.reply = Some(ReplyRef { id: MessageId(3), author: Some(User::new(UserId(5), "Joao")), excerpt: "oi".into(), images: 1, clips: 0, deleted: false });
         m.reactions = vec![Reaction { emoji: "👍".into(), users: vec![UserId(5)] }];
         let json = serde_json::to_string(&ServerEvent::MessageCreated { message: m.clone() }).unwrap();
         assert!(json.contains(r#""mentions":[5,6],"mention_everyone":true,"reply":{"id":3,"author":{"id":5,"username":"Joao"},"excerpt":"oi","images":1},"reactions":[{"emoji":"👍","users":[5]}]"#), "{json}");

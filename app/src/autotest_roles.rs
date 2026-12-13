@@ -11,9 +11,18 @@
 //!   follows: "Silenciado pelo servidor" (mic button disabled, red icon, the notice, and the voice
 //!   session holding the mic back), the move into the other channel, and the unmute.
 //!
+//! v2.0 roles:
+//! - `modx-a`: the owner bans B (`--mode` names B) with a reason and checks the "Banido" pill
+//!   appears in the member list without reopening it (the fix: `Ban`/`Unban` re-list), unbans,
+//!   waits for B to log in again, then deletes B's account and checks the row disappears and the
+//!   moderation log has `ban`, `unban` and `delete_account`.
+//! - `modx-b`: a member that says it is ready, watches its own client be kicked by the ban (the
+//!   login reason carries the ban), logs in again after the unban, and is kicked for good when
+//!   the account is deleted — the name stays refused on a fresh attempt.
+//!
 //! Silent: no sound is played (`VOX_NO_PLAYBACK=1`); B's microphone is only captured.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vox_proto::{ModAction, Role, UserId, AUDIT_MOVE, AUDIT_SERVER_MUTE, AUDIT_SERVER_UNMUTE};
 
@@ -24,12 +33,26 @@ use crate::roles::AdminCmd;
 /// The owner's personal password in these runs (fresh dev data dir each time).
 const OWNER_PW: &str = "autotest-dono-12";
 
+/// What `modx-a` types into the ban reason (B reads it back in the refusal).
+const MODX_REASON: &str = "teste de moderação";
+
 #[derive(Default)]
 pub struct State {
     target: Option<UserId>,
     from: Option<i64>,
     to: Option<i64>,
     mic_checked: bool,
+}
+
+/// v2.0 moderation roles (`modx-a` / `modx-b`).
+#[derive(Default)]
+pub struct ModxState {
+    /// B's id, found in the owner's member list.
+    pub target: Option<UserId>,
+    /// When `modx-b` last tried to log in again after the unban / deletion.
+    pub last_try: Option<Instant>,
+    /// When `modx-a` first saw the ban pill (it holds the unban so B is refused once).
+    pub ban_seen: Option<Instant>,
 }
 
 fn log(what: &str) {
@@ -336,6 +359,223 @@ impl Auto {
                 let tag = self.tag("muted-ok");
                 Self::say(app, &tag);
                 self.goto(4, "server mute seen; waiting to be moved");
+            }
+            _ => {}
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ v2.0: ban / unban / delete
+
+    /// The owner: sets the personal password, bans B with a reason, checks the pill appears in
+    /// the member list (the client used to keep the old row), unbans, waits for B to come back,
+    /// then deletes the account and checks the list and the moderation log.
+    pub(super) fn run_modx_a(&mut self, app: &mut App) -> Option<i32> {
+        let target_name = self.args.mode.clone().unwrap_or_else(|| "modb".into());
+        match self.step {
+            0 => {
+                app.form.personal = OWNER_PW.into();
+                self.connect(app);
+            }
+            1 => match self.login_step(app) {
+                Some(Some(code)) => return Some(code),
+                Some(None) => {
+                    let me = app.me.clone().unwrap_or_else(|| vox_proto::User::new(vox_proto::UserId(0), ""));
+                    log(&format!("logged in as {} ({:?})", me.username, me.role));
+                    if me.role != Role::Owner {
+                        return self.fail("this name is not the hub's owner");
+                    }
+                    if app.roles.account.is_some_and(|a| a.must_set_password) {
+                        if app.my_role() != Role::Member {
+                            return self.fail("owner powers must stay off until the personal password is set");
+                        }
+                        app.set_personal_password(None, Some(OWNER_PW.into()));
+                        self.goto(2, "setting the owner's personal password");
+                    } else {
+                        app.open_server_settings();
+                        app.admin(AdminCmd::ListUsers);
+                        self.goto(3, "owner already protected");
+                    }
+                }
+                None => {}
+            },
+            2 => {
+                if let Some((false, e)) = &app.roles.pw_msg {
+                    return self.fail(&format!("setting the personal password failed: {e}"));
+                }
+                if app.roles.account.is_some_and(|a| a.has_password && !a.must_set_password) {
+                    app.open_server_settings();
+                    app.admin(AdminCmd::ListUsers);
+                    self.goto(3, "personal password set");
+                } else if self.waited(15) {
+                    return self.fail("the personal password was not confirmed");
+                }
+            }
+            3 => {
+                // B logs in after A, so the list A loaded at login does not have it yet. Wait for
+                // B's word, then ask for a fresh list (the same request the members page makes).
+                if Self::saw_message(app, &self.tag("ready")) {
+                    app.admin(AdminCmd::ListUsers);
+                    self.goto(4, "B is ready; refreshing the member list");
+                } else if self.waited(90) {
+                    return self.fail("B never said it was ready");
+                }
+            }
+            4 => {
+                if app.roles.members_loaded {
+                    match app.roles.members.iter().find(|m| m.user.username.eq_ignore_ascii_case(&target_name)) {
+                        Some(m) => {
+                            let user = m.user.clone();
+                            self.modx.target = Some(user.id);
+                            log(&format!("{target_name} is in the refreshed list (id {:?}); banning", user.id));
+                            app.admin(AdminCmd::Ban { user, reason: MODX_REASON.into() });
+                            self.goto(5, "banned with a reason");
+                        }
+                        None if self.waited(20) => return self.fail(&format!("{target_name} is not in the member list")),
+                        None if self.modx.last_try.is_none() && self.step_at.elapsed() > Duration::from_secs(5) => {
+                            log("B is still missing from the list: asking again");
+                            app.admin(AdminCmd::ListUsers);
+                            self.modx.last_try = Some(Instant::now());
+                        }
+                        None => {}
+                    }
+                } else if self.waited(10) {
+                    return self.fail("the member list did not load");
+                }
+            }
+            5 => {
+                let id = self.modx.target.unwrap_or_default();
+                let banned = app.roles.members.iter().find(|m| m.user.id == id).and_then(|m| m.banned.clone());
+                if let Some(b) = banned {
+                    if self.modx.ban_seen.is_none() {
+                        log(&format!("the list shows the ban (reason {:?}, by {:?}) without reopening it", b.reason, b.by));
+                        if b.reason != MODX_REASON {
+                            return self.fail(&format!("the pill's reason is {:?}", b.reason));
+                        }
+                        self.modx.ban_seen = Some(Instant::now());
+                    }
+                    // Hold the unban a few seconds: B's client is kicked and tries its saved login
+                    // once more, and that attempt must meet the ban (the point of the test).
+                    if self.modx.ban_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(6)) {
+                        app.admin(AdminCmd::Unban { user: id });
+                        self.goto(6, "pill seen; B had time to be refused; unbanned");
+                    }
+                } else if self.waited(15) {
+                    return self.fail("the member list never showed the ban (no re-list after Ban?)");
+                }
+            }
+            6 => {
+                let id = self.modx.target.unwrap_or_default();
+                let row = app.roles.members.iter().find(|m| m.user.id == id);
+                let unbanned = row.is_some_and(|m| m.banned.is_none());
+                if unbanned && Self::saw_message(app, &self.tag("back")) {
+                    let Some(user) = row.map(|m| m.user.clone()) else { return self.fail("the member vanished after the unban") };
+                    app.admin(AdminCmd::DeleteAccount { user });
+                    self.goto(7, "B logged in again; deleting the account");
+                } else if self.waited(90) {
+                    return self.fail(&format!("B did not come back after the unban (listed without ban: {unbanned})"));
+                }
+            }
+            7 => {
+                let id = self.modx.target.unwrap_or_default();
+                let gone = !app.roles.members.iter().any(|m| m.user.id == id);
+                let told = app.notice.as_deref().is_some_and(|n| n.contains("excluída"));
+                if gone && told {
+                    log(&format!("the account left the list; notice: {:?}", app.notice));
+                    app.roles.tab = crate::roles::ServerTab::Audit;
+                    app.admin(AdminCmd::Audit { before: None });
+                    self.goto(8, "reading the moderation log");
+                } else if self.waited(15) {
+                    return self.fail(&format!("delete not reflected (gone: {gone}, notice: {:?})", app.notice));
+                }
+            }
+            8 => {
+                let me = app.my_id();
+                let id = self.modx.target;
+                let mine = |action: &str| {
+                    app.roles.audit.iter().any(|e| e.action == action && e.actor.as_ref().map(|a| a.id) == me && e.target.as_ref().map(|t| t.id) == id)
+                };
+                if app.roles.audit_loaded && mine(vox_proto::AUDIT_BAN) && mine(vox_proto::AUDIT_UNBAN) && mine(vox_proto::AUDIT_DELETE_ACCOUNT) {
+                    log(&format!("the log has ban, unban and delete_account ({} lines)", app.roles.audit.len()));
+                    return self.pass();
+                } else if self.waited(10) {
+                    return self.fail("the moderation log does not show the three actions");
+                } else if self.step_at.elapsed() > Duration::from_secs(2) && !app.roles.audit_loaded {
+                    app.admin(AdminCmd::Audit { before: None });
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The member: says it is ready, watches the ban kick it (the refusal carries the reason),
+    /// logs in again once the owner unbans it, then is kicked for good when the account is
+    /// deleted — and a fresh attempt is refused again (the name stays reserved).
+    pub(super) fn run_modx_b(&mut self, app: &mut App) -> Option<i32> {
+        match self.step {
+            0 => self.connect(app),
+            1 => match self.login_step(app) {
+                Some(Some(code)) => return Some(code),
+                Some(None) => {
+                    if app.me.as_ref().is_some_and(|u| u.role == Role::Owner) {
+                        return self.fail("B became the owner: A (modx-a) must log in from 127.0.0.1 first");
+                    }
+                    let ready = self.tag("ready");
+                    Self::say(app, &ready);
+                    self.goto(2, "logged in; told A I'm ready; waiting for the ban");
+                }
+                None => {}
+            },
+            2 => {
+                let err = app.form.error.clone().unwrap_or_default();
+                if app.me.is_none() && err.to_lowercase().contains("banido") {
+                    log(&format!("kicked by the ban: {err}"));
+                    if !err.contains(MODX_REASON) {
+                        return self.fail(&format!("the refusal does not carry the reason: {err}"));
+                    }
+                    self.goto(3, "ban refused with the reason; waiting for the unban");
+                } else if self.waited(90) {
+                    return self.fail(&format!("never saw the ban (error {:?}, logged in: {})", app.form.error, app.me.is_some()));
+                }
+            }
+            3 => {
+                if self.logged_in(app) {
+                    let back = self.tag("back");
+                    Self::say(app, &back);
+                    self.goto(4, "logged in again after the unban; told A; waiting for the delete");
+                } else {
+                    // The server is refusing the login: try again every 3 s until the unban lands.
+                    let due = self.modx.last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                    if due && !app.form.busy {
+                        log(&format!("still out ({:?}); trying again", app.form.error));
+                        app.connect();
+                        self.modx.last_try = Some(Instant::now());
+                    }
+                    if self.waited(120) {
+                        return self.fail(&format!("could not log in again after the unban ({:?})", app.form.error));
+                    }
+                }
+            }
+            4 => {
+                let err = app.form.error.clone().unwrap_or_default();
+                if app.me.is_none() && err.to_lowercase().contains("exclu") {
+                    if self.modx.last_try.is_none() {
+                        log(&format!("kicked for good: {err}"));
+                        self.modx.last_try = Some(Instant::now());
+                    }
+                    // The backend already tried the saved login again and the hub refused it with
+                    // the same name; hold a moment to be sure the client stays out.
+                    if self.modx.last_try.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+                        if app.me.is_none() {
+                            log("the name stays refused: the tombstone holds");
+                            return self.pass();
+                        }
+                        return self.fail("the deleted account got back in");
+                    }
+                } else if self.waited(60) {
+                    return self.fail(&format!("the delete did not kick (error {:?}, logged in: {})", app.form.error, app.me.is_some()));
+                }
             }
             _ => {}
         }

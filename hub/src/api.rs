@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, request::Parts, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use vox_proto::*;
@@ -46,6 +46,7 @@ pub fn router(state: AppState) -> Router {
 .route("/api/admin/users/{id}/badges", put(admin::set_badges))
 .route("/api/admin/users/{id}/ban", post(admin::ban_user))
 .route("/api/admin/users/{id}/unban", post(admin::unban_user))
+.route("/api/admin/users/{id}", delete(admin::delete_user))
 .route("/api/admin/custom-roles", get(admin::custom_roles).post(admin::create_custom_role))
 .route("/api/admin/custom-roles/{id}", post(admin::update_custom_role).delete(admin::delete_custom_role))
 .route("/api/admin/users/{id}/custom-roles", post(admin::set_user_custom_roles))
@@ -108,9 +109,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sounds/{id}/audio", get(sounds::audio))
         .route("/api/sounds/{id}/rename", post(sounds::rename))
         .route("/api/sounds/{id}/delete", post(sounds::delete))
-        // chat images (`attachments.rs`)
+        // chat images and clips (`attachments.rs`)
         .route("/api/attachments/limits", get(crate::attachments::limits))
         .route("/api/attachments", post(crate::attachments::upload).layer(DefaultBodyLimit::max(ATTACHMENT_MAX_UPLOAD_BODY)))
+        .route("/api/attachments/clip", post(crate::attachments::upload_clip).layer(DefaultBodyLimit::max(ATTACHMENT_MAX_VIDEO_UPLOAD_BODY)))
         .route("/api/attachments/{id}", get(crate::attachments::get_file))
         .route("/api/attachments/{id}/thumb", get(crate::attachments::get_thumb))
         // invites (v0.8, `invites.rs`)
@@ -320,6 +322,15 @@ async fn login(
     // Item 12: a name protected by a personal password needs it (or a remembered device).
     let name = username.clone();
     let existing = s.db.call(move |c| db::find_user(c, &name)).await?;
+    // v2.0: new nicknames cannot carry slurs or heavy profanity. Existing accounts are left
+    // alone (`existing.is_some()`): the owner decides what to do with a name already in the
+    // database, and a filter that retroactively locks people out is worse than a ban.
+    if existing.is_none() && s.cfg.block_offensive_names {
+        if let Some(word) = vox_proto::blocked_word(&username) {
+            tracing::warn!(word, "login refused: the nickname is not allowed");
+            return Err(ApiErr::new(StatusCode::BAD_REQUEST, "Esse nome não é permitido neste servidor. Escolha outro."));
+        }
+    }
     let mut proof = Proof::Open;
     if let Some(row) = existing {
         let ukey = user_key(&row.username);
@@ -394,15 +405,24 @@ async fn login(
     let token = random_hex::<32>();
     let hash = sha256_hex(&token);
     let name = username.clone();
+    let login_hash = hash.clone();
     let mut row = if matches!(admission, crate::invites::Admission::Invite(_)) {
         // The name was free at the check; somebody may have taken it since (the use is spent).
-        match s.db.call(move |c| db::login_new(c, &name, &hash)).await? {
+        match s.db.call(move |c| db::login_new(c, &name, &login_hash)).await? {
             Some(row) => row,
             None => return Err(invite_name_taken()),
         }
     } else {
-        s.db.call(move |c| db::login(c, &name, &hash)).await?
+        s.db.call(move |c| db::login(c, &name, &login_hash)).await?
     };
+    // v2.0: the owner erased this account. The row is a tombstone that keeps the name reserved;
+    // no old password, device or invite brings it back. The session `login` just opened dies here.
+    if row.deleted {
+        let session_hash = hash.clone();
+        let _ = s.db.call(move |c| c.execute("DELETE FROM sessions WHERE token_hash = ?1", [&session_hash])).await;
+        tracing::warn!(%peer, username, "login refused: account deleted");
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "Esta conta foi excluída pelo dono do servidor. Escolha outro nome."));
+    }
     // v1.1: a banned account never comes in — not with a password, not with an invite,
     // not with a remembered device (the ban deleted them all). The reason, if any,
     // travels with the refusal so the login screen can tell why.

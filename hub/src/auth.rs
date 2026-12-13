@@ -297,6 +297,7 @@ mod tests {
             avatar_animated: false,
             banner_animated: false,
             badges: 0,
+            deleted: false,
         }
     }
 

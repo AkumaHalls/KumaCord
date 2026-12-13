@@ -37,10 +37,19 @@ pub struct Config {
     /// Delete chat images older than this many days (the messages stay, with "[imagem]").
     /// 0 (the default) keeps them forever.
     pub attachment_retention_days: u32,
+    /// v2 (clips): total storage cap for uploaded clips, in GB (default 20). Clips have their own
+    /// room, so a big clip library never eats the space for chat pictures.
+    pub max_clip_storage_gb: f64,
+    /// v2 (clips): clips each person may upload per day (UTC), in MB (default 500).
+    pub clip_daily_mb: u64,
     /// v1.9.4: the oldest app version allowed to log in (e.g. `"1.9.4"`). Empty (the
     /// default) = any version. Below it, login is refused with a message pointing to the
     /// download page; clients older than the `app_version` field count as below.
     pub min_client_version: String,
+    /// v2.0: refuse nicknames that carry slurs or heavy profanity (see `vox_proto::names`).
+    /// On by default; accounts that already exist are not touched — the owner can ban or
+    /// delete them. `false` turns the check off for servers that want no filter at all.
+    pub block_offensive_names: bool,
     pub livekit: LiveKitConfig,
 }
 
@@ -54,6 +63,17 @@ impl Config {
     /// [`Config::attachment_daily_mb`] in bytes.
     pub fn attachment_daily_bytes(&self) -> u64 {
         self.attachment_daily_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// [`Config::max_clip_storage_gb`] in bytes.
+    pub fn clip_storage_cap(&self) -> u64 {
+        let gb = if self.max_clip_storage_gb.is_finite() { self.max_clip_storage_gb.max(0.0) } else { 20.0 };
+        (gb * 1024.0 * 1024.0 * 1024.0) as u64
+    }
+
+    /// [`Config::clip_daily_mb`] in bytes.
+    pub fn clip_daily_bytes(&self) -> u64 {
+        self.clip_daily_mb.saturating_mul(1024 * 1024)
     }
 }
 
@@ -89,7 +109,10 @@ impl Default for Config {
             max_attachment_storage_gb: 5.0,
             attachment_daily_mb: 200,
             attachment_retention_days: 0,
+            max_clip_storage_gb: 20.0,
+            clip_daily_mb: 500,
             min_client_version: String::new(),
+            block_offensive_names: true,
             livekit: LiveKitConfig::default(),
         }
     }
@@ -210,11 +233,20 @@ attachment_daily_mb = 200
 # Delete images older than this many days (0 = keep forever). With it set, a full storage also
 # makes room by deleting the oldest images.
 attachment_retention_days = 0
+# Clips (Clipes): the app records a short video and shares it in the chat. Clips have their own
+# storage and daily allowance, so a busy clip library never eats the room for chat images.
+# Total space for clips, in GB; when it is full new clips are refused.
+max_clip_storage_gb = 20
+# What each person may upload in clips per day, in MB.
+clip_daily_mb = 500
 # Oldest app version allowed to log in (empty = any). When set, below it the hub refuses the
 # login with a message pointing to https://kumacord.akuma-labs.duckdns.org. Clients older than
 # 1.9.4 do not say their version and count as below.
 # min_client_version = "1.9.4"
 min_client_version = ""
+# Refuse nicknames with slurs and heavy profanity (accents, leetspeak and separators included).
+# Accounts that already exist are not touched; false turns the filter off.
+block_offensive_names = true
 
 [livekit]
 # Generated on first run. Keep secret.

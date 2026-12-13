@@ -1428,6 +1428,10 @@ const _: () = {
     assert_send_sync::<ScreenPreview>();
 };
 
+/// Clips: rolling screen buffer, MP4 muxer and the clip metadata box. Portable except the AAC
+/// encoder, which is Media Foundation on Windows (and an explicit error elsewhere for now).
+pub mod clips;
+
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

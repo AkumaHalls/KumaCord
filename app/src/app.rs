@@ -12,7 +12,7 @@ use vox_capture::{MonitorInfo, WindowInfo};
 use vox_client_core::golive::{DegradationPreference, EncoderChoice, ShareOptions, ShareSource, AUDIO_ONLY_HIGH_BPS, AUDIO_ONLY_NORMAL_BPS};
 use vox_client_core::hub::HubEvent;
 use vox_client_core::{AlertKind, NoiseControl, VoiceEvent, VoiceGate};
-use vox_proto::{Channel, ChannelCategory, ChannelId, ChannelKind, Message, ServerEvent, User, UserId, VoiceMember};
+use vox_proto::{Channel, ChannelId, ChannelKind, Message, ServerEvent, User, UserId, VoiceMember};
 
 use crate::alerts::{self, AlertPolicy};
 use crate::autotest::Auto;
@@ -43,7 +43,7 @@ mod encoder_cfg;
 
 /// The v1.0 main screen: the sidebar and the center (`layout.rs` has the rules).
 #[path = "shell.rs"]
-mod shell;
+pub(crate) mod shell;
 /// v1.1: the emoji picker (categories, frecency recents, search).
 #[path = "emoji.rs"]
 mod emoji;
@@ -159,6 +159,8 @@ pub enum Center {
     #[default]
     Chat,
     Call,
+    /// The local clips gallery (`clips_ui.rs`): the folder on this machine, no server involved.
+    Clips,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +381,10 @@ pub struct SettingsUi {
     pub default_input: Option<String>,
     pub default_output: Option<String>,
     pub capturing_key: bool,
+    /// "Clipes" → "Atalho": the next key press becomes the clip keybind.
+    pub capturing_clip_key: bool,
+    /// The native folder picker ran on its own thread (Clips → "Alterar pasta").
+    pub folder_rx: Option<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
     pub cameras: Vec<vox_capture::CameraInfo>,
     pub cameras_error: Option<String>,
     /// The camera preview of "Configurar câmera" (`camera_cfg.rs`).
@@ -392,6 +398,8 @@ pub struct SettingsUi {
     pub page: SettingsPage,
     /// Scroll the open section to its end on the next frame (the autotest's screenshots).
     pub scroll_end: bool,
+    /// Scroll the open section by this many points on the next frame (negative goes down).
+    pub scroll_by: Option<f32>,
 }
 
 pub struct App {
@@ -487,6 +495,18 @@ pub struct App {
     pub chatx: chat_extras::ChatUi,
     /// v1.9: the end-to-end encryption state of this session (lock badges, settings page).
     pub e2ee: crate::e2ee::E2eeInfo,
+    /// Local clips: the capture's UI state, the Alt+C hotkey and the toast (`clips.rs`).
+    pub clips: crate::clips::ClipsUi,
+    /// The local clips gallery: the folder as the last scan answered (`clips_ui.rs`).
+    pub clips_lib: crate::clips_ui::ClipsLibraryUi,
+    /// The clip player/editor window (`clips_player.rs`).
+    pub clips_player: crate::clips_player::ClipsPlayerUi,
+    /// A received clip downloading for the player (`clips_share.rs`): its token and its
+    /// "Cancelar" flag.
+    pub clip_download: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// The last clip share's answer: the attachment id on success (`clips_share.rs`; the
+    /// autotest drives an upload through the same command the sheet sends).
+    pub last_clip_share: Option<Result<i64, String>>,
     /// v1.9: the `kc1s.` code to hand out (fetched on demand by the settings page).
     pub e2ee_code: Option<String>,
     /// v1.9: the code field of Configurações → Criptografia ("tenho um código do dono").
@@ -519,6 +539,8 @@ pub struct App {
     pub calladex_keys: String,
     /// The self-update banner/window and its threads (`update.rs`, KumaDrive model).
     pub update: crate::update::UpdateUi,
+    /// "O que há de novo" (the screen after an update; `whats_new.rs`).
+    pub whats_new: crate::whats_new::WhatsNewUi,
     /// v1.1: which channel categories are expanded in the sidebar (per-session UI state).
     pub category_open: HashMap<ChannelId, bool>,
     /// v1.1: the server's custom categories (Discord-style channel groups). Sent in `Ready`
@@ -546,7 +568,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(backend: Backend, repaint: Repaint, settings: Settings, persist: bool, auto: Option<Auto>) -> Self {
+    pub fn new(backend: Backend, repaint: Repaint, mut settings: Settings, persist: bool, auto: Option<Auto>) -> Self {
         let (ptt_tx, ptt_rx) = std_mpsc::channel();
         // v1.1.9: the field is not an address anymore. Only a pasted invite (or the fixed home)
         // belongs there; an old server address in the settings stays out of the launcher.
@@ -581,6 +603,17 @@ impl App {
         // A carência da atualização conta da primeira vez que a versão foi vista,
         // guardada no settings (persiste entre sessões).
         let update_first_seen = settings.update_first_seen.clone();
+        // v2.0: "O que há de novo" — a first install only records the version; a different one
+        // opens the screen once (the changelog behavior of the Discord client). A settings file
+        // (or a saved name) means the app was already used, so the missing field is an upgrade
+        // from 1.9.4, not a first install.
+        let had_history =
+            crate::settings::dir().is_some_and(|d| d.join("settings.json").exists()) || !settings.username.trim().is_empty();
+        let (whats_new, stamp_whats_new) =
+            crate::whats_new::WhatsNewUi::at_startup(settings.last_seen_version.as_deref(), env!("CARGO_PKG_VERSION"), had_history);
+        if stamp_whats_new {
+            settings.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        }
         // The collapsed categories come back from the settings (Discord remembers them).
         let category_open = Self::collapsed_from_settings(&settings);
         let mut app = App {
@@ -600,6 +633,7 @@ impl App {
             ready: false,
             channels: Vec::new(),
             update: crate::update::UpdateUi::with_first_seen(update_first_seen),
+            whats_new,
             online: Vec::new(),
             voice_members: BTreeMap::new(),
             viewers_supported: true,
@@ -652,6 +686,11 @@ impl App {
             host: crate::host::HostUi::new(),
             chatx: Default::default(),
             e2ee: Default::default(),
+            clips: Default::default(),
+            clips_lib: Default::default(),
+            clips_player: Default::default(),
+            clip_download: None,
+            last_clip_share: None,
             e2ee_code: None,
             e2ee_import: String::new(),
             e2ee_confirm_forget: false,
@@ -674,6 +713,11 @@ impl App {
             theme_set: None,
         };
         app.center_mode = app.settings.layout.center_mode;
+        if stamp_whats_new {
+            // The version is recorded even when the screen is not shown (first install), so the
+            // next update compares against this one.
+            app.save_settings();
+        }
         app.apply_gate_config();
         app.init_video_encoders();
         app.sync_ptt_hook();
@@ -1564,6 +1608,19 @@ impl App {
         }
         while let Ok(msg) = self.ptt_rx.try_recv() {
             if let PttMsg::Captured { vk, name } = msg {
+                if self.settings_ui.capturing_clip_key {
+                    self.settings_ui.capturing_clip_key = false;
+                    self.sync_ptt_hook();
+                    // A clip key that is also the push-to-talk key would eat the call's key.
+                    if crate::settings::clip_hotkey_conflicts(vk, self.ptt_active(), self.settings.ptt_vk) {
+                        self.notice = Some(format!("{} Esta tecla é a do push-to-talk; escolha outra para os clipes.", ICON_WARN));
+                    } else {
+                        self.settings.clips.hotkey_vk = vk;
+                        self.settings.clips.hotkey_name = name;
+                        self.save_settings();
+                    }
+                    continue;
+                }
                 self.settings.ptt_vk = vk;
                 self.settings.ptt_name = name;
                 self.settings_ui.capturing_key = false;
@@ -1838,6 +1895,33 @@ impl App {
                 self.notice = Some(msg);
             }
             Ev::Notice(msg) => self.notice = Some(msg),
+            Ev::Clip(ev) => {
+                if let Some(notice) = self.clips.on_ev(ev) {
+                    self.notice = Some(notice);
+                }
+                // A clip landed while the gallery is open: show it without a manual refresh.
+                if self.center == Center::Clips {
+                    self.clips_lib.request_scan();
+                }
+            }
+            Ev::Clips(ev) => {
+                // "Alterar pasta" finished moving the library: the setting now points there,
+                // and the next recording writes into it.
+                if let crate::clips_ui::ClipsEv::Moved { to } = &ev {
+                    self.settings.clips.dir = Some(to.to_string_lossy().into_owned());
+                    self.save_settings();
+                }
+                self.clips_lib.on_ev(ev);
+            }
+            Ev::ClipFile(ev) => {
+                // A saved edit changes what the cards show; the other answers do not.
+                let rescan = matches!(&ev, crate::clips_player::ClipFileEv::Written { .. });
+                self.clips_player.on_ev(ev);
+                if rescan && self.center == Center::Clips {
+                    self.clips_lib.request_scan();
+                }
+            }
+            Ev::ClipShare(ev) => self.on_clip_share(ev),
             Ev::MicTestStarted { warning } => {
                 if self.settings_ui.mic_test == MicTestUi::Starting {
                     self.settings_ui.mic_test = MicTestUi::On(warning);
@@ -2203,9 +2287,150 @@ impl App {
 
     // ------------------------------------------------------------ push-to-talk
 
+    /// Local clips (`clips.rs`): the detected game, the Alt+C hotkey and the rolling capture.
+    fn clips_tick(&mut self, ctx: &egui::Context) {
+        let tx = self.backend.tx.clone();
+        self.clips.tick(ctx, &self.settings.clips, &tx);
+        if let Some(text) = self.clips.take_reminder() {
+            self.notify.balloon("Clipes", &text);
+        }
+        if let Some(text) = self.clips.take_auto_notice() {
+            self.notify.balloon("Clipe automático salvo", &text);
+        }
+        // The session's summary is the gallery's banner ("Você salvou N clipes automáticos").
+        if let Some(count) = self.clips.take_recap() {
+            self.clips_lib.show_recap(count);
+        }
+        // The gallery's onboarding ("Ativar clipes" / "Agora não") writes the persisted block.
+        if self.clips_lib.take_settings_changed() {
+            self.save_settings();
+        }
+        if self.clips_lib.take_settings() {
+            self.open_settings_at(SettingsPage::Clips);
+        }
+        let folder = self.settings.clips.folder();
+        self.clips_lib.tick(ctx, folder.as_deref(), self.center == Center::Clips, &tx);
+        // The gallery's double click: the player reads the file (and its metadata box) in the
+        // backend before the engine starts.
+        if let Some(path) = self.clips_lib.take_open() {
+            self.clips_player.request_open(path, &tx);
+        }
+        // The player belongs to the gallery: leaving Clipes closes it, like Discord's window. A
+        // clip opened from a message keeps its own window open across the chat.
+        if self.center != Center::Clips && self.clips_player.is_open() && !self.clips_player.detached() {
+            self.clips_player.close();
+        }
+        // "Compartilhar" in the player's footer: the sheet opens over the gallery.
+        if let Some(path) = self.clips_player.take_share() {
+            self.clips_lib.open_share(ctx, path);
+        }
+        // "Cancelar" on a received clip's opening dialog, and closing it, stop the download.
+        if self.clips_player.take_cancel() {
+            if let Some((_, cancel)) = &self.clip_download {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.clip_download = None;
+        }
+        if self.clip_download.is_some() && !self.clips_player.is_loading() {
+            if let Some((_, cancel)) = &self.clip_download {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.clip_download = None;
+        }
+        self.clips_player.tick(ctx);
+    }
+
+    /// The channels and people the "Compartilhar clipe" sheet can post to (text channels and DMs).
+    pub fn share_targets(&self) -> Vec<crate::clips_ui::ShareTargetRow> {
+        let mut out = Vec::new();
+        for ch in self.channels.iter().filter(|c| c.kind == ChannelKind::Text) {
+            let detail = ch
+                .category_id
+                .and_then(|id| self.categories.iter().find(|c| c.id == id))
+                .map_or_else(|| "Canal de texto".to_string(), |c| c.name.clone());
+            out.push(crate::clips_ui::ShareTargetRow {
+                target: crate::chat_images::Target::Channel(ch.id),
+                label: ch.name.clone(),
+                detail,
+                dm: false,
+            });
+        }
+        if self.dms.supported {
+            for conv in &self.dms.convs {
+                out.push(crate::clips_ui::ShareTargetRow {
+                    target: crate::chat_images::Target::Dm(conv.id),
+                    label: conv.peer.username.clone(),
+                    detail: "Mensagem direta".into(),
+                    dm: true,
+                });
+            }
+        }
+        out
+    }
+
+    /// A clip card in a message was clicked: a local copy (or a download) and then the player.
+    pub fn open_clip_attachment(&mut self, att: vox_proto::Attachment) {
+        let dst = crate::settings::dir()
+            .map(|d| d.join("clips-recebidos").join(format!("{}.mp4", att.id.0)))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("clipe-{}.mp4", att.id.0)));
+        if dst.is_file() {
+            let tx = self.backend.tx.clone();
+            self.clips_player.open_detached(dst, &tx);
+            return;
+        }
+        let token = crate::clips_ui::next_share_token();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.clip_download = Some((token, cancel.clone()));
+        self.clips_player.begin_download(format!("clipe-{}.mp4", att.id.0));
+        let _ = self.backend.tx.send(Cmd::ClipShare(crate::clips_share::ShareCmd::Download {
+            token,
+            att,
+            dst,
+            cancel,
+        }));
+    }
+
+    /// Answers from a clip share upload/download (`clips_share.rs`).
+    fn on_clip_share(&mut self, ev: crate::clips_share::ShareEv) {
+        use crate::clips_share::ShareEv;
+        match ev {
+            ShareEv::Downloading { token, got, total } => {
+                if self.clip_download.as_ref().is_some_and(|(t, _)| *t == token) {
+                    self.clips_player.set_progress(got, total);
+                }
+            }
+            ShareEv::Downloaded { token, result } => {
+                if self.clip_download.as_ref().is_some_and(|(t, _)| *t == token) {
+                    self.clip_download = None;
+                }
+                match result {
+                    Ok(path) => {
+                        let tx = self.backend.tx.clone();
+                        self.clips_player.open_detached(path, &tx);
+                    }
+                    Err(message) => {
+                        self.clips_player.download_failed(message.clone());
+                        self.notice = Some(message);
+                    }
+                }
+            }
+            other => {
+                if let crate::clips_share::ShareEv::Sent { result, .. } = &other {
+                    self.last_clip_share = Some(match result {
+                        Ok(m) => Ok(crate::clips_share::sent_attachment(m).map_or(0, |a| a.id.0)),
+                        Err(e) => Err(e.clone()),
+                    });
+                }
+                if let Some((_, text)) = self.clips_lib.on_share_ev(other) {
+                    self.notice = Some(text);
+                }
+            }
+        }
+    }
+
     /// The hook runs only while push-to-talk is on (or a key is being captured).
     pub fn sync_ptt_hook(&mut self) {
-        let want = self.ptt_active() || self.settings_ui.capturing_key;
+        let want = self.ptt_active() || self.settings_ui.capturing_key || self.settings_ui.capturing_clip_key;
         if want && self.ptt_hook.is_none() {
             let tx = self.backend.tx.clone();
             let ptt_tx = self.ptt_tx.clone();
@@ -2382,6 +2607,7 @@ impl eframe::App for App {
         self.intro_tick(ctx);
         self.profile_tick(ctx);
         self.game_tick(ctx);
+        self.clips_tick(ctx);
         self.dm_tick(ctx);
         // Before `notify_tick`: leaving the app while hosting asks first (`host.rs`).
         self.host_tick(ctx);
@@ -2435,6 +2661,7 @@ impl eframe::App for App {
         self.update_window(&ctx);
         self.golive_window(&ctx);
         self.settings_window(&ctx);
+        self.whats_new_window(&ctx);
         self.camera_window(&ctx);
         self.host_windows(&ctx);
         // The easter egg (`calladex.rs`): nothing at all while it is closed.
@@ -2455,10 +2682,19 @@ impl eframe::App for App {
         }
         self.sync_video(&ctx);
         self.pump_avatars();
+        self.clips.toast_ui(&ctx);
+        if self.screen == Screen::Main {
+            let tx = self.backend.tx.clone();
+            let targets = self.share_targets();
+            self.clips_lib.windows(&ctx, &tx, &targets);
+            let owner = self.video.parent.unwrap_or(0);
+            self.clips_player.window(&ctx, owner, &tx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ptt_hook = None;
+        self.clips_player.close();
         self.notify_on_exit();
         self.drop_video();
         self.backend.shutdown();

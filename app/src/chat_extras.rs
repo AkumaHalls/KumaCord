@@ -248,17 +248,21 @@ pub struct Merged<T> {
     pub replaced: Vec<T>,
 }
 
-/// What a quote line says: who, and the text (or "imagem" / "mensagem apagada").
+/// What a quote line says: who, and the text (or "imagem" / "clipe" / "mensagem apagada").
 pub fn quote_parts(r: &ReplyRef) -> (Option<String>, String) {
     if r.deleted || r.author.is_none() {
         return (None, "mensagem apagada".into());
     }
     let who = r.author.as_ref().map(|u| u.shown_name().to_string());
-    let body = match (r.excerpt.is_empty(), r.images) {
-        (false, _) => r.excerpt.clone(),
-        (true, 0) => String::new(),
-        (true, 1) => "imagem".into(),
-        (true, n) => format!("{n} imagens"),
+    let body = match (r.excerpt.is_empty(), r.images, r.clips) {
+        (false, _, _) => r.excerpt.clone(),
+        (true, 0, 0) => String::new(),
+        (true, 0, 1) => "clipe".into(),
+        (true, 0, n) => format!("{n} clipes"),
+        (true, 1, 0) => "imagem".into(),
+        (true, n, 0) => format!("{n} imagens"),
+        (true, 1, 1) => "imagem e clipe".into(),
+        (true, images, clips) => format!("{images} imagens e {clips} clipes"),
     };
     (who, body)
 }
@@ -1530,10 +1534,13 @@ mod tests {
 
     #[test]
     fn quotes_and_hover_texts() {
-        let r = ReplyRef { id: MessageId(1), author: Some(User::new(UserId(2), "Tati")), excerpt: "oi".into(), images: 0, deleted: false };
+        let r = ReplyRef { id: MessageId(1), author: Some(User::new(UserId(2), "Tati")), excerpt: "oi".into(), images: 0, clips: 0, deleted: false };
         assert_eq!(quote_parts(&r), (Some("Tati".into()), "oi".into()));
         assert_eq!(quote_parts(&ReplyRef { excerpt: String::new(), images: 1, ..r.clone() }).1, "imagem");
         assert_eq!(quote_parts(&ReplyRef { excerpt: String::new(), images: 3, ..r.clone() }).1, "3 imagens");
+        assert_eq!(quote_parts(&ReplyRef { excerpt: String::new(), clips: 1, ..r.clone() }).1, "clipe");
+        assert_eq!(quote_parts(&ReplyRef { excerpt: String::new(), clips: 2, ..r.clone() }).1, "2 clipes");
+        assert_eq!(quote_parts(&ReplyRef { excerpt: String::new(), images: 1, clips: 1, ..r.clone() }).1, "imagem e clipe");
         assert_eq!(quote_parts(&ReplyRef::gone(MessageId(1))), (None, "mensagem apagada".into()));
         assert_eq!(reaction_hover("👍", &["Tati".into()]), "Tati reagiu com 👍");
         assert_eq!(reaction_hover("👍", &["Tati".into(), "Joao".into()]), "Tati e Joao reagiram com 👍");

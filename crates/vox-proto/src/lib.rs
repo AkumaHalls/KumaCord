@@ -17,6 +17,7 @@ mod dm;
 mod e2ee;
 mod ids;
 mod invite;
+mod names;
 mod profile;
 mod sound;
 pub use attachment::*;
@@ -25,6 +26,7 @@ pub use dm::*;
 pub use e2ee::*;
 pub use ids::*;
 pub use invite::*;
+pub use names::*;
 pub use profile::*;
 pub use sound::*;
 
@@ -1019,6 +1021,8 @@ pub const AUDIT_SET_ROLE: &str = "set_role";
 pub const AUDIT_SET_BADGES: &str = "set_badges";
 pub const AUDIT_BAN: &str = "ban";
 pub const AUDIT_UNBAN: &str = "unban";
+/// v2.0: the owner erased the account (the name stays as a tombstone).
+pub const AUDIT_DELETE_ACCOUNT: &str = "delete_account";
 pub const AUDIT_KICK: &str = "kick";
 pub const AUDIT_TIMEOUT: &str = "timeout";
 pub const AUDIT_EDIT_MESSAGE: &str = "edit_message";

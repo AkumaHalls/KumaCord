@@ -1,5 +1,92 @@
 # Changelog
 
+## [2.0.0] - 2026-12-13
+
+Baixe em https://kumacord.akuma-labs.duckdns.org — o instalador roda por cima da versão antiga
+e mantém suas conversas, canais e configurações.
+
+### Clipes
+
+- **Clipes chegaram**: `Alt+C` (ou o botão na barra lateral) grava os últimos instantes da tela e
+  do áudio e abre um toast com a miniatura. A gravação guarda o vídeo e três trilhas de áudio
+  separadas — microfone, voz dos outros e som dos apps — para ajustar cada uma depois.
+- **A galeria é sua, na sua máquina**: os clipes ficam numa pasta local (dá para trocar o caminho
+  em Configurações > Clipes) e a galeria abre no centro do app, com busca, favoritos, filtro por
+  jogo e as ações de abrir pasta, renomear, exportar e apagar. Nada sobe sem você mandar.
+- **Player e editor**: o player toca o clipe com controles de tempo, volume por trilha e corte de
+  entrada/saída. O corte e o mixdown são aplicados na exportação, sem tocar no arquivo original.
+- **Autoclipping**: com a opção ligada, o app detecta risada e grito no áudio e marca o momento
+  sozinho — o clipe aparece na galeria com o selo "AUTO", sem interromper a conversa. Cada sessão
+  tem limite e espera entre capturas para não virar uma pilha de arquivos.
+- **Clipes automáticos dos jogos**: como o Auto Clips do Discord, o app ouve o jogo pela API local
+  — CS2 e Dota 2 (Game State Integration), League of Legends (Live Client Data) e Rocket League
+  (Stats API) — e salva o clipe sozinho em um abate, multiabate/ace, bomba plantada ou defusada,
+  round vencido, gol e defesa épica. O selo do card diz o que aconteceu, o clipe inclui 5 s depois
+  do lance e cada jogo tem seu interruptor em Configurações > Clipes. As integrações são instaladas
+  sozinhas na primeira gravação (o `.cfg` do CS2/Dota e o `DefaultStatsAPI.ini` do Rocket League).
+- **A duração escolhida é a duração do clipe**: o gravador pede um keyframe ao encoder a cada 2 s,
+  então o corte começa no keyframe certo e um clipe de 2 minutos tem 2 minutos — não os 6 minutos
+  que o buffer tinha até o começo da sessão. O mesmo keyframe deixa o player pular para qualquer
+  ponto do arquivo.
+- **Player sem slideshow**: o preview decodifica o H.264 no formato nativo (`NV12`) e converte
+  direto para o tamanho da tela, com a matriz de cor certa (BT.709 em HD). Um clipe de 1080p que
+  andava a 3,6 fps agora toca a 30 fps sem travar a interface.
+- **Som do jogo nos clipes**: no Windows 10 anterior ao build 20348 não existe o loopback por
+  processo (o do Windows 11) e a gravação saía muda. O gravador agora cai para o loopback do
+  dispositivo de reprodução padrão e devolve as três trilhas na ordem certa — microfone, voz e
+  apps: o Media Foundation lia as trilhas de trás para a frente e o som do jogo aparecia como se
+  fosse o microfone. Um clipe de 2 minutos tem 2 minutos de vídeo e de áudio (121,0 s medidos).
+- **Compartilhar no chat**: "Compartilhar clipe" envia o vídeo pelo mesmo caminho criptografado das
+  imagens. O arquivo enviado é uma cópia sem os metadados locais, o download é feito em streaming
+  (com retomada por `Range`) e o limite é de 64 MiB / 3 minutos por clipe.
+- **Configurações e primeira vez**: a página "Clipes" no grupo App tem os interruptores de
+  gravação, qualidade, taxa, atalho, autoclipping, pasta e espaço em disco. Na primeira gravação
+  aparece um lembrete curto explicando onde o arquivo fica e como ele sai da máquina.
+
+### O que há de novo
+
+- **Tela pós-atualização**: na primeira abertura depois de atualizar, o app mostra as novidades da
+  2.0.0 — hero, quatro cards e as notas da versão — com "Começar" e o X para fechar. A tela
+  aparece uma vez por versão e continua acessível em Configurações > Sobre > "Ver novidades".
+- **Instalação nova não vê a tela**: sem histórico de versão anterior, o app abre direto no login.
+
+### Servidor
+
+- **Vídeos no chat**: o hub aceita clipes como anexo, valida o MP4 antes de guardar (caixas
+  `ftyp`/`moov`/`mdat`, tamanho e contagem de caixas limitados) e serve por `Range`/`206`, então o
+  player do outro lado começa a tocar sem baixar o arquivo inteiro.
+- **Cotas separadas**: clipes têm cota diária e total próprias (`clip_daily_mb`,
+  `max_clip_storage_gb`), independentes das imagens e dos demais anexos.
+
+### Moderação
+
+- **Nick ofensivo não entra**: o hub recusa nomes com xingamentos e palavras pesadas antes de criar
+  a conta, inclusive disfarçados — `@cuzao`, `Cuzão`, `c.u.z.a.o`, `cuuuzao`, `cuz4o`, `cu123`. A
+  checagem dobra acentos, decifra leetspeak, trata pontuação como separador e junta letras
+  repetidas; nomes comuns com as mesmas letras (`Curitiba`, `Marcus`, `Paulo`) continuam passando.
+  O mesmo filtro vale para o nome de exibição do perfil. Contas que já existem não são tocadas: o
+  dono decide (banir ou excluir). Dá para desligar com `block_offensive_names = false` no
+  `config.toml`.
+- **Banir mostra o resultado na hora**: a lista de membros recarregava depois de cargo e silêncio,
+  mas não depois de banir — a pessoa continuava aparecendo como se nada tivesse acontecido. Agora
+  o selo "Banido" (com o motivo no hover) e o botão "Remover banimento" aparecem no mesmo instante.
+- **O motivo do ban chega a quem tentou entrar**: o login recusado com 403 (banido ou conta
+  excluída) caía na mensagem genérica "Seu cargo não permite isso." e escondia o que o servidor
+  tinha dito. Agora a tela de entrada mostra "Você foi banido deste servidor. Motivo: …" e, na
+  conta excluída, "Esta conta foi excluída pelo dono do servidor. Escolha outro nome.".
+- **Excluir conta**: novo item no menu da pessoa (Admin+ e só abaixo de você). Apaga senha, foto,
+  banner, perfil, cargos, selos, chaves do E2EE, sessões, dispositivos e convites, corta a pessoa do
+  servidor e recusa o login seguinte com "Esta conta foi excluída pelo dono do servidor". As
+  mensagens antigas ficam, assinadas como "Conta excluída" (como no Discord), e o nome fica
+  reservado para sempre — ninguém registra de novo. O registro de moderação guarda a ação.
+
+### Segurança
+
+- **Endereço da VPS fora da vista**: nem a interface, nem os logs, nem os metadados dos clipes
+  mostram o IP do servidor — só o domínio público.
+- **Download limitado no cliente**: o cliente corta o download de um clipe acima do limite durante
+  o streaming, sem esperar o arquivo inteiro chegar à memória.
+
 ## [1.9.4] - 2026-12-03
 
 Baixe em https://kumacord.akuma-labs.duckdns.org — o instalador roda por cima da versão antiga

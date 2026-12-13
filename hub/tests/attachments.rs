@@ -56,6 +56,11 @@ impl Env {
         format!("http://{}{path}", self.base)
     }
 
+    /// Upload a clip on the clip route (`/api/attachments/clip`).
+    async fn upload_clip(&self, who: &Who, bytes: &[u8], query: &str) -> reqwest::Response {
+        self.http.post(self.url(&format!("/api/attachments/clip?thumb_len=0&{query}"))).bearer_auth(&who.token).body(bytes.to_vec()).send().await.unwrap()
+    }
+
     async fn who(&self, name: &str) -> Who {
         let req = LoginRequest { username: name.into(), server_password: PASSWORD.into(), protocol_version: PROTOCOL_VERSION, ..Default::default() };
         let r = self.http.post(self.url("/api/login")).json(&req).send().await.unwrap();
@@ -487,4 +492,205 @@ async fn a_full_storage_refuses_new_images_politely() {
     // An identical file takes no new space: still accepted.
     let again = env.upload_raw(&ana, &noise_jpeg(560, 560, 1), None).await;
     assert_eq!(again.status(), StatusCode::OK);
+}
+
+// ---------------------------------------------------------------- clips
+
+/// A real clip: the clip muxer's output (1280x720, 3071 ms, H.264 + one AAC track), metadata box
+/// already stripped.
+fn clip() -> Vec<u8> {
+    include_bytes!("fixtures/clip.mp4").to_vec()
+}
+
+fn clip_with_meta() -> Vec<u8> {
+    include_bytes!("fixtures/clip-with-meta.mp4").to_vec()
+}
+
+async fn upload_clip(env: &Env, who: &Who, bytes: &[u8]) -> Attachment {
+    let r = env.upload_clip(who, bytes, "dur=3071").await;
+    assert_eq!(r.status(), StatusCode::OK, "clip upload: {:?}", r.bytes().await.unwrap());
+    r.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn clips_are_checked_stored_and_served_by_ranges() {
+    let env = setup().await;
+    let (ana, bia) = (env.who("Ana").await, env.who("Bia").await);
+    let bytes = clip();
+    let a = upload_clip(&env, &ana, &bytes).await;
+    assert_eq!((a.mime.as_str(), a.width, a.height, a.duration_ms), ("video/mp4", 1280, 720, 3071));
+    assert_eq!(a.size, bytes.len() as u64);
+    assert!(!a.sealed);
+    // The hub answered what it will take.
+    let lim: AttachmentLimits = env.get(&ana, "/api/attachments/limits").await.json().await.unwrap();
+    assert_eq!((lim.max_video_bytes, lim.max_video_ms), (ATTACHMENT_MAX_VIDEO_BYTES as u64, ATTACHMENT_MAX_VIDEO_MS));
+    assert_eq!(lim.video_daily_bytes, 500 * 1024 * 1024);
+    assert!(lim.video_daily_bytes_left <= lim.video_daily_bytes);
+
+    // Pending files are the uploader's only, and a clip cannot ride the image route.
+    assert_eq!(env.get(&bia, &format!("/api/attachments/{}", a.id)).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.upload_raw(&ana, &bytes, None).await.status(), StatusCode::BAD_REQUEST, "an MP4 is not a picture");
+
+    let geral = env.geral(&ana).await;
+    let m: Message = env.say(&ana, geral, "", &[a.id]).await.json().await.unwrap();
+    assert_eq!(m.content, "[clipe]", "what an old app shows");
+    assert_eq!(m.caption(), "");
+    assert_eq!(m.attachment_counts(), (0, 1));
+    assert_eq!(m.attachments[0].duration_ms, 3071);
+
+    // Whole file: 200 with the range header advertised.
+    let r = env.get(&bia, &format!("/api/attachments/{}", a.id)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["accept-ranges"], "bytes");
+    assert_eq!(r.headers()["content-type"], "video/mp4");
+    assert_eq!(r.headers()["content-length"], bytes.len().to_string());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), bytes.as_slice());
+
+    // A middle slice, a suffix, and the 416 for a start past the end.
+    let len = bytes.len();
+    let r = env.http.get(env.url(&format!("/api/attachments/{}", a.id))).bearer_auth(&bia.token).header("range", "bytes=0-99").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.headers()["content-range"], format!("bytes 0-99/{len}"));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &bytes[..100]);
+    let r = env.http.get(env.url(&format!("/api/attachments/{}", a.id))).bearer_auth(&bia.token).header("range", "bytes=-100").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.headers()["content-range"], format!("bytes {}-{}/{len}", len - 100, len - 1));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &bytes[len - 100..]);
+    let r = env.http.get(env.url(&format!("/api/attachments/{}", a.id))).bearer_auth(&bia.token).header("range", format!("bytes={len}-")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r.headers()["content-range"], format!("bytes */{len}"));
+
+    // Caching: a full request with the ETag is a 304 (a range is answered as a range).
+    let etag = env.get(&bia, &format!("/api/attachments/{}", a.id)).await.headers()["etag"].to_str().unwrap().to_string();
+    let r = env.http.get(env.url(&format!("/api/attachments/{}", a.id))).bearer_auth(&bia.token).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+
+    // History carries the length; the retry of the upload is a new row over the same file.
+    let hist: Vec<Message> = env.get(&bia, &format!("/api/channels/{geral}/messages")).await.json().await.unwrap();
+    assert_eq!(hist[0].attachments[0].duration_ms, 3071);
+    let again = upload_clip(&env, &ana, &bytes).await;
+    assert_eq!(again.hash, a.hash, "content addressed");
+    assert_ne!(again.id, a.id);
+    // One clip file on disk (± the thumb) for both rows.
+    let files = env.stored_files();
+    assert_eq!(files.iter().filter(|p| p.extension().is_some_and(|e| e == "mp4")).count(), 1, "{files:?}");
+}
+
+#[tokio::test]
+async fn a_clip_that_cannot_be_seeked_or_played_is_refused() {
+    let env = setup().await;
+    let ana = env.who("Ana").await;
+    let bytes = clip();
+
+    // The un-stripped export: the hub does not want the clip's title in a shared file.
+    let (status, msg) = error_of(env.upload_clip(&ana, &clip_with_meta(), "dur=3071").await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("metadata"), "{msg}");
+    // Truncated.
+    let (status, _) = error_of(env.upload_clip(&ana, &bytes[..bytes.len() - 200], "dur=3071").await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A picture is not a clip, and the declared length must match the file.
+    let (status, _) = error_of(env.upload_clip(&ana, &photo(300, 200, 1), "dur=1000").await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = error_of(env.upload_clip(&ana, &bytes, "dur=1000").await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Too long: the `mvhd` says more than three minutes.
+    let mut long = bytes.clone();
+    let at = long.windows(4).position(|w| w == b"mvhd").unwrap();
+    long[at + 20..at + 24].copy_from_slice(&999_000u32.to_be_bytes());
+    let (status, msg) = error_of(env.upload_clip(&ana, &long, "dur=0").await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(msg.contains("too long"), "{msg}");
+    // A plain clip needs no declared length: the hub reads it from the headers (a sealed one
+    // does, see the sealed test).
+    let a = env.upload_clip(&ana, &bytes, "").await;
+    assert_eq!(a.status(), StatusCode::OK);
+    let a: Attachment = a.json().await.unwrap();
+    assert_eq!(a.duration_ms, 3071);
+}
+
+#[tokio::test]
+async fn sealed_clips_keep_their_length_and_are_served_by_ranges() {
+    let env = setup().await;
+    let (ana, bia) = (env.who("Ana").await, env.who("Bia").await);
+    let main: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(17) % 253) as u8).collect();
+    let q = "sealed=true&nonce=AAAAAAAAAAAAAAAA&key_id=42&w=1280&h=720&dur=45000";
+    let r = env.upload_clip(&ana, &main, q).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let a: Attachment = r.json().await.unwrap();
+    assert_eq!((a.sealed, a.mime.as_str(), a.duration_ms, a.key_id), (true, "application/octet-stream", 45_000, 42));
+    // A sealed image on the clip route (no `dur`) is not a clip.
+    assert_eq!(env.upload_clip(&ana, &main, "sealed=true&nonce=AAAAAAAAAAAAAAAA&key_id=42&w=1280&h=720").await.status(), StatusCode::BAD_REQUEST);
+    // Too long.
+    assert_eq!(env.upload_clip(&ana, &main, "sealed=true&nonce=AAAAAAAAAAAAAAAA&key_id=42&w=1280&h=720&dur=999999").await.status(), StatusCode::BAD_REQUEST);
+
+    let geral = env.geral(&ana).await;
+    let m: Message = env.say(&ana, geral, "spoiler", &[a.id]).await.json().await.unwrap();
+    assert_eq!((m.content.as_str(), m.attachment_counts()), ("spoiler\n[clipe]", (0, 1)));
+    // The receiver gets the ciphertext by ranges; the hub never opens it.
+    let r = env.http.get(env.url(&format!("/api/attachments/{}", a.id))).bearer_auth(&bia.token).header("range", "bytes=10-19").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &main[10..20]);
+}
+
+#[tokio::test]
+async fn a_message_can_carry_a_picture_and_a_clip_and_old_apps_see_both_markers() {
+    let env = setup().await;
+    let ana = env.who("Ana").await;
+    let geral = env.geral(&ana).await;
+    let pic = env.upload(&ana, &photo(640, 480, 1)).await;
+    let cl = upload_clip(&env, &ana, &clip()).await;
+    let m: Message = env.say(&ana, geral, "os dois", &[pic.id, cl.id]).await.json().await.unwrap();
+    assert_eq!(m.content, "os dois\n[imagem]\n[clipe]");
+    assert_eq!(m.caption(), "os dois");
+    assert_eq!(m.attachment_counts(), (1, 1));
+    // A reply quotes the caption without either marker, and counts both.
+    let r = env.post(&ana, &format!("/api/channels/{geral}/messages"), json!({"content": "responde", "reply_to": m.id})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let reply: Message = r.json().await.unwrap();
+    let q = reply.reply.expect("quote");
+    assert_eq!((q.excerpt.as_str(), q.images, q.clips), ("os dois", 1, 1));
+}
+
+#[tokio::test]
+async fn clips_have_their_own_allowance_and_dm_privacy() {
+    // The image allowance is spent; clips still pass (separate quotas).
+    let env = setup_with("attachment_daily_mb = 0").await;
+    let (ana, bia, caio) = (env.who("Ana").await, env.who("Bia").await, env.who("Caio").await);
+    assert_eq!(error_of(env.upload_raw(&ana, &photo(64, 64, 1), None).await).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let cl = upload_clip(&env, &ana, &clip()).await;
+    assert_eq!(cl.duration_ms, 3071);
+
+    let dm: DmConversation = env.post(&ana, &format!("/api/dms/{}", bia.user.id), json!({})).await.json().await.unwrap();
+    let r = env.post(&ana, &format!("/api/dms/{}/messages", dm.id), json!({"content": "olha", "attachments": [cl.id]})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let line: DmMessage = r.json().await.unwrap();
+    assert_eq!((line.content.as_str(), line.caption(), line.attachment_counts()), ("olha\n[clipe]", "olha", (0, 1)));
+    for (who, ok) in [(&ana, true), (&bia, true), (&caio, false)] {
+        let status = env.get(who, &format!("/api/attachments/{}", cl.id)).await.status();
+        assert_eq!(status, if ok { StatusCode::OK } else { StatusCode::NOT_FOUND }, "{}", who.user.username);
+    }
+
+    // And the clip allowance itself: a hub with no clip room refuses clips, not pictures.
+    let env2 = setup_with("clip_daily_mb = 0").await;
+    let zeca = env2.who("Zeca").await;
+    let (status, msg) = error_of(env2.upload_clip(&zeca, &clip(), "dur=3071").await).await;
+    assert_eq!((status, msg.as_str()), (StatusCode::TOO_MANY_REQUESTS, ERR_CLIP_DAILY));
+    let lim: AttachmentLimits = env2.get(&zeca, "/api/attachments/limits").await.json().await.unwrap();
+    assert_eq!(lim.video_daily_bytes_left, 0);
+    assert!(lim.daily_bytes_left > 0, "images are untouched");
+    assert_eq!(env2.upload_raw(&zeca, &photo(300, 200, 3), None).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_full_clip_storage_refuses_clips_and_keeps_images() {
+    // No clip room at all; the image store is untouched.
+    let env = setup_with("max_clip_storage_gb = 0").await;
+    let ana = env.who("Ana").await;
+    let lim: AttachmentLimits = env.get(&ana, "/api/attachments/limits").await.json().await.unwrap();
+    assert!(lim.video_storage_full);
+    assert!(!lim.storage_full, "the image store is untouched");
+    let (status, msg) = error_of(env.upload_clip(&ana, &clip(), "dur=3071").await).await;
+    assert_eq!((status, msg.as_str()), (StatusCode::INSUFFICIENT_STORAGE, ERR_CLIP_STORAGE_FULL));
+    assert_eq!(env.upload_raw(&ana, &photo(300, 200, 4), None).await.status(), StatusCode::OK);
 }

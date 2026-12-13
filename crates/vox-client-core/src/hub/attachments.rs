@@ -6,12 +6,16 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use vox_proto::{Attachment, AttachmentId, AttachmentLimits, ChannelId, Message as ChatMessage, SendMessageRequest, ATTACHMENT_MAX_ANIMATED_BYTES};
+use vox_proto::{
+    Attachment, AttachmentId, AttachmentLimits, ChannelId, Message as ChatMessage, SendMessageRequest, ATTACHMENT_MAX_ANIMATED_BYTES, ATTACHMENT_MAX_VIDEO_BYTES,
+};
 
 use super::*;
 
 /// The biggest file the hub stores (an animation), with slack; anything bigger is not loaded.
 pub const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = ATTACHMENT_MAX_ANIMATED_BYTES + 64 * 1024;
+/// The biggest clip a download may carry, with slack for the AEAD tag.
+pub const MAX_CLIP_DOWNLOAD_BYTES: usize = ATTACHMENT_MAX_VIDEO_BYTES + 64 * 1024;
 
 /// How the hub answered `GET /api/attachments/limits`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +40,8 @@ pub struct SealedUpload {
     pub thumb_w: u32,
     pub thumb_h: u32,
     pub animated: bool,
+    /// Length of a sealed clip in milliseconds; `0` for an image.
+    pub dur: u64,
 }
 
 async fn checked(what: &str, resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -71,13 +77,23 @@ impl HubClient {
     /// `POST /api/attachments?thumb_len=` (+ the sealed metadata): a compressed picture and its
     /// thumbnail. The answer is a pending attachment: put it on a message within the hour.
     pub async fn upload_attachment(&self, image: &[u8], thumb: Option<&[u8]>, sealed: Option<&SealedUpload>) -> Result<Attachment> {
+        self.upload_file("api/attachments", image, thumb, sealed).await
+    }
+
+    /// `POST /api/attachments/clip?thumb_len=&dur=` (+ the sealed metadata): an MP4 already
+    /// stripped of its metadata box, with the frame's thumbnail. Same pending-attachment rule.
+    pub async fn upload_clip(&self, video: &[u8], thumb: Option<&[u8]>, sealed: Option<&SealedUpload>) -> Result<Attachment> {
+        self.upload_file("api/attachments/clip", video, thumb, sealed).await
+    }
+
+    async fn upload_file(&self, route: &str, bytes: &[u8], thumb: Option<&[u8]>, sealed: Option<&SealedUpload>) -> Result<Attachment> {
         let n = thumb.map_or(0, <[u8]>::len);
-        let mut body = Vec::with_capacity(image.len() + n);
-        body.extend_from_slice(image);
+        let mut body = Vec::with_capacity(bytes.len() + n);
+        body.extend_from_slice(bytes);
         if let Some(t) = thumb {
             body.extend_from_slice(t);
         }
-        let mut url = self.url("api/attachments")?;
+        let mut url = self.url(route)?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("thumb_len", &n.to_string());
@@ -89,13 +105,16 @@ impl HubClient {
                 q.append_pair("h", &s.height.to_string());
                 q.append_pair("thumb_w", &s.thumb_w.to_string());
                 q.append_pair("thumb_h", &s.thumb_h.to_string());
+                if s.dur > 0 {
+                    q.append_pair("dur", &s.dur.to_string());
+                }
                 if s.animated {
                     q.append_pair("animated", "true");
                 }
             }
         }
-        let resp = self.auth(self.http.post(url))?.timeout(Duration::from_secs(180)).body(body).send().await.context("image upload request")?;
-        checked("image upload", resp).await?.json::<Attachment>().await.context("image upload: invalid response body")
+        let resp = self.auth(self.http.post(url))?.timeout(Duration::from_secs(180)).body(body).send().await.context("attachment upload request")?;
+        checked("attachment upload", resp).await?.json::<Attachment>().await.context("attachment upload: invalid response body")
     }
 
     /// `POST /api/channels/{id}/messages`: a channel message with images (or plain text).
@@ -122,5 +141,16 @@ impl HubClient {
         let bytes = resp.bytes().await.context("image download body")?;
         anyhow::ensure!(bytes.len() <= MAX_ATTACHMENT_DOWNLOAD_BYTES, "image download: larger than any stored image can be");
         Ok(bytes.to_vec())
+    }
+
+    /// `GET /api/attachments/{id}` as a stream: a clip weighs up to 64 MiB, so the caller writes
+    /// it as it arrives and shows progress instead of waiting for one big body.
+    pub async fn attachment_stream(&self, id: AttachmentId) -> Result<reqwest::Response> {
+        let resp = self.auth(self.http.get(self.url(&format!("api/attachments/{id}"))?))?.timeout(Duration::from_secs(300)).send().await.context("clip download request")?;
+        let resp = checked("clip download", resp).await?;
+        if resp.content_length().is_some_and(|n| n > MAX_CLIP_DOWNLOAD_BYTES as u64) {
+            anyhow::bail!("clip download: larger than any stored clip can be");
+        }
+        Ok(resp)
     }
 }

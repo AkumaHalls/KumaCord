@@ -402,7 +402,7 @@ fn the_hub_accepts_what_the_app_makes() {
         if let Some(t) = &c.thumb {
             body.extend(t);
         }
-        let up = voxhub_server::attachments::check_upload(&body, thumb_len).unwrap_or_else(|e| panic!("case {i}: {e:?}"));
+        let up = voxhub_server::attachments::check_upload(&body, thumb_len, &voxhub_server::attachments::UploadQuery::default()).unwrap_or_else(|e| panic!("case {i}: {e:?}"));
         assert_eq!((up.main.width, up.main.height, up.main.animated), (c.width, c.height, c.animated), "case {i}");
         assert_eq!(up.main.kind.mime(), c.mime(), "case {i}");
         assert!(up.main.bytes.len() <= c.bytes.len() && up.main.bytes.len() + 64 >= c.bytes.len(), "case {i}: not re-encoded");

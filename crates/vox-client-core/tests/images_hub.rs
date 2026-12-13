@@ -90,6 +90,7 @@ async fn the_app_sends_and_fetches_images() {
         thumb_w: c2.thumb_w,
         thumb_h: c2.thumb_h,
         animated: c2.animated,
+        dur: 0,
     };
     let a3 = ana.upload_attachment(&sealed_main, sealed_thumb.as_deref(), Some(&meta)).await.unwrap();
     assert!(a3.sealed);

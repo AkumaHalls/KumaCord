@@ -15,21 +15,22 @@ use std::time::Duration;
 use windows::core::{implement, Interface, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{E_NOINTERFACE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
-use windows::Win32::System::Com::BLOB;
+use windows::Win32::System::Com::{BLOB, CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
     OpenProcess, SetWaitableTimer, WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -214,6 +215,22 @@ struct Stream {
 
 impl Stream {
     fn open(target: AudioTarget, pid: u32) -> Result<Self> {
+        // Process loopback (WASAPI 20348+) isolates the game's tree. Windows 10 2004 and older
+        // (build 19041 is common) reject it with ERROR_FILE_NOT_FOUND, so fall back to the
+        // classic default-output loopback: it captures every app, but it is the only way to get
+        // the game's sound there. The caller keeps the process tree target for the log.
+        match Self::open_process_loopback(target, pid) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                tracing::info!(error = %e, "audio: process loopback unavailable, using the default output device");
+                Self::open_device_loopback(target).map_err(|d| {
+                    CaptureError::Os(format!("process loopback: {e}; device loopback: {d}"))
+                })
+            }
+        }
+    }
+
+    fn open_process_loopback(target: AudioTarget, pid: u32) -> Result<Self> {
         let mode = match target {
             AudioTarget::ProcessTree { .. } => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             AudioTarget::SystemExcludingProcessTree { .. } => {
@@ -289,6 +306,45 @@ impl Stream {
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &wfx, None) }
             .map_err(|e| os("IAudioClient::Initialize(48k/2ch/f32)", e))?;
+        Self::start_client(client, target, pid, false)
+    }
+
+    /// Classic WASAPI loopback: the default output device, all apps mixed. Used where process
+    /// loopback does not exist (Windows 10 before build 20348).
+    fn open_device_loopback(target: AudioTarget) -> Result<Self> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| os("CoCreateInstance(MMDeviceEnumerator)", e))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| os("GetDefaultAudioEndpoint(eRender, eConsole)", e))?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| os("IMMDevice::Activate(IAudioClient)", e))?;
+
+            let block_align = AUDIO_CHANNELS * 4; // f32
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                nChannels: AUDIO_CHANNELS,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * block_align as u32,
+                nBlockAlign: block_align,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &wfx, None)
+                .map_err(|e| os("IAudioClient::Initialize(device loopback, 48k/2ch/f32)", e))?;
+            Self::start_client(client, target, std::process::id(), true)
+        }
+    }
+
+    fn start_client(client: IAudioClient, target: AudioTarget, pid: u32, whole_device: bool) -> Result<Self> {
         let event = Event::new(false)?;
         unsafe { client.SetEventHandle(event.raw()) }
             .map_err(|e| os("IAudioClient::SetEventHandle", e))?;
@@ -311,7 +367,12 @@ impl Stream {
             .map_err(|e| os("SetWaitableTimer", e))?;
 
         unsafe { client.Start() }.map_err(|e| os("IAudioClient::Start", e))?;
-        tracing::info!(target = ?target, exe = %exe_name_of(pid), "audio capture started (process loopback, 48kHz f32->s16 stereo)");
+        tracing::info!(
+            target = ?target,
+            exe = %exe_name_of(pid),
+            whole_device,
+            "audio capture started (loopback, 48kHz f32->s16 stereo)"
+        );
         let now = monotonic_now_us();
         Ok(Self {
             target,

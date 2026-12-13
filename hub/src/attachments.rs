@@ -1,22 +1,28 @@
-//! Chat images ("Imagens no chat"): upload, checks, quotas, storage and serving. The wire
-//! contract is in `vox_proto::attachment`; the checks of a file are in [`validate`].
+//! Chat images ("Imagens no chat") and clips ("Clipes"): upload, checks, quotas, storage and
+//! serving. The wire contract is in `vox_proto::attachment`; the checks of an image are in
+//! [`validate`], the checks of a clip in [`crate::video`].
 //!
 //! **Storage.** Files live on disk under `<data-dir>/attachments/<aa>/<sha256>.<ext>`, content
 //! addressed: the same file uploaded twice (or a GIF everybody reposts) is stored once. SQLite
 //! keeps the metadata (additive tables, `CREATE TABLE IF NOT EXISTS`, so v0.6.0 and older hubs
 //! still run on a migrated file and never read them):
-//! - `attachment_blobs`: one row per stored file (hash, size, type).
-//! - `attachments`: one row per image on a message (or pending, before its message is sent):
-//!   uploader, the file, its thumbnail's file, sizes, and the channel message *or* DM line it
-//!   belongs to. A file is deleted when no row points at it any more ([`collect_garbage`]).
-//! - `attachment_uploads`: bytes each person uploaded per UTC day (the daily allowance).
+//! - `attachment_blobs`: one row per stored file (hash, size, type, `kind` = image | clip).
+//! - `attachments`: one row per image or clip on a message (or pending, before its message is
+//!   sent): uploader, the file, its thumbnail's file, sizes, `duration_ms` (0 for an image), and
+//!   the channel message *or* DM line it belongs to. A file is deleted when no row points at it
+//!   any more ([`collect_garbage`]).
+//! - `attachment_uploads` / `clip_uploads`: bytes each person uploaded per UTC day, per kind.
+//!
+//! Images and clips have separate storage and daily allowances ([`Policy`]), so a busy clip
+//! library never eats the room for chat pictures (and the other way round). Both are stored and
+//! swept the same way; image files are never re-encoded, clips are only checked at the headers.
 //!
 //! Every write and every garbage collection runs under the database's mutex (the files too), so a
 //! file can never be deleted while an upload is deduplicating onto it.
 //!
-//! **Privacy.** A DM's images are served only to the conversation's two people (same `404` for
-//! everybody else as for an unknown id); a pending image only to its uploader; a private channel's
-//! images only to the people who may see the channel (v0.9, `access.rs`). Files are only ever
+//! **Privacy.** A DM's files are served only to the conversation's two people (same `404` for
+//! everybody else as for an unknown id); a pending file only to its uploader; a private channel's
+//! files only to the people who may see the channel (v0.9, `access.rs`). Files are only ever
 //! served by attachment id, never by hash.
 
 mod validate;
@@ -25,7 +31,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -34,6 +40,8 @@ use axum::Json;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tokio::sync::watch;
 use vox_proto::*;
 
@@ -59,12 +67,15 @@ const SHORT_HASH: usize = 16;
 
 // ---------------------------------------------------------------- state
 
-/// Per-hub settings and limits of chat images.
+/// Per-hub settings and limits of chat images and clips.
 pub struct AttachmentState {
     /// `<data-dir>/attachments`
     pub dir: PathBuf,
     pub storage_cap: u64,
     pub daily_bytes: u64,
+    /// Clips have their own room and daily allowance.
+    pub clip_storage_cap: u64,
+    pub clip_daily_bytes: u64,
     pub retention_days: u32,
     /// Upload rate limit and decode slots (the same machinery as profile pictures).
     uploads: crate::avatar::AvatarState,
@@ -76,13 +87,21 @@ impl AttachmentState {
             dir: data_dir.join("attachments"),
             storage_cap: cfg.attachment_storage_cap(),
             daily_bytes: cfg.attachment_daily_bytes(),
+            clip_storage_cap: cfg.clip_storage_cap(),
+            clip_daily_bytes: cfg.clip_daily_bytes(),
             retention_days: cfg.attachment_retention_days,
             uploads: crate::avatar::AvatarState::new(UPLOAD_RATE_LIMIT, UPLOAD_RATE_WINDOW),
         }
     }
 
     fn policy(&self) -> Policy {
-        Policy { storage_cap: self.storage_cap, daily_bytes: self.daily_bytes, may_evict: self.retention_days > 0 }
+        Policy {
+            storage_cap: self.storage_cap,
+            daily_bytes: self.daily_bytes,
+            clip_storage_cap: self.clip_storage_cap,
+            clip_daily_bytes: self.clip_daily_bytes,
+            may_evict: self.retention_days > 0,
+        }
     }
 }
 
@@ -91,9 +110,18 @@ impl AttachmentState {
 pub struct Policy {
     pub storage_cap: u64,
     pub daily_bytes: u64,
-    /// `attachment_retention_days` is set: a full storage evicts the oldest images (older than a
+    pub clip_storage_cap: u64,
+    pub clip_daily_bytes: u64,
+    /// `attachment_retention_days` is set: a full storage evicts the oldest files (older than a
     /// day) instead of refusing.
     pub may_evict: bool,
+}
+
+impl Policy {
+    /// (storage cap, daily allowance) of a clip or an image.
+    fn quota(&self, clip: bool) -> (u64, u64) {
+        if clip { (self.clip_storage_cap, self.clip_daily_bytes) } else { (self.storage_cap, self.daily_bytes) }
+    }
 }
 
 // ---------------------------------------------------------------- database
@@ -104,6 +132,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             hash TEXT PRIMARY KEY,
             size INTEGER NOT NULL,
             mime TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'image',
             created_at_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS attachments (
@@ -124,7 +153,8 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             message_id INTEGER,
             dm_message_id INTEGER,
             position INTEGER NOT NULL DEFAULT 0,
-            created_at_ms INTEGER NOT NULL
+            created_at_ms INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
         CREATE INDEX IF NOT EXISTS attachments_dm_message ON attachments(dm_message_id);
@@ -132,6 +162,12 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS attachments_thumb ON attachments(thumb_hash);
         CREATE INDEX IF NOT EXISTS attachments_pending ON attachments(uploader_id) WHERE message_id IS NULL AND dm_message_id IS NULL;
         CREATE TABLE IF NOT EXISTS attachment_uploads (
+            user_id INTEGER NOT NULL,
+            day INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            PRIMARY KEY (user_id, day)
+        );
+        CREATE TABLE IF NOT EXISTS clip_uploads (
             user_id INTEGER NOT NULL,
             day INTEGER NOT NULL,
             bytes INTEGER NOT NULL,
@@ -144,6 +180,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute("ALTER TABLE attachments ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE attachments ADD COLUMN nonce TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE attachments ADD COLUMN key_id INTEGER NOT NULL DEFAULT 0", []);
+    // v2: clips (and the blob class the separate allowances are computed on).
+    let _ = conn.execute("ALTER TABLE attachments ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE attachment_blobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'image'", []);
     Ok(())
 }
 
@@ -197,6 +236,8 @@ pub struct Row {
     pub message_id: Option<MessageId>,
     pub dm_message_id: Option<DmMessageId>,
     pub created_at_ms: i64,
+    /// Clip length in milliseconds; 0 for an image.
+    pub duration_ms: u64,
 }
 
 /// The metadata of a sealed file: the salt its key is derived from and the hub key generation.
@@ -206,7 +247,7 @@ pub struct Seal {
     pub key_id: u64,
 }
 
-const COLS: &str = "id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, message_id, dm_message_id, created_at_ms";
+const COLS: &str = "id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, message_id, dm_message_id, created_at_ms, duration_ms";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let n = |i: usize| -> rusqlite::Result<u32> { Ok(r.get::<_, i64>(i)?.clamp(0, i64::from(u32::MAX)) as u32) };
@@ -227,6 +268,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         message_id: r.get(14)?,
         dm_message_id: r.get(15)?,
         created_at_ms: r.get(16)?,
+        duration_ms: r.get::<_, i64>(17)?.max(0) as u64,
     })
 }
 
@@ -245,7 +287,13 @@ impl Row {
             sealed: self.seal.is_some(),
             nonce: self.seal.as_ref().map(|s| s.nonce.clone()).unwrap_or_default(),
             key_id: self.seal.as_ref().map_or(0, |s| s.key_id),
+            duration_ms: self.duration_ms,
         }
+    }
+
+    /// A clip (video), sealed or not.
+    pub fn is_clip(&self) -> bool {
+        self.duration_ms > 0
     }
 
     pub fn pending(&self) -> bool {
@@ -342,6 +390,19 @@ pub fn check_pending(conn: &Connection, me: UserId, ids: &[AttachmentId]) -> rus
     Ok(Ok(()))
 }
 
+/// How many of these attachments are images and how many are clips, for the `[imagem]` /
+/// `[clipe]` markers an older app shows. Ids that are not there count as images.
+pub fn count_kinds(conn: &Connection, ids: &[AttachmentId]) -> rusqlite::Result<(usize, usize)> {
+    let mut clips = 0usize;
+    for id in ids {
+        let d: Option<i64> = conn.query_row("SELECT duration_ms FROM attachments WHERE id = ?", [id], |r| r.get(0)).optional()?;
+        if d.unwrap_or(0) > 0 {
+            clips += 1;
+        }
+    }
+    Ok((ids.len() - clips, clips))
+}
+
 /// Put checked pending attachments on a message, in the order given; returns them.
 pub fn link(conn: &Connection, ids: &[AttachmentId], owner: Owner) -> rusqlite::Result<Vec<Attachment>> {
     let mut out = Vec::with_capacity(ids.len());
@@ -402,13 +463,22 @@ pub fn usage(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(conn.query_row("SELECT COALESCE(SUM(size), 0) FROM attachment_blobs", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
 }
 
+/// Bytes of the stored clips (`clip`) or images, which have separate allowances.
+pub fn usage_kind(conn: &Connection, clip: bool) -> rusqlite::Result<u64> {
+    let kind = if clip { "clip" } else { "image" };
+    Ok(conn.query_row("SELECT COALESCE(SUM(size), 0) FROM attachment_blobs WHERE kind = ?", [kind], |r| r.get::<_, i64>(0))?.max(0) as u64)
+}
+
 fn day_of(ms: i64) -> i64 {
     ms.div_euclid(DAY_MS)
 }
 
-/// Bytes `user` uploaded on the UTC day of `now_ms`.
-pub fn uploaded_today(conn: &Connection, user: UserId, now_ms: i64) -> rusqlite::Result<u64> {
-    let n: Option<i64> = conn.query_row("SELECT bytes FROM attachment_uploads WHERE user_id = ? AND day = ?", params![user, day_of(now_ms)], |r| r.get(0)).optional()?;
+/// Bytes `user` uploaded on the UTC day of `now_ms`, per kind.
+pub fn uploaded_today(conn: &Connection, user: UserId, now_ms: i64, clip: bool) -> rusqlite::Result<u64> {
+    let table = if clip { "clip_uploads" } else { "attachment_uploads" };
+    let n: Option<i64> = conn
+        .query_row(&format!("SELECT bytes FROM {table} WHERE user_id = ? AND day = ?"), params![user, day_of(now_ms)], |r| r.get(0))
+        .optional()?;
     Ok(n.unwrap_or(0).max(0) as u64)
 }
 
@@ -417,21 +487,27 @@ pub fn uploaded_today(conn: &Connection, user: UserId, now_ms: i64) -> rusqlite:
 pub struct Upload {
     pub main: validate::Clean,
     pub thumb: Option<validate::Clean>,
-    /// `Some` for a sealed image (v1.9.1): the bytes stay opaque.
+    /// `Some` for a sealed file (v1.9.1): the bytes stay opaque.
     pub seal: Option<Seal>,
+    /// Clip length in milliseconds; 0 for an image.
+    pub duration_ms: u64,
 }
 
 impl Upload {
     fn bytes(&self) -> u64 {
         (self.main.bytes.len() + self.thumb.as_ref().map_or(0, |t| t.bytes.len())) as u64
     }
+
+    fn is_clip(&self) -> bool {
+        self.duration_ms > 0
+    }
 }
 
 /// Why a checked upload could not be stored.
 #[derive(Debug)]
 pub enum StoreError {
-    Daily,
-    Full,
+    Daily { clip: bool },
+    Full { clip: bool },
     TooManyPending,
     Db(rusqlite::Error),
     Io(std::io::Error),
@@ -448,7 +524,7 @@ fn sha256(b: &[u8]) -> String {
 }
 
 /// Write a file (unless it is already stored) and its blob row. Returns whether it was new.
-fn put_blob(conn: &Connection, dir: &Path, bytes: &[u8], mime: &str, now: i64) -> Result<(String, bool), StoreError> {
+fn put_blob(conn: &Connection, dir: &Path, bytes: &[u8], mime: &str, clip: bool, now: i64) -> Result<(String, bool), StoreError> {
     let hash = sha256(bytes);
     let exists = conn.query_row("SELECT 1 FROM attachment_blobs WHERE hash = ?", [&hash], |_| Ok(())).optional()?.is_some();
     if exists {
@@ -464,34 +540,44 @@ fn put_blob(conn: &Connection, dir: &Path, bytes: &[u8], mime: &str, now: i64) -
         let _ = std::fs::remove_file(&tmp);
         StoreError::Io(e)
     })?;
-    conn.execute("INSERT INTO attachment_blobs (hash, size, mime, created_at_ms) VALUES (?, ?, ?, ?)", params![hash, bytes.len() as i64, mime, now])?;
+    conn.execute(
+        "INSERT INTO attachment_blobs (hash, size, mime, kind, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+        params![hash, bytes.len() as i64, mime, if clip { "clip" } else { "image" }, now],
+    )?;
     Ok((hash, true))
 }
 
-/// Make room for `needed` more bytes by deleting the oldest images older than a day. Returns
-/// whether there is room now.
-fn evict_for(conn: &Connection, dir: &Path, needed: u64, cap: u64, now: i64) -> rusqlite::Result<bool> {
+/// Make room for `needed` more bytes by deleting the oldest files of the same kind older than a
+/// day. Returns whether there is room now.
+fn evict_for(conn: &Connection, dir: &Path, needed: u64, cap: u64, clip: bool, now: i64) -> rusqlite::Result<bool> {
     loop {
-        if usage(conn)?.saturating_add(needed) <= cap {
+        if usage_kind(conn, clip)?.saturating_add(needed) <= cap {
             return Ok(true);
         }
         let oldest: Option<i64> = conn
-            .query_row("SELECT id FROM attachments WHERE created_at_ms < ? ORDER BY created_at_ms, id LIMIT 1", [now - EVICT_MIN_AGE_MS], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM attachments WHERE created_at_ms < ? AND (duration_ms > 0) = ? ORDER BY created_at_ms, id LIMIT 1",
+                params![now - EVICT_MIN_AGE_MS, clip as i64],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(id) = oldest else { return Ok(false) };
         conn.execute("DELETE FROM attachments WHERE id = ?", [id])?;
         let freed = collect_garbage(conn, dir)?;
-        tracing::info!(attachment = id, files_freed = freed, "image storage full: deleted the oldest image");
+        tracing::info!(attachment = id, files_freed = freed, clip, "file storage full: deleted the oldest file");
     }
 }
 
 /// Store a checked upload of `user` as a pending attachment, enforcing the daily allowance, the
-/// pending limit and the storage cap (all under the database lock, with the files).
+/// pending limit and the storage cap (all under the database lock, with the files). Images and
+/// clips have separate allowances.
 pub fn store_upload(conn: &mut Connection, dir: &Path, user: UserId, up: &Upload, policy: Policy, now: i64) -> Result<Row, StoreError> {
+    let clip = up.is_clip();
+    let (cap, daily) = policy.quota(clip);
     let tx = conn.transaction()?;
     let bytes = up.bytes();
-    if uploaded_today(&tx, user, now)?.saturating_add(bytes) > policy.daily_bytes {
-        return Err(StoreError::Daily);
+    if uploaded_today(&tx, user, now, clip)?.saturating_add(bytes) > daily {
+        return Err(StoreError::Daily { clip });
     }
     let pending: i64 = tx.query_row("SELECT COUNT(*) FROM attachments WHERE uploader_id = ? AND message_id IS NULL AND dm_message_id IS NULL", [user], |r| r.get(0))?;
     if pending as usize >= ATTACHMENT_MAX_PENDING {
@@ -509,18 +595,18 @@ pub fn store_upload(conn: &mut Connection, dir: &Path, user: UserId, up: &Upload
         .collect::<rusqlite::Result<Vec<u64>>>()?
         .into_iter()
         .sum();
-    if new_bytes > 0 && usage(&tx)?.saturating_add(new_bytes) > policy.storage_cap && !(policy.may_evict && evict_for(&tx, dir, new_bytes, policy.storage_cap, now)?) {
-        return Err(StoreError::Full);
+    if new_bytes > 0 && usage_kind(&tx, clip)?.saturating_add(new_bytes) > cap && !(policy.may_evict && evict_for(&tx, dir, new_bytes, cap, clip, now)?) {
+        return Err(StoreError::Full { clip });
     }
     let mut written = Vec::new();
     let result = (|| -> Result<Row, StoreError> {
-        let (main_hash, new) = put_blob(&tx, dir, &up.main.bytes, up.main.kind.mime(), now)?;
+        let (main_hash, new) = put_blob(&tx, dir, &up.main.bytes, up.main.kind.mime(), clip, now)?;
         if new {
             written.push((main_hash.clone(), up.main.kind.mime()));
         }
         let (thumb_hash, tw, th) = match &up.thumb {
             Some(t) => {
-                let (h, new) = put_blob(&tx, dir, &t.bytes, t.kind.mime(), now)?;
+                let (h, new) = put_blob(&tx, dir, &t.bytes, t.kind.mime(), clip, now)?;
                 if new {
                     written.push((h.clone(), t.kind.mime()));
                 }
@@ -528,11 +614,11 @@ pub fn store_upload(conn: &mut Connection, dir: &Path, user: UserId, up: &Upload
             }
             None => (None, up.main.width, up.main.height),
         };
-        // A fresh id: a deleted image's id never comes back (the apps cache thumbnails).
+        // A fresh id: a deleted file's id never comes back (the apps cache thumbnails).
         let id = crate::ids::insert_with(&tx, crate::ids::Seq::Attachments, |id| {
             tx.execute(
-                "INSERT INTO attachments (id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO attachments (id, uploader_id, blob_hash, thumb_hash, mime, size, width, height, thumb_w, thumb_h, animated, sealed, nonce, key_id, created_at_ms, duration_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     id,
                     user,
@@ -548,18 +634,20 @@ pub fn store_upload(conn: &mut Connection, dir: &Path, user: UserId, up: &Upload
                     up.seal.is_some() as i64,
                     up.seal.as_ref().map_or("", |s| s.nonce.as_str()),
                     up.seal.as_ref().map_or(0, |s| s.key_id) as i64,
-                    now
+                    now,
+                    up.duration_ms as i64
                 ],
             )?;
             Ok(id)
         })?;
+        let table = if clip { "clip_uploads" } else { "attachment_uploads" };
         tx.execute(
-            "INSERT INTO attachment_uploads (user_id, day, bytes) VALUES (?1, ?2, ?3)
-             ON CONFLICT (user_id, day) DO UPDATE SET bytes = bytes + ?3",
+            &format!("INSERT INTO {table} (user_id, day, bytes) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, day) DO UPDATE SET bytes = bytes + ?3"),
             params![user, day_of(now), bytes as i64],
         )?;
         // Old days of the allowance are of no use.
         tx.execute("DELETE FROM attachment_uploads WHERE day < ?", [day_of(now) - 2])?;
+        tx.execute("DELETE FROM clip_uploads WHERE day < ?", [day_of(now) - 2])?;
         Ok(get(&tx, AttachmentId(id))?.expect("just inserted"))
     })();
     match result {
@@ -634,16 +722,32 @@ fn refusal(r: Refusal) -> ApiErr {
         Refusal::TooBig { animated: false } => ApiErr::new(StatusCode::PAYLOAD_TOO_LARGE, format!("image too large (at most {} MB)", mb(ATTACHMENT_MAX_BYTES))),
         Refusal::TooBig { animated: true } => ApiErr::new(StatusCode::PAYLOAD_TOO_LARGE, format!("animation too large (at most {} MB)", mb(ATTACHMENT_MAX_ANIMATED_BYTES))),
         Refusal::BadThumb => ApiErr::new(StatusCode::BAD_REQUEST, "the thumbnail does not match the image"),
+        Refusal::Clip(e) => clip_refusal(e),
+    }
+}
+
+fn clip_refusal(r: crate::video::Refusal) -> ApiErr {
+    use crate::video::Refusal as V;
+    match r {
+        V::Unsupported => ApiErr::new(StatusCode::BAD_REQUEST, "not a clip the server can play (H.264 MP4, faststart)"),
+        V::Damaged => ApiErr::new(StatusCode::BAD_REQUEST, "could not read the clip (damaged file?)"),
+        V::TooBig => ApiErr::new(StatusCode::PAYLOAD_TOO_LARGE, format!("clip too large (at most {} MB)", ATTACHMENT_MAX_VIDEO_BYTES / (1024 * 1024))),
+        V::Duration => ApiErr::new(StatusCode::BAD_REQUEST, format!("clip too long (at most {} s)", ATTACHMENT_MAX_VIDEO_MS / 1000)),
+        V::Dimensions => ApiErr::new(StatusCode::BAD_REQUEST, format!("clip dimensions are too large (at most {ATTACHMENT_MAX_SIDE} px)")),
+        V::Tracks => ApiErr::new(StatusCode::BAD_REQUEST, "the clip has an unexpected number of tracks"),
+        V::Metadata => ApiErr::new(StatusCode::BAD_REQUEST, "the clip still carries its metadata; export it again"),
     }
 }
 
 fn store_err(e: StoreError) -> ApiErr {
     match e {
-        StoreError::Daily => ApiErr::new(StatusCode::TOO_MANY_REQUESTS, ERR_ATTACHMENT_DAILY),
-        StoreError::Full => ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, ERR_ATTACHMENT_STORAGE_FULL),
-        StoreError::TooManyPending => ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too many images waiting to be sent"),
+        StoreError::Daily { clip: false } => ApiErr::new(StatusCode::TOO_MANY_REQUESTS, ERR_ATTACHMENT_DAILY),
+        StoreError::Daily { clip: true } => ApiErr::new(StatusCode::TOO_MANY_REQUESTS, ERR_CLIP_DAILY),
+        StoreError::Full { clip: false } => ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, ERR_ATTACHMENT_STORAGE_FULL),
+        StoreError::Full { clip: true } => ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, ERR_CLIP_STORAGE_FULL),
+        StoreError::TooManyPending => ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too many files waiting to be sent"),
         StoreError::Db(e) => anyhow::Error::from(e).into(),
-        StoreError::Io(e) => anyhow::anyhow!("writing an image file: {e}").into(),
+        StoreError::Io(e) => anyhow::anyhow!("writing an attachment file: {e}").into(),
     }
 }
 
@@ -651,7 +755,18 @@ fn store_err(e: StoreError) -> ApiErr {
 pub async fn limits(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<AttachmentLimits> {
     let a = &s.attachments;
     let (cap, daily, evict) = (a.storage_cap, a.daily_bytes, a.retention_days > 0);
-    let (used_today, used) = s.db.call(move |c| Ok((uploaded_today(c, me.id, now_ms())?, usage(c)?))).await?;
+    let (clip_cap, clip_daily) = (a.clip_storage_cap, a.clip_daily_bytes);
+    let (used_today, used, clips_today, clips_used) = s
+        .db
+        .call(move |c| {
+            Ok((
+                uploaded_today(c, me.id, now_ms(), false)?,
+                usage_kind(c, false)?,
+                uploaded_today(c, me.id, now_ms(), true)?,
+                usage_kind(c, true)?,
+            ))
+        })
+        .await?;
     Ok(Json(AttachmentLimits {
         max_per_message: ATTACHMENT_MAX_PER_MESSAGE as u32,
         max_bytes: ATTACHMENT_MAX_BYTES as u64,
@@ -660,11 +775,17 @@ pub async fn limits(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiRes
         daily_bytes: daily,
         daily_bytes_left: daily.saturating_sub(used_today),
         storage_full: !evict && used >= cap,
+        max_video_bytes: ATTACHMENT_MAX_VIDEO_BYTES as u64,
+        max_video_ms: ATTACHMENT_MAX_VIDEO_MS,
+        video_daily_bytes: clip_daily,
+        video_daily_bytes_left: clip_daily.saturating_sub(clips_today),
+        video_storage_full: !evict && clips_used >= clip_cap,
     }))
 }
 
-#[derive(Deserialize, Clone)]
-pub struct UploadQuery {    #[serde(default)]
+#[derive(Deserialize, Clone, Default)]
+pub struct UploadQuery {
+    #[serde(default)]
     thumb_len: usize,
     /// v1.9.1: the body is sealed ciphertext (opaque to the hub).
     #[serde(default)]
@@ -686,10 +807,16 @@ pub struct UploadQuery {    #[serde(default)]
     thumb_h: u32,
     #[serde(default)]
     animated: bool,
+    /// v2: the upload is a clip (the `/api/attachments/clip` route).
+    #[serde(default)]
+    clip: bool,
+    /// v2: the clip's declared length, in milliseconds (the only signal on a sealed clip).
+    #[serde(default)]
+    dur: u64,
 }
 
 /// Check a sealed upload: no decoding (the hub has no key and must not look inside), only the
-/// sizes and the declared shape. The client sealed exactly the bytes it compressed.
+/// sizes and the declared shape. The client sealed exactly the bytes it exported.
 pub fn check_sealed(body: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Upload, Refusal> {
     use base64::Engine as _;
     let ok_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -698,13 +825,26 @@ pub fn check_sealed(body: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Up
     if !ok_nonce || q.key_id == 0 {
         return Err(Refusal::Unsupported);
     }
+    // The route and the declared length must agree: a clip has a duration, an image does not.
+    if q.clip != (q.dur > 0) {
+        return Err(Refusal::Unsupported);
+    }
+    if q.clip && q.dur > ATTACHMENT_MAX_VIDEO_MS {
+        return Err(Refusal::Clip(crate::video::Refusal::Duration));
+    }
     if q.w == 0 || q.h == 0 || q.w > ATTACHMENT_MAX_SIDE || q.h > ATTACHMENT_MAX_SIDE {
         return Err(Refusal::Dimensions);
     }
     let (main_raw, thumb_raw) = body.split_at(body.len() - thumb_len);
-    let cap = if q.animated { ATTACHMENT_MAX_ANIMATED_BYTES } else { ATTACHMENT_MAX_BYTES };
+    let cap = if q.clip {
+        ATTACHMENT_MAX_VIDEO_BYTES
+    } else if q.animated {
+        ATTACHMENT_MAX_ANIMATED_BYTES
+    } else {
+        ATTACHMENT_MAX_BYTES
+    };
     if main_raw.len() > cap + 64 || main_raw.len() < 17 {
-        return Err(Refusal::TooBig { animated: q.animated });
+        return Err(if q.clip { Refusal::Clip(crate::video::Refusal::TooBig) } else { Refusal::TooBig { animated: q.animated } });
     }
     if thumb_len > ATTACHMENT_MAX_THUMB_BYTES + 64 {
         return Err(Refusal::BadThumb);
@@ -716,13 +856,41 @@ pub fn check_sealed(body: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Up
         main: validate::Clean { bytes: main_raw.to_vec(), kind: Kind::Sealed, width: q.w, height: q.h, animated: q.animated },
         thumb: (thumb_len > 0).then(|| validate::Clean { bytes: thumb_raw.to_vec(), kind: Kind::Sealed, width: q.thumb_w, height: q.thumb_h, animated: false }),
         seal: Some(Seal { nonce: q.nonce.trim().to_string(), key_id: q.key_id }),
+        duration_ms: q.dur,
     })
 }
 
-/// Check an upload (image + optional thumbnail); the hub makes the thumbnail when the app sent
-/// none and the image is bigger than the thumbnail box.
-pub fn check_upload(body: &[u8], thumb_len: usize) -> Result<Upload, Refusal> {
+/// Check a clip: the headers say whether the hub can serve it, and its thumbnail is checked like
+/// an image's (shape, size, box).
+fn check_clip(main_raw: &[u8], thumb_raw: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Upload, Refusal> {
+    if !q.clip || q.sealed {
+        return Err(Refusal::Unsupported);
+    }
+    let info = crate::video::check(main_raw).map_err(Refusal::Clip)?;
+    if q.dur != 0 && q.dur != info.duration_ms {
+        return Err(Refusal::Clip(crate::video::Refusal::Damaged));
+    }
+    let thumb = if thumb_len > 0 { Some(validate::thumb(thumb_raw, info.width, info.height)?) } else { None };
+    Ok(Upload {
+        main: validate::Clean { bytes: main_raw.to_vec(), kind: Kind::Mp4, width: info.width, height: info.height, animated: false },
+        thumb,
+        seal: None,
+        duration_ms: info.duration_ms,
+    })
+}
+
+/// Check an upload (file + optional thumbnail); the hub makes the thumbnail when the app sent
+/// none and the image is bigger than the thumbnail box. Clips need no hub-made thumbnail: the
+/// app exports one, and a clip without one is shown with a placeholder.
+pub fn check_upload(body: &[u8], thumb_len: usize, q: &UploadQuery) -> Result<Upload, Refusal> {
     let (main_raw, thumb_raw) = body.split_at(body.len() - thumb_len);
+    if q.clip {
+        return check_clip(main_raw, thumb_raw, thumb_len, q);
+    }
+    // A clip on the image route would be checked as a picture (and refused); say so plainly.
+    if validate::sniff(main_raw) == Some(Kind::Mp4) {
+        return Err(Refusal::Unsupported);
+    }
     let (main, first) = validate::image(main_raw)?;
     let thumb = if thumb_len > 0 {
         Some(validate::thumb(thumb_raw, main.width, main.height)?)
@@ -731,20 +899,30 @@ pub fn check_upload(body: &[u8], thumb_len: usize) -> Result<Upload, Refusal> {
     } else {
         None
     };
-    Ok(Upload { main, thumb, seal: None })
+    Ok(Upload { main, thumb, seal: None, duration_ms: 0 })
 }
 
-fn body_rejection(e: BytesRejection) -> ApiErr {
+fn body_rejection(e: BytesRejection, clip: bool) -> ApiErr {
     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        refusal(Refusal::TooBig { animated: true })
+        if clip {
+            clip_refusal(crate::video::Refusal::TooBig)
+        } else {
+            refusal(Refusal::TooBig { animated: true })
+        }
     } else {
         ApiErr::new(StatusCode::BAD_REQUEST, "could not read the request body")
     }
 }
 
-/// `POST /api/attachments?thumb_len=`
-pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, Query(q): Query<UploadQuery>, body: Result<Bytes, BytesRejection>) -> ApiResult<Attachment> {
-    let body = body.map_err(body_rejection)?;
+/// `POST /api/attachments/clip`: the clip route. The handler is the same; only the route (and its
+/// body limit) says "clip", so a client cannot get the image limits on the clip path.
+pub async fn upload_clip(State(s): State<AppState>, authed: Authed, Query(q): Query<UploadQuery>, body: Result<Bytes, BytesRejection>) -> ApiResult<Attachment> {
+    upload(State(s), authed, Query(UploadQuery { clip: true, ..q }), body).await
+}
+
+/// `POST /api/attachments?thumb_len=` (images) and `POST /api/attachments/clip?thumb_len=` (clips;
+/// sealed clips also carry `sealed=true&nonce=&key_id=&w=&h=&dur=`).
+pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, Query(q): Query<UploadQuery>, body: Result<Bytes, BytesRejection>) -> ApiResult<Attachment> {    let body = body.map_err(|e| body_rejection(e, q.clip))?;
     // v1.3: attaching is `ATTACH` on top of `SEND_MESSAGES` — checked before any decoding work.
     // The upload has no channel id yet; the channel-level gate is `post_message`, so the
     // server-wide pair here stops an account that may not write from filling the store at all.
@@ -753,20 +931,22 @@ pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, 
         return Err(ApiErr::new(StatusCode::FORBIDDEN, vox_proto::ERR_NO_ATTACH));
     }
     if body.is_empty() || q.thumb_len >= body.len() || q.thumb_len > ATTACHMENT_MAX_THUMB_BYTES + if q.sealed { 64 } else { 0 } {
-        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "expected an image (and a thumbnail no bigger than 256 KB)"));
+        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "expected a file (and a thumbnail no bigger than 256 KB)"));
     }
     let a = &s.attachments;
     if let Err(wait) = a.uploads.allow(me.id, Instant::now()) {
         return Err(crate::api::too_many(wait));
     }
     // Cheap early answers before any decoding (the authoritative checks come with the write).
-    let (id, len, policy) = (me.id, body.len() as u64, a.policy());
-    let (today, used) = s.db.call(move |c| Ok((uploaded_today(c, id, now_ms())?, usage(c)?))).await?;
-    if today.saturating_add(len) > policy.daily_bytes {
-        return Err(store_err(StoreError::Daily));
+    // The body is checked against the clip or the image allowance; the route decides which.
+    let (id, len, policy, clip) = (me.id, body.len() as u64, a.policy(), q.clip);
+    let (today, used) = s.db.call(move |c| Ok((uploaded_today(c, id, now_ms(), clip)?, usage_kind(c, clip)?))).await?;
+    let (cap, daily) = policy.quota(clip);
+    if today.saturating_add(len) > daily {
+        return Err(store_err(StoreError::Daily { clip }));
     }
-    if !policy.may_evict && used >= policy.storage_cap {
-        return Err(store_err(StoreError::Full));
+    if !policy.may_evict && used >= cap {
+        return Err(store_err(StoreError::Full { clip }));
     }
     // The decode slot goes with the blocking decode: a client that hangs up mid-decode cannot
     // free it while the decode still runs.
@@ -776,22 +956,22 @@ pub async fn upload(State(s): State<AppState>, Authed { user: me, .. }: Authed, 
         if q.sealed {
             check_sealed(&body, thumb_len, &q)
         } else {
-            check_upload(&body, thumb_len)
+            check_upload(&body, thumb_len, &q)
         }
     })
     .await
     .map_err(|_| refusal(Refusal::Damaged))?;
     let up = checked.map_err(|r| {
-        tracing::info!(user = %me.username, len, ?r, "image refused");
+        tracing::info!(user = %me.username, len, ?r, "attachment refused");
         refusal(r)
     })?;
     let (dir, sizes) = (a.dir.clone(), (up.main.bytes.len(), up.thumb.as_ref().map_or(0, |t| t.bytes.len())));
-    let (w, h, mime, animated) = (up.main.width, up.main.height, up.main.kind.mime(), up.main.animated);
+    let (w, h, mime, animated, duration_ms) = (up.main.width, up.main.height, up.main.kind.mime(), up.main.animated, up.duration_ms);
     let stored = s.db.call(move |c| Ok(store_upload(c, &dir, id, &up, policy, now_ms()))).await?.map_err(|e| {
-        tracing::info!(user = %me.username, ?e, "image not stored");
+        tracing::info!(user = %me.username, ?e, "attachment not stored");
         store_err(e)
     })?;
-    tracing::info!(user = %me.username, id = %stored.id, received = len, stored = sizes.0, thumb = sizes.1, w, h, mime, animated, "image uploaded");
+    tracing::info!(user = %me.username, id = %stored.id, received = len, stored = sizes.0, thumb = sizes.1, w, h, mime, animated, duration_ms, "attachment uploaded");
     Ok(Json(stored.to_wire()))
 }
 
@@ -817,6 +997,32 @@ fn visible_to(conn: &Connection, r: &Row, me: UserId, rules: &crate::access::Rul
     Ok(r.uploader == me)
 }
 
+/// One `bytes=` range, clamped to the file. `None`: no usable header (serve the whole file);
+/// `Some(Err(()))`: unsatisfiable (`416`).
+fn parse_range(v: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let rest = v.trim().strip_prefix("bytes=")?.trim();
+    // Multiple ranges are legal but of no use here: the whole file is a valid answer.
+    if rest.is_empty() || rest.contains(',') {
+        return None;
+    }
+    let (a, b) = rest.split_once('-')?;
+    let (start, end) = if a.trim().is_empty() {
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 {
+            return Some(Err(()));
+        }
+        (len.saturating_sub(n), len.saturating_sub(1))
+    } else {
+        let start: u64 = a.trim().parse().ok()?;
+        let end = if b.trim().is_empty() { len.saturating_sub(1) } else { b.trim().parse().ok()? };
+        (start, end)
+    };
+    if len == 0 || start >= len || start > end {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.min(len - 1))))
+}
+
 async fn serve(s: AppState, me: UserId, id: AttachmentId, thumb: bool, headers: HeaderMap) -> Result<Response, ApiErr> {
     let rules = s.access.rules();
     let found = s
@@ -840,23 +1046,56 @@ async fn serve(s: AppState, me: UserId, id: AttachmentId, thumb: bool, headers: 
     let Some((hash, mime)) = found else {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "attachment not found"));
     };
+    let path = blob_path(&s.attachments.dir, &hash, &mime);
+    let len = tokio::fs::metadata(&path).await.map_err(|e| {
+        tracing::warn!(path = %path.display(), "attachment file missing: {e}");
+        ApiErr::new(StatusCode::NOT_FOUND, "attachment not found")
+    })?.len();
     let etag = format!("\"{}\"", &hash[..SHORT_HASH.min(hash.len())]);
-    let mut resp = if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
+    let cache = header::HeaderValue::from_static("private, max-age=31536000, immutable");
+    let etag_value = etag.parse().map_err(|_| anyhow::anyhow!("bad etag"))?;
+    let if_none_match = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+
+    // Clips are seeked by `Range`; a thumbnail is small enough to come whole.
+    let range = if thumb { None } else { headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| parse_range(v, len)) };
+    if matches!(range, Some(Err(()))) {
+        let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_RANGE, format!("bytes */{len}").parse().map_err(|_| anyhow::anyhow!("bad range"))?);
+        h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+        h.insert(header::CACHE_CONTROL, cache);
+        h.insert(header::ETAG, etag_value);
+        return Ok(resp);
+    }
+    let mut resp = if if_none_match && range.is_none() {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        let path = blob_path(&s.attachments.dir, &hash, &mime);
-        let read = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(read)).await.map_err(|e| anyhow::anyhow!("{e}"))?.map_err(|e| {
-            tracing::warn!(path = %path.display(), "image file missing: {e}");
+        let (status, start, count) = match range {
+            Some(Ok((a, b))) => (StatusCode::PARTIAL_CONTENT, a, b - a + 1),
+            _ => (StatusCode::OK, 0, len),
+        };
+        let mut file = tokio::fs::File::open(&path).await.map_err(|e| {
+            tracing::warn!(path = %path.display(), "attachment file missing: {e}");
             ApiErr::new(StatusCode::NOT_FOUND, "attachment not found")
         })?;
-        let mut r = bytes.into_response();
-        r.headers_mut().insert(header::CONTENT_TYPE, mime.parse().map_err(|_| anyhow::anyhow!("bad mime"))?);
+        if start > 0 {
+            file.seek(tokio::io::SeekFrom::Start(start)).await.map_err(|e| anyhow::anyhow!("reading a file: {e}"))?;
+        }
+        let body = Body::from_stream(ReaderStream::new(file.take(count)));
+        let mut r = Response::new(body);
+        *r.status_mut() = status;
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_TYPE, mime.parse().map_err(|_| anyhow::anyhow!("bad mime"))?);
+        h.insert(header::CONTENT_LENGTH, header::HeaderValue::from_str(&count.to_string()).map_err(|_| anyhow::anyhow!("bad length"))?);
+        if status == StatusCode::PARTIAL_CONTENT {
+            h.insert(header::CONTENT_RANGE, format!("bytes {start}-{}/{len}", start + count - 1).parse().map_err(|_| anyhow::anyhow!("bad range"))?);
+        }
         r
     };
     let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, max-age=31536000, immutable"));
-    h.insert(header::ETAG, etag.parse().map_err(|_| anyhow::anyhow!("bad etag"))?);
+    h.insert(header::CACHE_CONTROL, cache);
+    h.insert(header::ETAG, etag_value);
+    h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
     Ok(resp)
 }
@@ -896,10 +1135,14 @@ mod tests {
     }
 
     fn upload_of(bytes: Vec<u8>) -> Upload {
-        Upload { main: validate::Clean { bytes, kind: Kind::Jpeg, width: 10, height: 10, animated: false }, thumb: None, seal: None }
+        Upload { main: validate::Clean { bytes, kind: Kind::Jpeg, width: 10, height: 10, animated: false }, thumb: None, seal: None, duration_ms: 0 }
     }
 
-    const BIG: Policy = Policy { storage_cap: 1 << 40, daily_bytes: 1 << 40, may_evict: false };
+    fn clip_of(bytes: Vec<u8>, ms: u64) -> Upload {
+        Upload { main: validate::Clean { bytes, kind: Kind::Mp4, width: 640, height: 360, animated: false }, thumb: None, seal: None, duration_ms: ms }
+    }
+
+    const BIG: Policy = Policy { storage_cap: 1 << 40, daily_bytes: 1 << 40, clip_storage_cap: 1 << 40, clip_daily_bytes: 1 << 40, may_evict: false };
 
     #[test]
     fn identical_files_are_stored_once_and_go_with_the_last_reference() {
@@ -925,8 +1168,8 @@ mod tests {
     fn a_sealed_upload_is_stored_opaque_and_echoes_its_nonce_and_generation() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = mem();
-        let q = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 16_231_981_675_403_381_550, w: 1280, h: 720, thumb_w: 0, thumb_h: 0, animated: false };
-        let up = check_sealed(&vec![7u8; 100], 0, &q).unwrap();
+        let q = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 16_231_981_675_403_381_550, w: 1280, h: 720, thumb_w: 0, thumb_h: 0, animated: false, clip: false, dur: 0 };
+        let up = check_sealed(&[7u8; 100], 0, &q).unwrap();
         assert_eq!(up.main.kind, Kind::Sealed);
         let r = store_upload(&mut c, dir.path(), UserId(1), &up, BIG, 1000).unwrap();
         assert_eq!(r.mime, "application/octet-stream");
@@ -946,9 +1189,9 @@ mod tests {
 
     #[test]
     fn a_sealed_upload_without_a_valid_nonce_or_shape_is_refused() {
-        let base = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 9, w: 10, h: 10, thumb_w: 0, thumb_h: 0, animated: false };
+        let base = UploadQuery { thumb_len: 0, sealed: true, nonce: "AAAAAAAAAAAAAAAA".into(), key_id: 9, w: 10, h: 10, thumb_w: 0, thumb_h: 0, animated: false, clip: false, dur: 0 };
         let body = vec![7u8; 100];
-        assert_eq!(check_sealed(&body, 0, &base).is_ok(), true);
+        assert!(check_sealed(&body, 0, &base).is_ok());
         assert_eq!(check_sealed(&body, 0, &UploadQuery { nonce: "curto".into(), ..base.clone() }).unwrap_err(), Refusal::Unsupported);
         assert_eq!(check_sealed(&body, 0, &UploadQuery { key_id: 0, ..base.clone() }).unwrap_err(), Refusal::Unsupported);
         assert_eq!(check_sealed(&body, 0, &UploadQuery { w: 0, ..base.clone() }).unwrap_err(), Refusal::Dimensions);
@@ -959,15 +1202,15 @@ mod tests {
     fn the_daily_allowance_and_the_cap_are_enforced() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = mem();
-        let p = Policy { storage_cap: 1 << 30, daily_bytes: 250, may_evict: false };
+        let p = Policy { storage_cap: 1 << 30, daily_bytes: 250, clip_storage_cap: 1 << 30, clip_daily_bytes: 250, may_evict: false };
         store_upload(&mut c, dir.path(), UserId(1), &upload_of(vec![1; 200]), p, 1000).unwrap();
-        assert!(matches!(store_upload(&mut c, dir.path(), UserId(1), &upload_of(vec![2; 100]), p, 1000), Err(StoreError::Daily)));
+        assert!(matches!(store_upload(&mut c, dir.path(), UserId(1), &upload_of(vec![2; 100]), p, 1000), Err(StoreError::Daily { clip: false })));
         // Another person, and the next day, are fine.
         store_upload(&mut c, dir.path(), UserId(2), &upload_of(vec![2; 100]), p, 1000).unwrap();
         store_upload(&mut c, dir.path(), UserId(1), &upload_of(vec![3; 100]), p, 1000 + DAY_MS).unwrap();
         // Total cap: 400 bytes stored now.
-        let cap = Policy { storage_cap: 450, daily_bytes: 1 << 30, may_evict: false };
-        assert!(matches!(store_upload(&mut c, dir.path(), UserId(2), &upload_of(vec![4; 100]), cap, 2000), Err(StoreError::Full)));
+        let cap = Policy { storage_cap: 450, daily_bytes: 1 << 30, clip_storage_cap: 1 << 30, clip_daily_bytes: 1 << 30, may_evict: false };
+        assert!(matches!(store_upload(&mut c, dir.path(), UserId(2), &upload_of(vec![4; 100]), cap, 2000), Err(StoreError::Full { clip: false })));
         // A file that is already stored takes no new space.
         store_upload(&mut c, dir.path(), UserId(2), &upload_of(vec![1; 200]), cap, 2000).unwrap();
         // With retention on, the oldest images (older than a day) make room.
@@ -976,6 +1219,23 @@ mod tests {
         let r = store_upload(&mut c, dir.path(), UserId(2), &upload_of(vec![5; 100]), evict, now).unwrap();
         assert!(usage(&c).unwrap() <= 450);
         assert!(get(&c, r.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn clips_have_their_own_daily_allowance_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = mem();
+        // The image allowance is spent; the clip allowance is untouched.
+        let p = Policy { storage_cap: 1 << 30, daily_bytes: 250, clip_storage_cap: 1 << 30, clip_daily_bytes: 400, may_evict: false };
+        store_upload(&mut c, dir.path(), UserId(1), &upload_of(vec![1; 200]), p, 1000).unwrap();
+        let clip = store_upload(&mut c, dir.path(), UserId(1), &clip_of(vec![2; 300], 30_000), p, 1000).unwrap();
+        assert!(clip.is_clip());
+        assert_eq!(clip.to_wire().duration_ms, 30_000);
+        assert!(matches!(store_upload(&mut c, dir.path(), UserId(1), &clip_of(vec![3; 150], 5_000), p, 1000), Err(StoreError::Daily { clip: true })));
+        // Storage is separate too: the image blob is not counted against the clip cap.
+        assert_eq!((usage_kind(&c, false).unwrap(), usage_kind(&c, true).unwrap()), (200, 300));
+        let tiny_clips = Policy { clip_storage_cap: 200, clip_daily_bytes: 1 << 30, ..p };
+        assert!(matches!(store_upload(&mut c, dir.path(), UserId(2), &clip_of(vec![4; 300], 5_000), tiny_clips, 1000), Err(StoreError::Full { clip: true })));
     }
 
     #[test]

@@ -24,7 +24,7 @@ mod dms;
 mod invites;
 mod profile;
 mod sounds;
-pub use attachments::{AttachmentsReply, SealedUpload, MAX_ATTACHMENT_DOWNLOAD_BYTES};
+pub use attachments::{AttachmentsReply, SealedUpload, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_CLIP_DOWNLOAD_BYTES};
 pub use dms::DmsReply;
 pub use profile::ProfileReply;
 pub use sounds::{HttpStatusError, SoundsReply, MAX_SOUND_DOWNLOAD_BYTES};
@@ -308,6 +308,13 @@ impl HubClient {
     /// `POST /api/admin/users/{id}/unban` (v1.1).
     pub async fn unban_user(&self, user: UserId) -> Result<()> {
         self.post::<_, OkResponse>("unban", &format!("api/admin/users/{user}/unban"), &serde_json::json!({})).await.map(|_| ())
+    }
+
+    /// `DELETE /api/admin/users/{id}` (v2.0): erase the account for good. The name stays
+    /// reserved (nobody registers it again) and the messages keep their author.
+    pub async fn delete_user(&self, user: UserId) -> Result<()> {
+        let resp = self.auth(self.http.delete(self.url(&format!("api/admin/users/{user}"))?))?.send().await.context("delete account request")?;
+        Self::parse("delete account", resp).await.map(|_: OkResponse| ())
     }
 
     /// `GET /api/admin/custom-roles` (v1.1): the editor's list.

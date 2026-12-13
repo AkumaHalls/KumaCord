@@ -6,6 +6,7 @@
 //! `vox-cli`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,7 +15,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use vox_capture::{MonitorInfo, WindowInfo};
 use vox_client_core::audio::device::{default_device_name, list_devices};
-use vox_client_core::golive::{capture_call, SwitchRequest};
+use vox_client_core::clips::events::{GameEvent, GameEventsConfig, GameEventsRuntime};
+use vox_client_core::clips::{ClipEvent, ClipMethod, ClipTarget, ClipsConfig, ClipsService};use vox_client_core::golive::{capture_call, SwitchRequest};
 use vox_client_core::hub::{HubClient, HubEvent, HubSender};
 use vox_client_core::stats::Reporter;
 use vox_client_core::{
@@ -246,6 +248,48 @@ pub enum Cmd {
     Stats,
     /// v1.9: the end-to-end encryption key directory (`E2eeCmd`).
     E2ee(E2eeCmd),
+    /// Local clips: start the rolling capture (the answer is `Ev::Clip`).
+    ClipStart { cfg: ClipsConfig, target: ClipTarget },
+    /// End the recording and release the encoder.
+    ClipStop,
+    /// Cut the last `length_ms` and write the MP4 (`Ev::Clip`).
+    ClipSave { method: ClipMethod, title: Option<String> },
+    /// Settings changed: length, tracks and folder apply to the running recording.
+    ClipConfig(ClipsConfig),
+    /// The in-game event switches (`clips::events`). The listeners start on the first call.
+    ClipsEvents(GameEventsConfig),
+    /// Read the clips folder for the gallery (`Ev::Clips`).
+    ClipsList { dir: PathBuf },
+    /// Mark (or unmark) one clip as a favorite, in its own metadata box.
+    ClipsFavorite { dir: PathBuf, path: PathBuf, on: bool },
+    /// Set the card's title (`None` clears it).
+    ClipsRename { dir: PathBuf, path: PathBuf, title: Option<String> },
+    /// Delete one or more clips and their thumbnails.
+    ClipsDelete { dir: PathBuf, paths: Vec<PathBuf> },
+    /// "Auto-exclusão": apply the policy to the folder (`Ev::Clips::Pruned`).
+    ClipsPrune { dir: PathBuf, policy: vox_client_core::clips::PrunePolicy },
+    /// "Alterar pasta": move the library to `to` (`Ev::Clips::Moved`).
+    ClipsMoveFolder { dir: PathBuf, to: PathBuf },
+    /// Open a clip in the player: read its metadata and container boxes (`Ev::ClipFile`).
+    ClipOpen { path: PathBuf },
+    /// Persist the player's edit (trim, crop, tracks, title) in the metadata box.
+    ClipWrite { path: PathBuf, title: Option<String>, edit: vox_capture::clips::ClipEdit },
+    /// Re-encode the selection to `dst` ("Salvar como").
+    ClipExport {
+        path: PathBuf,
+        dst: PathBuf,
+        start_ms: u64,
+        end_ms: u64,
+        crop: vox_capture::clips::ClipCrop,
+        mic: bool,
+        voice: bool,
+        app: bool,
+    },
+    /// Put the file on the clipboard (Explorer's "Colar").
+    ClipCopy { path: PathBuf },
+    /// Compartilhar: upload a clip (and post the message) or download a received one
+    /// (answers: `Ev::ClipShare`).
+    ClipShare(crate::clips_share::ShareCmd),
     Quit,
 }
 
@@ -314,6 +358,14 @@ pub enum Ev {
     E2ee(E2eeInfo),
     /// v1.9: the `kc1s.` code of this server, to show and copy.
     E2eeCode(Result<String, String>),
+    /// Local clips: recording started/stopped, a clip saved, the live numbers (`clips.rs`).
+    Clip(crate::clips::ClipEv),
+    /// The local clips gallery answered (`clips_ui.rs`).
+    Clips(crate::clips_ui::ClipsEv),
+    /// The clip player/editor's answer (`clips_player.rs`).
+    ClipFile(crate::clips_player::ClipFileEv),
+    /// Sharing a clip: upload progress, the posted message, a download's bytes (`clips_share.rs`).
+    ClipShare(crate::clips_share::ShareEv),
     /// The session is gone for good (token rejected and re-login failed).
     LoggedOut {
         reason: Option<String>,
@@ -582,6 +634,14 @@ enum Internal {
     E2ee(u64, E2eeInfo),
     /// v1.9.1: the state after a background round (`hub_gen`).
     E2eeRound(u64, Option<E2eeInfo>),
+    /// A capture service event (clips).
+    Clip(ClipEvent),
+    /// The rolling capture could not start (no encoder, GPU lost, window gone).
+    ClipStartFailed(String),
+    /// The save failed (nothing buffered, disk error).
+    ClipSaveFailed(String),
+    /// A game event from a local integration (CS2, Dota 2, League, Rocket League).
+    GameEvent(GameEvent),
 }
 
 #[derive(Clone)]
@@ -668,6 +728,10 @@ struct Controller {
     /// This session may turn encryption on (an administrator's): the round does it by itself.
     /// False while a needed personal password is not set (the hub treats the session as Membro).
     e2ee_admin: bool,
+    /// The local rolling capture (clips), created on the first start and dropped on stop.
+    clips: Option<ClipsService>,
+    /// The per-game listeners (clips::events), started once and kept for the app's lifetime.
+    game_events: Option<GameEventsRuntime>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -728,6 +792,8 @@ impl Controller {
             e2ee: Arc::new(E2ee::load(keys_path(crate::settings::dir().as_deref()))),
             e2ee_seen: None,
             e2ee_admin: false,
+            clips: None,
+            game_events: None,
         }
     }
 
@@ -760,6 +826,9 @@ impl Controller {
         self.cancel_join();
         self.mic_test_gen += 1;
         drop(self.mic_test.take());
+        if let Some(c) = self.clips.take() {
+            c.stop();
+        }
         self.stop_camera_preview().await;
         self.leave_voice(false).await;
         self.hub_tx = None;
@@ -794,7 +863,7 @@ impl Controller {
                     match hub.messages(channel, before, 50).await {
                         Ok(mut messages) => {
                             for m in &mut messages {
-                                m.content = e2ee.open_channel(channel, m.author.id, &m.content, m.attachments.len());
+                                m.content = e2ee.open_channel(channel, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
                             }
                             out.send(Ev::History { channel, before, messages })
                         }
@@ -1199,8 +1268,364 @@ impl Controller {
                 }
             }
             Cmd::Stats => self.report_stats().await,
+            Cmd::ClipStart { cfg, target } => {
+                self.sync_game_events(cfg.game_events);
+                let svc = self.clips_service(cfg);
+                let int_tx = self.int_tx.clone();
+                // Opening the encoder takes a while: never on the controller's own thread.
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || svc.start(target)).await;
+                    let err = match r {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => format!("{e}"),
+                        Err(e) => format!("a captura falhou: {e}"),
+                    };
+                    let _ = int_tx.send(Internal::ClipStartFailed(vox_log::scrub_ips(&err)));
+                });
+            }
+            Cmd::ClipStop => {
+                if let Some(svc) = self.clips.take() {
+                    tracing::info!("clips: stopping the recording");
+                    svc.stop();
+                    tracing::info!("clips: recording released");
+                }
+            }
+            Cmd::ClipSave { method, title } => {
+                let Some(svc) = self.clips.clone() else {
+                    self.out.send(Ev::Clip(crate::clips::ClipEv::SaveFailed("a gravação não está ligada".into())));
+                    return;
+                };
+                let int_tx = self.int_tx.clone();
+                // The mux encodes AAC and writes the file: a blocking task of its own.
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || svc.save(method, title)).await;
+                    let err = match r {
+                        Ok(Ok(_)) => return,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => format!("a gravação falhou: {e}"),
+                    };
+                    let _ = int_tx.send(Internal::ClipSaveFailed(vox_log::scrub_ips(&err)));
+                });
+            }
+            Cmd::ClipConfig(cfg) => {
+                self.sync_game_events(cfg.game_events);
+                if let Some(svc) = &self.clips {
+                    svc.set_config(cfg);
+                }
+            }
+            Cmd::ClipsEvents(cfg) => self.sync_game_events(cfg),
+            Cmd::ClipsList { dir } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        let lib = vox_client_core::clips::Library::open(&dir);
+                        (dir, lib.entries().to_vec(), lib.total_bytes())
+                    })
+                    .await;
+                    match r {
+                        Ok((dir, entries, total)) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Listed { dir, entries, total }));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("a pasta de clipes falhou: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipsFavorite { dir, path, on } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        let mut lib = vox_client_core::clips::Library::open(&dir);
+                        lib.set_favorite(&path, on)?;
+                        Ok::<_, vox_client_core::clips::LibraryError>((dir, lib.entries().to_vec(), lib.total_bytes()))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((dir, entries, total))) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Updated { dir, entries, total }));
+                        }
+                        Ok(Err(e)) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui favoritar: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui favoritar: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipsRename { dir, path, title } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        let mut lib = vox_client_core::clips::Library::open(&dir);
+                        lib.rename(&path, title)?;
+                        Ok::<_, vox_client_core::clips::LibraryError>((dir, lib.entries().to_vec(), lib.total_bytes()))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((dir, entries, total))) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Updated { dir, entries, total }));
+                        }
+                        Ok(Err(e)) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui renomear: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui renomear: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipsDelete { dir, paths } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        let mut lib = vox_client_core::clips::Library::open(&dir);
+                        for path in &paths {
+                            lib.delete(path)?;
+                        }
+                        Ok::<_, vox_client_core::clips::LibraryError>((dir, lib.entries().to_vec(), lib.total_bytes()))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((dir, entries, total))) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Updated { dir, entries, total }));
+                        }
+                        Ok(Err(e)) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui excluir: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("não consegui excluir: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipsPrune { dir, policy } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        let mut lib = vox_client_core::clips::Library::open(&dir);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        lib.prune(&policy, now).len()
+                    })
+                    .await;
+                    match r {
+                        Ok(n) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Pruned { removed: n }));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("nao consegui limpar a pasta: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Failed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipsMoveFolder { dir, to } => {
+                let out = self.out.clone();
+                tokio::spawn(async move {
+                    let target = to.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        let mut lib = vox_client_core::clips::Library::open(&dir);
+                        lib.move_to(&to)
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok(())) => {
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::Moved { to: target }));
+                        }
+                        Ok(Err(e)) => {
+                            let msg = vox_log::scrub_ips(&format!("nao consegui mudar a pasta: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::MoveFailed(msg)));
+                        }
+                        Err(e) => {
+                            let msg = vox_log::scrub_ips(&format!("nao consegui mudar a pasta: {e}"));
+                            out.send(Ev::Clips(crate::clips_ui::ClipsEv::MoveFailed(msg)));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipOpen { path } => {
+                let out = self.out.clone();
+                let key = path.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || -> Result<(vox_capture::clips::ClipMeta, vox_capture::clips::MediaInfo), String> {
+                        let meta = vox_capture::clips::mp4::read_meta(&path)
+                            .ok_or_else(|| "este arquivo não tem os metadados de um clipe".to_string())?;
+                        let info = vox_capture::clips::MediaInfo::open(&path, meta.fps)
+                            .ok_or_else(|| "não consegui ler o vídeo do clipe".to_string())?;
+                        Ok((meta, info))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((meta, info))) => {
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Opened { path: key, meta, info }));
+                        }
+                        Ok(Err(e)) => {
+                            let message = vox_log::scrub_ips(&e);
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                        Err(e) => {
+                            let message = vox_log::scrub_ips(&format!("não consegui abrir o clipe: {e}"));
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                    }
+                });
+            }
+            Cmd::ClipWrite { path, title, edit } => {
+                let out = self.out.clone();
+                let key = path.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || -> Result<vox_capture::clips::ClipMeta, String> {
+                        let mut meta = vox_capture::clips::mp4::read_meta(&path)
+                            .ok_or_else(|| "este arquivo não tem os metadados de um clipe".to_string())?;
+                        meta.edit = edit;
+                        meta.title = title;
+                        vox_capture::clips::mp4::update_meta(&path, &meta).map_err(|e| e.to_string())?;
+                        Ok(meta)
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok(meta)) => {
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Written { path: key, meta }));
+                        }
+                        Ok(Err(e)) => {
+                            let message = vox_log::scrub_ips(&format!("não consegui salvar a edição: {e}"));
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                        Err(e) => {
+                            let message = vox_log::scrub_ips(&format!("não consegui salvar a edição: {e}"));
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                    }
+                });
+            }
+            #[cfg(windows)]
+            Cmd::ClipExport { path, dst, start_ms, end_ms, crop, mic, voice, app } => {
+                let out = self.out.clone();
+                let key = path.clone();
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || -> Result<(PathBuf, vox_capture::clips::media::ExportReport), String> {
+                        let meta = vox_capture::clips::mp4::read_meta(&path)
+                            .ok_or_else(|| "este arquivo não tem os metadados de um clipe".to_string())?;
+                        let opts = vox_capture::clips::media::ExportOptions {
+                            start_ms,
+                            end_ms,
+                            crop,
+                            tracks: vox_capture::clips::media::AudioMask { mic, voice, app },
+                            ..Default::default()
+                        };
+                        let report = vox_capture::clips::media::export(&path, &dst, &opts, &meta)
+                            .map_err(|e| e.to_string())?;
+                        Ok((dst, report))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((dst, r))) => {
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Exported {
+                                dst,
+                                width: r.width,
+                                height: r.height,
+                                duration_ms: r.duration_ms,
+                                bytes: r.bytes,
+                            }));
+                        }
+                        Ok(Err(e)) => {
+                            let message = vox_log::scrub_ips(&format!("não consegui exportar: {e}"));
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                        Err(e) => {
+                            let message = vox_log::scrub_ips(&format!("não consegui exportar: {e}"));
+                            out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path: key, message }));
+                        }
+                    }
+                });
+            }
+            #[cfg(not(windows))]
+            Cmd::ClipExport { path, .. } => {
+                self.out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed {
+                    path,
+                    message: "Exportar clipe: a edição interna é só no Windows.".into(),
+                }));
+            }
+            Cmd::ClipCopy { path } => {
+                match crate::clipboard::write_files(0, std::slice::from_ref(&path)) {
+                    Ok(()) => self.out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Copied)),
+                    Err(message) => {
+                        self.out.send(Ev::ClipFile(crate::clips_player::ClipFileEv::Failed { path, message }))
+                    }
+                }
+            }
+            Cmd::ClipShare(cmd) => {
+                let out = self.out.clone();
+                let Some(hub) = self.hub.clone() else {
+                    out.send(Ev::ClipShare(cmd.offline()));
+                    return;
+                };
+                let e2ee = self.e2ee.clone();
+                tokio::spawn(async move {
+                    crate::clips_share::run(&hub, &e2ee, cmd, |ev| out.send(Ev::ClipShare(ev))).await;
+                });
+            }
             Cmd::Quit => {}
         }
+    }
+
+    /// Start the per-game listeners on first use and keep their switches current. The HTTP
+    /// endpoint must be up before a game loads its `.cfg`, so the app asks for this as soon as
+    /// clips are on, even before a game is detected.
+    fn sync_game_events(&mut self, cfg: GameEventsConfig) {
+        match &self.game_events {
+            Some(rt) => rt.set_config(cfg),
+            None if cfg.any() => {
+                // The listeners speak `GameEvent`; the controller speaks `Internal`. One bridge
+                // task carries the events across and the listeners keep their own channel.
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let int_tx = self.int_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = rx.recv().await {
+                        if int_tx.send(Internal::GameEvent(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.game_events = Some(GameEventsRuntime::start(tx, cfg));
+                tracing::info!("clips: game-event listeners started");
+            }
+            None => {}
+        }
+    }
+
+    /// The capture service, created on the first start (the event pump then runs for the
+    /// session's lifetime). A running voice session is handed to it at once: the mic and room
+    /// tracks exist from the first saved clip.
+    fn clips_service(&mut self, cfg: ClipsConfig) -> ClipsService {        if let Some(s) = &self.clips {
+            s.set_config(cfg);
+            return s.clone();
+        }
+        let (svc, mut rx) = ClipsService::new(cfg);
+        let int_tx = self.int_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if int_tx.send(Internal::Clip(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(v) = &self.voice {
+            svc.attach_voice(v.playback_mixer(), v.mic_tap());
+        }
+        self.clips = Some(svc.clone());
+        svc
     }
 
     /// The saved camera: its id if that device is plugged in, else a device with the saved name,
@@ -1787,7 +2212,7 @@ impl Controller {
                         self.e2ee_sync();
                     }
                     HubEvent::Server(ServerEvent::MessageCreated { mut message }) => {
-                        message.content = self.e2ee.open_channel(message.channel_id, message.author.id, &message.content, message.attachments.len());
+                        message.content = self.e2ee.open_channel(message.channel_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
                         self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::MessageCreated { message })));
                     }
                     HubEvent::Server(ServerEvent::DmMessageCreated { mut message }) => {
@@ -1798,7 +2223,7 @@ impl Controller {
                         if Some(message.author.id) != self.e2ee.me() {
                             self.e2ee.set_dm_peer(message.dm_id, message.author.id);
                         }
-                        message.content = self.e2ee.open_dm(message.dm_id, message.author.id, &message.content, message.attachments.len());
+                        message.content = self.e2ee.open_dm(message.dm_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
                         self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::DmMessageCreated { message })));
                     }
                     HubEvent::Server(ServerEvent::CallInvite { ref call }) | HubEvent::Server(ServerEvent::CallAccepted { ref call }) => {
@@ -1916,6 +2341,24 @@ impl Controller {
                             self.out.send(Ev::E2ee(info));
                         }
                     }
+                }
+            }
+            Internal::Clip(ev) => {
+                use crate::clips::ClipEv;
+                let ev = match ev {
+                    ClipEvent::Started { app } => ClipEv::Started { app },
+                    ClipEvent::Saved(clip) => ClipEv::Saved(clip),
+                    ClipEvent::Stopped => ClipEv::Stopped,
+                    ClipEvent::VideoLost => ClipEv::VideoLost,
+                    ClipEvent::AudioFallback => ClipEv::AudioFallback,
+                };
+                self.out.send(Ev::Clip(ev));
+            }
+            Internal::ClipStartFailed(e) => self.out.send(Ev::Clip(crate::clips::ClipEv::StartFailed(e))),
+            Internal::ClipSaveFailed(e) => self.out.send(Ev::Clip(crate::clips::ClipEv::SaveFailed(e))),
+            Internal::GameEvent(ev) => {
+                if let Some(svc) = &self.clips {
+                    svc.push_game_event(ev);
                 }
             }
         }
@@ -2072,6 +2515,11 @@ impl Controller {
                 session.set_cameras_visible(self.cams_visible).await;
                 session.set_share_preview(self.share_preview).await;
                 self.voice = Some(session);
+                if let Some(c) = &self.clips {
+                    if let Some(v) = &self.voice {
+                        c.attach_voice(v.playback_mixer(), v.mic_tap());
+                    }
+                }
                 self.voice_channel = Some(channel);
                 self.streaming = false;
                 self.camera = false;
@@ -2112,6 +2560,9 @@ impl Controller {
             self.cancel_join();
         }
         self.voice_gen += 1;
+        if let Some(c) = &self.clips {
+            c.detach_voice();
+        }
         let had = self.voice_channel.take().is_some();
         self.streaming = false;
         self.camera = false;
@@ -2194,6 +2645,14 @@ impl LoginFail {
         } else if l.contains("wrong server password") && creds.password.is_empty() && creds.device_token.is_some() {
             // v0.8: somebody who joined with an invite and whose remembered computer was dropped.
             LoginFail::Msg("Este computador não está mais lembrado neste servidor. Peça um convite novo (ou a senha do servidor).".into())
+        } else if l.contains("http 403 forbidden: ") {
+            // v2.0: a login is refused with 403 for a ban and for a deleted account, and the hub's
+            // own message carries the reason (the generic "Seu cargo não permite isso." hid it).
+            let raw = format!("{e:#}");
+            match raw.rsplit_once("HTTP 403 Forbidden: ") {
+                Some((_, msg)) if !msg.trim().is_empty() => LoginFail::Msg(msg.trim().to_string()),
+                _ => LoginFail::Msg(friendly(e)),
+            }
         } else {
             LoginFail::Msg(friendly(e))
         }
@@ -2608,6 +3067,29 @@ mod tests {
         // v1.0.1: an invite on a name that already exists.
         let e = anyhow::anyhow!("login failed: HTTP 401 Unauthorized: {}", vox_proto::ERR_INVITE_NAME_TAKEN);
         assert_eq!(friendly(&e), "Esse nome já existe neste servidor. Escolha outro nome ou peça a senha do servidor.");
+    }
+
+    /// v2.0: a ban and a deleted account answer the login with 403 and their own reason; the
+    /// generic "Seu cargo não permite isso." must not hide it.
+    #[test]
+    fn a_login_refusal_keeps_the_hubs_reason() {
+        let creds = Creds { personal: None, device_token: None, user: "Zeca".into(), password: "x".into(), invite: None, server_id: None };
+        let ban = anyhow::anyhow!("login failed: HTTP 403 Forbidden: Você foi banido deste servidor. Motivo: quebrou as regras.");
+        match LoginFail::from_error(&ban, &creds) {
+            LoginFail::Msg(m) => assert_eq!(m, "Você foi banido deste servidor. Motivo: quebrou as regras."),
+            _ => panic!("a ban is a plain message"),
+        }
+        let deleted = anyhow::anyhow!("login failed: HTTP 403 Forbidden: Esta conta foi excluída pelo dono do servidor. Escolha outro nome.");
+        match LoginFail::from_error(&deleted, &creds) {
+            LoginFail::Msg(m) => assert!(m.contains("excluída"), "{m}"),
+            _ => panic!("a deleted account is a plain message"),
+        }
+        // A refusal with no message still reads as a refusal, not as a dead server.
+        let empty = anyhow::anyhow!("login failed: HTTP 403 Forbidden: ");
+        match LoginFail::from_error(&empty, &creds) {
+            LoginFail::Msg(m) => assert_eq!(m, "Seu cargo não permite isso."),
+            _ => panic!("an empty refusal is a plain message"),
+        }
     }
 
     /// A hub that answers and refuses is not a hub that is down. Every status used to fall into

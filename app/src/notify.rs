@@ -372,6 +372,19 @@ impl NotifyUi {
     pub fn hides_on_close(&self, on: bool) -> bool {
         on && self.tray.is_some() && !self.quitting
     }
+
+    /// A Windows notification that is not a chat message: the clips reminder ("Alt+C salva os
+    /// últimos N s"). The autotests only record it.
+    pub fn balloon(&mut self, title: &str, body: &str) {
+        self.stats.balloons += 1;
+        tracing::info!(title = %title, "windows notification");
+        if self.real_effects {
+            if let Some(t) = &self.tray {
+                t.balloon(title, body);
+            }
+        }
+        self.stats.last_balloon = Some((title.to_string(), body.to_string()));
+    }
 }
 
 // ---------------------------------------------------------------- the app side

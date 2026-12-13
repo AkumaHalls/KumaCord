@@ -15,13 +15,19 @@ mod camera_cfg;
 mod conn_info;
 mod chat_images;
 mod clipboard;
+mod clips;
+mod clips_player;
+mod clips_share;
+mod clips_ui;
 mod context_menu;
 mod e2ee;
 mod filedlg;
 mod forms;
 mod game_icons;
+mod game_integrations;
 mod games;
 mod host;
+mod hotkey;
 mod layout;
 mod launcher;
 mod links;
@@ -42,6 +48,7 @@ mod theme;
 mod tray;
 mod ui_kit;
 mod update;
+mod whats_new;
 #[cfg(target_os = "macos")]
 mod video_gl;
 mod voice_fx;
@@ -199,6 +206,8 @@ fn main() {
             "audio-c" => Role::AudioC,
             "mod-a" => Role::ModA,
             "mod-b" => Role::ModB,
+            "modx-a" => Role::ModxA,
+            "modx-b" => Role::ModxB,
             "avatar-a" => Role::AvatarA,
             "avatar-b" => Role::AvatarB,
             "profile-a" => Role::ProfileA,
@@ -238,6 +247,12 @@ fn main() {
             "shots3b-host" => Role::Shots3bHost,
             "calladex" => Role::Calladex,
             "mac-view" => Role::MacView,
+            "clips-a" => Role::ClipsA,
+            "clips-g" => Role::ClipsG,
+            "clips-p" => Role::ClipsP,
+            "clips-s" => Role::ClipsS,
+            "clips-e" => Role::ClipsE,            "clips-b" => Role::ClipsB,
+            "clips-w" => Role::ClipsW,
             _ => Role::Idle,
         };
         tracing::info!(role = r, own_settings_dir = args.settings_dir.is_some(), "AUTOTEST mode (the real settings are not read or written)");
@@ -281,6 +296,46 @@ fn main() {
         // so an unattended test can never make a noise.
         settings.alerts.enabled = std::env::var("VOX_NO_PLAYBACK").is_ok_and(|v| !v.is_empty() && v != "0");
         settings.alerts.presence = true;
+        if args.autotest.as_deref() == Some("clips-a") {
+            // The clips run turns the feature on and drives start/stop itself (there is no game
+            // to detect); the files land in its own `--settings-dir`.
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+            settings.clips.length_ms = 30_000;
+        }
+        if args.autotest.as_deref() == Some("clips-e") {
+            // The game-event run records locally and posts a CS2 state payload to the endpoint.
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+            settings.clips.length_ms = 30_000;
+            settings.clips.game_events = true;
+            settings.clips.game_cs2 = true;
+            settings.clips.game_dota2 = false;
+            settings.clips.game_league = false;
+            settings.clips.game_rocket_league = false;
+        }
+        if args.autotest.as_deref() == Some("clips-g") {
+            // The gallery run only reads and edits its own folder.
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+        }
+        if args.autotest.as_deref() == Some("clips-p") {
+            // The player run records its own clip first, then edits it (no game to detect).
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+            settings.clips.length_ms = 30_000;
+        }
+        if args.autotest.as_deref() == Some("clips-b") {
+            // The share run records its own clip first, then sends it in a DM (no game to detect).
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+            settings.clips.length_ms = 30_000;
+        }
+        if args.autotest.as_deref() == Some("clips-w") {
+            // The "O que há de novo" run starts as if the previous version had been seen, so the
+            // screen opens (and the running version is stamped).
+            settings.last_seen_version = Some("1.9.3".into());
+        }
         if std::env::var_os("VOX_AUTOTEST_SHOT_DIR").is_some() {
             // Design-review screenshots: never "Ausente" just because the PC happens to be idle.
             settings.profile.idle_away_minutes = 0;

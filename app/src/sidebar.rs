@@ -456,6 +456,7 @@ impl App {
         self.sidebar_rows.clear();
         let open = self.open_in_center();
         self.dm_sidebar(ui);
+        self.clips_sidebar_row(ui);
         // v1.2: only those who may reorder get a grabbable row; a member cannot reorder anyway.
         // An older hub has no structure endpoint, so its rows are not grabbable either — dragging
         // one would be refused with a 404 nobody can act on (the flag gates the whole feature, the

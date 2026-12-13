@@ -237,6 +237,9 @@ pub enum AdminCmd {
     Ban { user: User, reason: String },
     /// v1.1: remove the ban.
     Unban { user: UserId },
+    /// v2.0: erase the account for good (the name stays reserved as a tombstone). Admin+ only,
+    /// and only somebody the caller outranks.
+    DeleteAccount { user: User },
     /// v1.1: create a role (the reply carries it with the id). v1.3: the whole draft, so the
     /// editor's display fields (`hoist`, `mentionable`, the emoji) travel with it.
     CreateCustomRole { role: CustomRole },
@@ -332,6 +335,7 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::SetBadges { user, flags } => hub.set_badges(user, flags).await.map(|_| AdminReply::Done),
         C::Ban { user, reason } => hub.ban_user(user.id, &reason).await.map(|_| AdminReply::Done),
         C::Unban { user } => hub.unban_user(user).await.map(|_| AdminReply::Done),
+        C::DeleteAccount { user } => hub.delete_user(user.id).await.map(|_| AdminReply::Done),
         C::CreateCustomRole { role } => hub.create_custom_role(&role_request(&role)).await.map(AdminReply::CustomRole),
         C::UpdateCustomRole { role } => hub.update_custom_role(role.id, &role_request(&role)).await.map(|_| AdminReply::Done),
         C::DeleteCustomRole { id } => hub.delete_custom_role(id).await.map(|_| AdminReply::Done),
@@ -523,6 +527,8 @@ pub struct RolesUi {
     pub confirm_reset: Option<User>,
     /// v1.1: "Banir..." of this person, open as a dialog (the reason is typed inside).
     pub confirm_ban: Option<User>,
+    /// v2.0: "Excluir conta..." of this person, open as a dialog (the last word, no undo).
+    pub confirm_delete_account: Option<User>,
     /// "Transferir posse do servidor": waiting for the owner's confirmation for this person.
     pub confirm_transfer: Option<User>,
     // "Reivindicar servidor" (a server with no owner).
@@ -1001,7 +1007,14 @@ impl App {
                 self.roles.reset_code = Some((user.username, code));
                 self.admin(AdminCmd::ListUsers);
             }
-            (AdminCmd::SetRole { .. } | AdminCmd::Mute { .. }, _) if self.roles.server_open => self.admin(AdminCmd::ListUsers),
+            // v2.0: Ban/Unban/DeleteAccount change a row of the list (the ban pill, the name);
+            // without the refresh the member stayed listed as if nothing had happened.
+            (AdminCmd::SetRole { .. } | AdminCmd::Mute { .. } | AdminCmd::Ban { .. } | AdminCmd::Unban { .. }, _) if self.roles.server_open => self.admin(AdminCmd::ListUsers),
+            (AdminCmd::DeleteAccount { user }, _) => {
+                self.notice = Some(format!("Conta de {} excluída. O nome fica reservado e não pode ser usado de novo.", user.username));
+                self.roles.confirm_delete_account = None;
+                self.admin(AdminCmd::ListUsers);
+            }
             (AdminCmd::CreateChannel { .. }, _) => {
                 self.roles.new_channel.clear();
                 self.roles.new_access = AccessDraft::default();
@@ -1282,13 +1295,21 @@ impl App {
 
     /// Any of the server window's confirmations is up.
     fn server_confirming(&self) -> bool {
-        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_delete_emoji.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.host_confirming()
+        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_delete_emoji.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.roles.confirm_ban.is_some() || self.roles.confirm_delete_account.is_some() || self.host_confirming()
     }
 
     /// "Servidor": the Discord-like settings of the server (Admin and Dono). A page list on the
     /// left ("Membros e cargos", "Canais", "Convites", "Registro de moderação", "Configurações do
     /// servidor"), the open page on the right; its confirmations float over it.
     pub fn server_settings_window(&mut self, ctx: &egui::Context) {
+        self.server_settings_body(ctx);
+        // v2.0: "Banir..." and "Excluir conta..." live in the person menu too, which is drawn
+        // with this window closed — their dialogs must still appear. Drawn after the window so
+        // they sit above it, as the other confirmations always did.
+        self.server_confirmations(ctx);
+    }
+
+    fn server_settings_body(&mut self, ctx: &egui::Context) {
         if !self.roles.server_open {
             return;
         }
@@ -1355,7 +1376,6 @@ impl App {
                 self.admin(AdminCmd::Audit { before: None });
             }
         }
-        self.server_confirmations(ctx);
         if !open {
             self.roles.server_open = false;
             self.roles.reset_code = None;
@@ -1470,6 +1490,22 @@ impl App {
                     let _ = ctx.data_mut(|d| d.remove::<String>(reason_id));
                     self.roles.confirm_ban = None;
                 }
+                None => {}
+            }
+        } else if let Some(u) = self.roles.confirm_delete_account.clone() {
+            // v2.0: the final one — no undo, so the dialog says exactly what survives.
+            match ui_kit::confirm(ctx, "server_delete_account", "Excluir conta", "Excluir conta", Kind::Danger, true, |ui| {
+                ui_kit::body_text(ui, format!("Excluir a conta de {} para sempre?", u.shown_name()));
+                ui_kit::hint(
+                    ui,
+                    "Some a senha, a foto, o banner e o perfil, e a pessoa é desconectada na hora. As mensagens antigas ficam (como \"Conta excluída\") e o nome não pode ser usado de novo. Não dá para desfazer.",
+                );
+            }) {
+                Some(true) => {
+                    self.roles.confirm_delete_account = None;
+                    self.admin(AdminCmd::DeleteAccount { user: u });
+                }
+                Some(false) => self.roles.confirm_delete_account = None,
                 None => {}
             }
         }
@@ -1739,6 +1775,14 @@ impl App {
                     any = true;
                     if ui_kit::menu_item(ui, ph::PROHIBIT, "Banir...", true, None) {
                         self.roles.confirm_ban = Some(m.user.clone());
+                        ui.close();
+                    }
+                }
+                // v2.0: erase the account for good (Admin+ only, and only somebody below me).
+                if mine.can_admin() && !me && theirs != Role::Owner && mine.outranks(theirs) {
+                    any = true;
+                    if ui_kit::menu_item(ui, ph::TRASH, "Excluir conta...", true, None) {
+                        self.roles.confirm_delete_account = Some(m.user.clone());
                         ui.close();
                     }
                 }

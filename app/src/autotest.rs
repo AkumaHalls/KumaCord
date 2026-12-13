@@ -48,6 +48,11 @@ pub enum Role {
     /// B checks that its own UI follows (see `autotest_roles.rs`).
     ModA,
     ModB,
+    /// v2.0 moderation beyond item 12: A (owner) bans B and checks the pill appears in the
+    /// member list without a manual refresh, unbans (B logs in again), then deletes B's account;
+    /// B checks the ban refusal, the comeback and the final "account deleted" refusal.
+    ModxA,
+    ModxB,
     /// Profile pictures: A sets a generated picture and removes it again, B checks that it shows
     /// on the call tile, the sidebar, the online list and the chat (see `autotest_avatars.rs`).
     AvatarA,
@@ -137,6 +142,28 @@ pub enum Role {
     /// v1.1 macOS (M2): watch a stream drawn by the app itself, pinned, fullscreen, popped out and
     /// back (see `autotest_macview.rs`). Partner: anyone live (`vox-cli share h264file`).
     MacView,
+    /// v2.0 clips: the local rolling capture of the primary monitor, a save through the same
+    /// command Alt+C sends and the file, thumbnail and toast it leaves (see `autotest_clips.rs`).
+    ClipsA,
+    /// The local gallery: a clip in the folder is listed, favorited, renamed and deleted
+    /// (see `autotest_clips.rs`).
+    ClipsG,
+    /// The player and the editor: a recorded clip is played, trimmed, titled and exported
+    /// (see `autotest_clips.rs`).
+    ClipsP,
+    /// v2.0 clips settings: Settings → Clipes (screenshot), the onboarding panel turning the
+    /// feature on, the persisted file and the gallery after it (see `autotest_clips.rs`).
+    ClipsS,
+    /// v2.0 clips: sharing a recorded clip in a DM (sealed), the stored card, a peer's download
+    /// and a third person's 404, then the received clip in the player (see `autotest_clips.rs`).
+    ClipsB,
+    /// v2.0: "O que há de novo" opening once after a version change, the stamped
+    /// `last_seen_version`, "Começar" closing it and "Ver novidades" reopening it.
+    ClipsW,
+    /// v2.0 clips: a real HTTP game-state payload (the same the CS2 `.cfg` sends) reaches the
+    /// local endpoint, becomes a game event and saves an automatic clip after the post-roll
+    /// (see `autotest_clips.rs`).
+    ClipsE,
 }
 
 #[path = "autotest_roles.rs"]
@@ -193,6 +220,8 @@ mod stagetest;
 mod shots3b;
 #[path = "autotest_macview.rs"]
 mod macview;
+#[path = "autotest_clips.rs"]
+mod clipsrun;
 
 /// Command-line parameters of an autotest run.
 #[derive(Default)]
@@ -284,6 +313,8 @@ pub struct Auto {
     ao: AoState,
     /// Roles `mod-a` / `mod-b` (item 12).
     item12: item12::State,
+    /// Roles `modx-a` / `modx-b` (v2.0: ban, unban, delete account).
+    modx: item12::ModxState,
     /// Roles `avatar-a` / `avatar-b`.
     avatar: avatar::State,
     /// Roles `profile-a` / `profile-b`.
@@ -321,6 +352,8 @@ pub struct Auto {
     /// Role `stage-b`.
     stage: stagetest::State,
     s3b: shots3b::State,
+    /// Roles `clips-a` / `clips-g` / `clips-p` / `clips-b` (see `autotest_clips.rs`).
+    clipsrun: clipsrun::State,
 }
 
 impl Auto {
@@ -366,6 +399,7 @@ impl Auto {
             mb_at: Instant::now(),
             ao: AoState::default(),
             item12: item12::State::default(),
+            modx: item12::ModxState::default(),
             avatar: avatar::State::default(),
             profile: profiles::State::default(),
             sound: sound::State::default(),
@@ -383,6 +417,7 @@ impl Auto {
             nav: navtest::State::default(),
             stage: stagetest::State::default(),
             s3b: shots3b::State::default(),
+            clipsrun: clipsrun::State::default(),
         }
     }
 
@@ -477,6 +512,8 @@ impl Auto {
             Role::AudioC => self.run_audio_c(app),
             Role::ModA => self.run_mod_a(app),
             Role::ModB => self.run_mod_b(app),
+            Role::ModxA => self.run_modx_a(app),
+            Role::ModxB => self.run_modx_b(app),
             Role::AvatarA => self.run_avatar_a(app),
             Role::AvatarB => self.run_avatar_b(app),
             Role::ProfileA => self.run_profile_a(app),
@@ -516,6 +553,13 @@ impl Auto {
             Role::Shots3bHost => self.run_shots3b_host(app),
             Role::Calladex => self.run_calladex(app),
             Role::MacView => self.run_mac_view(app),
+            Role::ClipsA => self.run_clips_a(app),
+            Role::ClipsG => self.run_clips_g(app),
+            Role::ClipsP => self.run_clips_p(app),
+            Role::ClipsS => self.run_clips_s(app),
+            Role::ClipsE => self.run_clips_e(app),
+            Role::ClipsB => self.run_clips_b(app),
+            Role::ClipsW => self.run_clips_w(app),
         }
     }
 

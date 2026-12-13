@@ -153,6 +153,8 @@ pub struct ListOut {
     pub open_profile: Option<User>,
     pub open_menu: Option<(User, egui::Pos2)>,
     pub open_image: Option<(Vec<Attachment>, usize)>,
+    /// A clip card was clicked: download it and open the player.
+    pub open_clip: Option<Attachment>,
     pub load_older: Option<i64>,
 }
 
@@ -242,8 +244,19 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
                         };
                         chat_extras::message_text(ui, p.chatx, p.emoji, spec.target, m.id(), caption, ids, everyone, me);
                     }
-                    if let Some(i) = crate::chat_images::show_attachments(ui, p.images, m.attachments(), p.auto_images, images_settled) {
-                        out.open_image = Some((m.attachments().to_vec(), i));
+                    if !m.attachments().is_empty() {
+                        // Clips get a card of their own (a frame, the length, a play badge); the
+                        // rest is the image grid, whose indices count images only.
+                        let clips: Vec<Attachment> = m.attachments().iter().filter(|a| a.is_clip()).cloned().collect();
+                        let images: Vec<Attachment> = m.attachments().iter().filter(|a| !a.is_clip()).cloned().collect();
+                        for a in &clips {
+                            if crate::chat_images::show_clip_card(ui, p.images, a, p.auto_images, images_settled) {
+                                out.open_clip = Some(a.clone());
+                            }
+                        }
+                        if let Some(i) = crate::chat_images::show_attachments(ui, p.images, &images, p.auto_images, images_settled) {
+                            out.open_image = Some((images, i));
+                        }
                     }
                     if p.previews_on {
                         let band = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top), egui::pos2(ui.max_rect().right(), ui.cursor().top().max(top + 1.0)));
@@ -340,6 +353,9 @@ impl App {
         self.chat_acts(target, out.acts);
         if let Some((items, i)) = out.open_image {
             self.open_viewer(items, i);
+        }
+        if let Some(att) = out.open_clip {
+            self.open_clip_attachment(att);
         }
         self.pump_images();
         if let Some(author) = out.open_profile {

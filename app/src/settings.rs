@@ -126,11 +126,221 @@ impl UserAudioPref {
     }
 }
 
+/// "Resolução" of the clip: the rolling capture's canvas (the recorder downscales to fit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipResolution {
+    P720,
+    #[default]
+    P1080,
+}
+
+impl ClipResolution {
+    pub const ALL: [ClipResolution; 2] = [ClipResolution::P720, ClipResolution::P1080];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipResolution::P720 => "720p",
+            ClipResolution::P1080 => "1080p",
+        }
+    }
+
+    /// The largest frame the recorder keeps, keeping the source's aspect.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            ClipResolution::P720 => (1280, 720),
+            ClipResolution::P1080 => (1920, 1080),
+        }
+    }
+
+    /// The bitrate the "Qualidade" percentage scales (30 fps).
+    fn base_bitrate(self) -> u32 {
+        match self {
+            ClipResolution::P720 => 3_500_000,
+            ClipResolution::P1080 => 6_000_000,
+        }
+    }
+}
+
+/// "Auto-exclusão": old clips leave the folder on their own. Favorites and shared clips are
+/// never touched (the library enforces that, not this block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDeleteSettings {
+    pub enabled: bool,
+    /// 7 / 14 / 30 days.
+    pub days: u32,
+    /// Only clips the automatic detector saved.
+    pub auto_only: bool,
+}
+
+impl Default for AutoDeleteSettings {
+    fn default() -> Self {
+        Self { enabled: false, days: 30, auto_only: false }
+    }
+}
+
+impl AutoDeleteSettings {
+    pub const DAYS: [u32; 3] = [7, 14, 30];
+
+    /// The library's cleanup policy (`None`: the switch is off).
+    pub fn policy(&self) -> Option<vox_client_core::clips::PrunePolicy> {
+        self.enabled.then(|| vox_client_core::clips::PrunePolicy {
+            max_age_days: Some(self.days.clamp(1, 365)),
+            max_total_bytes: None,
+            scope: if self.auto_only {
+                vox_client_core::clips::PruneScope::Automatic
+            } else {
+                vox_client_core::clips::PruneScope::All
+            },
+        })
+    }
+}
+
+/// `Alt+<key>` is the clips keybind (Discord's default); push-to-talk needs the bare key, so a
+/// clip key equal to the PTT key would fight it.
+pub fn clip_hotkey_conflicts(vk: u32, ptt_enabled: bool, ptt_vk: u32) -> bool {
+    ptt_enabled && vk != 0 && vk == ptt_vk
+}
+
+/// Local clips (Discord's Clips): off until the user accepts the invitation. Everything is
+/// recorded, kept and shared from this machine; nothing is uploaded by itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipsSettings {
+    pub enabled: bool,
+    /// Start the rolling capture when a game is detected and stop it when the game closes.
+    pub auto: bool,
+    /// How much a clip keeps: 30 s / 1 min / 2 min.
+    pub length_ms: u64,
+    pub resolution: ClipResolution,
+    /// 30 or 60.
+    pub fps: u32,
+    /// "Qualidade": percentage of the resolution's base bitrate (50..=100).
+    pub bitrate_pct: u32,
+    pub record_mic: bool,
+    pub record_voice: bool,
+    pub record_app: bool,
+    /// Record the rest of the system when the game's process tree produces no sound.
+    pub audio_fallback: bool,
+    /// "Clipes automáticos": save a clip when the detector hears a highlight.
+    pub autoclip: bool,
+    /// Which highlights the detector saves: a laugh, a shout.
+    pub auto_laugh: bool,
+    pub auto_shout: bool,
+    /// In-game events, like Discord's Auto Clips: a kill, an ace, a bomb, a goal. The per-game
+    /// switches decide which local integrations run.
+    pub game_events: bool,
+    pub game_cs2: bool,
+    pub game_dota2: bool,
+    pub game_league: bool,
+    pub game_rocket_league: bool,
+    /// The clips folder (`None`: `<data>/clips`).
+    pub dir: Option<String>,
+    /// The clip keybind: Alt + this virtual-key code (VK_C, `C`, by default).
+    pub hotkey_vk: u32,
+    /// The key's name as Windows spells it ("C", "F5"), for the settings and the reminder.
+    pub hotkey_name: String,
+    /// "Lembretes": a Windows notification when the capture starts.
+    pub reminders: bool,
+    pub auto_delete: AutoDeleteSettings,
+    /// The invitation to turn clips on was already shown (once per installation).
+    pub prompted: bool,
+}
+
+impl Default for ClipsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto: true,
+            length_ms: 30_000,
+            resolution: ClipResolution::P1080,
+            fps: 30,
+            bitrate_pct: 75,
+            record_mic: true,
+            record_voice: true,
+            record_app: true,
+            audio_fallback: true,
+            autoclip: false,
+            auto_laugh: true,
+            auto_shout: true,
+            game_events: true,
+            game_cs2: true,
+            game_dota2: true,
+            game_league: true,
+            game_rocket_league: true,
+            dir: None,
+            hotkey_vk: 0x43,
+            hotkey_name: "C".into(),
+            reminders: true,
+            auto_delete: AutoDeleteSettings::default(),
+            prompted: false,
+        }
+    }
+}
+
+impl ClipsSettings {
+    /// The folder clips are saved to. Created by the recorder on the first save.
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.dir.clone().map(PathBuf::from).or_else(|| dir().map(|d| d.join("clips")))
+    }
+
+    /// "30 s" / "1 min" / "2 min": the settings combo and the reminder.
+    pub fn length_label(&self) -> String {
+        match self.length_ms {
+            0..=45_000 => "30 s".into(),
+            45_001..=90_000 => "1 min".into(),
+            _ => "2 min".into(),
+        }
+    }
+
+    /// "Alt+C" (the same spelling the reminder and the empty state use).
+    pub fn hotkey_label(&self) -> String {
+        if self.hotkey_vk == 0 {
+            "Alt+C".into()
+        } else if self.hotkey_name.is_empty() {
+            format!("Alt+{}", self.hotkey_vk)
+        } else {
+            format!("Alt+{}", self.hotkey_name)
+        }
+    }
+
+    /// The settings as the capture service wants them.
+    pub fn to_service(&self) -> Option<vox_client_core::ClipsConfig> {
+        let mut cfg = vox_client_core::ClipsConfig::new(self.folder()?);
+        let (max_w, max_h) = self.resolution.size();
+        cfg.length_ms = self.length_ms.clamp(5_000, 300_000);
+        cfg.max_width = max_w;
+        cfg.max_height = max_h;
+        cfg.fps = if self.fps >= 45 { 60 } else { 30 };
+        cfg.bitrate_bps = (u64::from(self.resolution.base_bitrate()) * u64::from(self.bitrate_pct.clamp(50, 100)) / 100) as u32;
+        cfg.record_mic = self.record_mic;
+        cfg.record_voice = self.record_voice;
+        cfg.record_app = self.record_app;
+        cfg.audio_fallback = self.audio_fallback;
+        cfg.auto_clip = self.autoclip;
+        cfg.auto_laugh = self.auto_laugh;
+        cfg.auto_shout = self.auto_shout;
+        cfg.game_events = self.game_events_config();
+        Some(cfg)
+    }
+
+    /// The four in-game integrations, as the listeners read them.
+    pub fn game_events_config(&self) -> vox_client_core::clips::GameEventsConfig {
+        vox_client_core::clips::GameEventsConfig {
+            enabled: self.enabled && self.game_events,
+            cs2: self.game_cs2,
+            dota2: self.game_dota2,
+            league: self.game_league,
+            rocket_league: self.game_rocket_league,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub server: String,
-    pub username: String,
+    pub server: String,    pub username: String,
     pub remember_password: bool,
     /// DPAPI-encrypted server password, hex encoded. Only present with `remember_password`.
     pub password_enc: Option<String>,
@@ -238,6 +448,11 @@ pub struct Settings {
     /// carência é devolvida — para a atualização obrigatória não prender o app
     /// num laço de "instalar → falhar → instalar" a cada abertura.
     pub update_attempt: Option<(String, u64)>,
+    /// v2.0: the version whose "O que há de novo" was already seen (`whats_new.rs`). Absent on a
+    /// first install (the screen does not open; the version is recorded). Older files get None.
+    pub last_seen_version: Option<String>,
+    /// Local clips (`clips.rs`): off by default, invited when a game is detected.
+    pub clips: ClipsSettings,
     /// "Seus servidores salvos" (v0.9.1). Kept in `servers.json` next to this file, not in it: an
     /// older app rewrites settings.json without it (see `servers.rs`). `server`, `username`,
     /// `remember_password` and `password_enc` above mirror its most recently used entry.
@@ -295,6 +510,8 @@ impl Default for Settings {
             theme: crate::theme::Mode::Dark,
             update_first_seen: None,
             update_attempt: None,
+            last_seen_version: None,
+            clips: ClipsSettings::default(),
             servers: Default::default(),
         }
     }
@@ -781,6 +998,50 @@ pub fn keychain_gc() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clips block of an old settings.json gets Discord's defaults; the quality knobs reach
+    /// the capture config; the keybind refuses a PTT key.
+    #[test]
+    fn clips_defaults_and_the_quality_knobs() {
+        let old: Settings = serde_json::from_str(r#"{"server":"h","username":"ana"}"#).unwrap();
+        let c = &old.clips;
+        assert!(!c.enabled && !c.prompted);
+        assert_eq!(c.length_ms, 30_000);
+        assert_eq!(c.resolution, ClipResolution::P1080);
+        assert_eq!((c.fps, c.bitrate_pct), (30, 75));
+        assert!(c.reminders && c.record_mic && c.record_voice && c.record_app && c.audio_fallback);
+        assert_eq!(c.hotkey_vk, 0x43);
+        assert_eq!(c.hotkey_label(), "Alt+C");
+        assert_eq!(c.length_label(), "30 s");
+        assert!(!c.auto_delete.enabled);
+
+        let cfg = c.to_service().expect("the default folder resolves");
+        assert_eq!((cfg.max_width, cfg.max_height), (1920, 1080));
+        assert_eq!(cfg.bitrate_bps, 4_500_000);
+        // The automatic detector is off until the user asks for it, and then hears both kinds.
+        assert!(!c.autoclip && c.auto_laugh && c.auto_shout);
+        assert!(!cfg.auto_clip && cfg.auto_laugh && cfg.auto_shout);
+
+        let mut p720 = c.clone();
+        p720.resolution = ClipResolution::P720;
+        p720.fps = 60;
+        p720.bitrate_pct = 100;
+        let cfg = p720.to_service().unwrap();
+        assert_eq!((cfg.max_width, cfg.max_height, cfg.fps), (1280, 720, 60));
+        assert_eq!(cfg.bitrate_bps, 3_500_000);
+
+        // The cleanup policy only exists while the switch is on, and honors "só os automáticos".
+        assert!(c.auto_delete.policy().is_none());
+        let ad = AutoDeleteSettings { enabled: true, days: 14, auto_only: true };
+        let policy = ad.policy().unwrap();
+        assert_eq!(policy.max_age_days, Some(14));
+        assert_eq!(policy.scope, vox_client_core::clips::PruneScope::Automatic);
+
+        // Alt+C while push-to-talk owns C: refused.
+        assert!(clip_hotkey_conflicts(0x43, true, 0x43));
+        assert!(!clip_hotkey_conflicts(0x43, false, 0x43));
+        assert!(!clip_hotkey_conflicts(0x43, true, 0x56));
+    }
 
     #[test]
     fn the_preview_of_my_own_live_is_on_by_default_and_old_files_get_that() {

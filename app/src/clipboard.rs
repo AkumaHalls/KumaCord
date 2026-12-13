@@ -261,6 +261,28 @@ mod win {
         let ok_png = fmt != 0 && put(fmt, png);
         if ok_dib || ok_png { Ok(()) } else { Err("Não deu para copiar a imagem.".into()) }
     }
+
+    /// Copy files (`CF_HDROP`), so Explorer's "Colar" paste them.
+    pub fn write_files(owner: isize, paths: &[PathBuf]) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut text: Vec<u16> = Vec::new();
+        for p in paths {
+            text.extend(p.as_os_str().encode_wide());
+            text.push(0);
+        }
+        text.push(0);
+        let mut data = vec![0u8; 20 + text.len() * 2];
+        // DROPFILES: pFiles (offset of the list), pt, fNC, fWide.
+        data[0..4].copy_from_slice(&20u32.to_le_bytes());
+        data[16..20].copy_from_slice(&1u32.to_le_bytes());
+        for (i, c) in text.iter().enumerate() {
+            data[20 + i * 2..22 + i * 2].copy_from_slice(&c.to_le_bytes());
+        }
+        let Some(_open) = Open::new(owner) else { return Err("A área de transferência está ocupada.".into()) };
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() };
+        if put(u32::from(CF_HDROP), &data) { Ok(()) } else { Err("Não deu para copiar o arquivo.".into()) }
+    }
 }
 
 /// Start noticing Ctrl+V in the main window.
@@ -301,6 +323,17 @@ pub fn write_image(owner: isize, img: &RgbaImage) -> Result<(), String> {
     {
         let _ = (owner, dib, png);
         Err(format!("Copiar imagem: {}.", crate::platform::SOON_MAC.to_lowercase()))
+    }
+}
+
+/// "Copiar arquivo": the clip on the clipboard as a file, for Explorer or the chat box.
+pub fn write_files(owner: isize, paths: &[std::path::PathBuf]) -> Result<(), String> {
+    #[cfg(windows)]
+    return win::write_files(owner, paths);
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, paths);
+        Err(format!("Copiar arquivo: {}.", crate::platform::SOON_MAC.to_lowercase()))
     }
 }
 

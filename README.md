@@ -96,6 +96,16 @@ Build (macOS, Apple Silicon): `cargo build --release -p voxhub-app` → `target/
 
 Entrar: **só o nome** (servidor aberto — o caso padrão do KumaCord; não existe campo de senha no fluxo) ou colar um **convite** `vox1-...` (o convite carrega só o token — o endereço continua sendo o fixo; convite de outro servidor simplesmente não autentica). Se o dono **colocar** uma `server_password` no servidor, o app passa a pedi-la na entrada (e só aí o campo aparece). Admins criam convites dentro do app (*Convidar*), com expiração, limite de usos e revogação.
 
+### Clipes
+
+O KumaCord guarda os últimos segundos do que aconteceu na tela e salva o clipe **nesta máquina**. A pasta é escolhida em *Configurações → Clipes* (o padrão é uma pasta `KumaCord` dentro de Vídeos). Com um jogo aberto — ou com *Iniciar com os jogos* ligado —, o atalho (padrão `Alt+C`, configurável) salva o trecho; o app recusa uma tecla que já seja o push-to-talk. Os formatos são MP4 (H.264 + AAC), com o áudio do jogo, da chamada e do microfone em faixas separadas.
+
+- **Nada sai do PC sem você mandar.** O clipe só sobe quando é compartilhado num canal ou numa conversa.
+- **Compartilhar:** o card do clipe pode ir para um canal ou uma DM. Em DM o arquivo é selado com a mesma criptografia das mensagens; o outro lado baixa direto do card e vê no player.
+- **Editar:** o player abre pelo card; corte, enquadramento, título e exportação (com ou sem reencode) ficam no editor. O player/editor usa o Media Foundation no Windows; o arquivo exportado abre em qualquer player.
+- **Clipes automáticos:** o detector escuta risadas e gritos no microfone e na voz da chamada (o áudio do jogo é ignorado de propósito), salva sozinho com o selo **AUTO** e mostra um resumo no fim da sessão. São no máximo 20 por sessão, com 30 s entre um e outro, e tudo pode ser desligado na mesma página.
+- **O que há de novo:** depois de uma atualização, a tela com as mudanças abre uma vez; ela volta em *Configurações → Sobre → Ver novidades*. Numa instalação nova ela não aparece.
+
 ## Segurança (leia antes de expor na internet)
 
 - **Ponha TLS na frente do hub e do LiveKit.** O app fala `https://`/`wss://`; as portas do `docker-compose.yml` são HTTP/`ws://` puro e devem ficar atrás de um proxy (Caddy, Traefik, nginx):

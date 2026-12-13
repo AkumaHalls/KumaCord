@@ -47,7 +47,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::audio::device::{new_voice_apm, AudioIo, MicConfig, MicSink, PlaybackConfig};
+use crate::audio::device::{new_voice_apm, AudioIo, MicConfig, MicSink, MicTap, PlaybackConfig};
 use crate::audio::{AlertKind, AudioPrefs, Mixer, NoiseControl, SourceId, UserAudio, VoiceGate, MIX_CHANNELS, MIX_RATE};
 use crate::audio::sine::SineGenerator;
 use crate::golive::publish::{paced, ProducerThread};
@@ -465,6 +465,10 @@ struct Inner {
     mic_unavailable: AtomicBool,
     volume: Arc<AtomicU32>,
     mixer: Arc<Mixer>,
+    /// Clip recording taps (v1.2): the microphone track and the room-voice track. They exist from
+    /// the start and are empty until the clips service attaches, so recording can be switched on
+    /// without restarting the audio devices.
+    mic_tap: MicTap,
     /// No output device was asked for (`VoiceConfig::playback == false`): somebody pulls the mix
     /// by hand ([`VoiceSession::pull_playback_block`]), so soundboard clips may be queued.
     headless: bool,
@@ -614,6 +618,7 @@ impl VoiceSession {
             mic_unavailable: AtomicBool::new(false),
             volume: Arc::new(AtomicU32::new(cfg.output_volume.unwrap_or(1.0).clamp(0.0, 2.0).to_bits())),
             mixer: mixer.clone(),
+            mic_tap: MicTap::default(),
             headless: !cfg.playback,
             gate: cfg.gate.clone().unwrap_or_default(),
             prefs,
@@ -733,6 +738,7 @@ impl VoiceSession {
                 counters: counters.clone(),
                 gate: inner.gate.clone(),
                 noise: noise.clone(),
+                tap: inner.mic_tap.clone(),
             }),
             _ => None,
         };
@@ -1047,6 +1053,12 @@ impl VoiceSession {
     /// The playback mixer, for headless tests that pull the mix themselves.
     pub fn playback_mixer(&self) -> Arc<Mixer> {
         self.inner.mixer.clone()
+    }
+
+    /// The clip microphone tap: the processed mic chunks exactly as they go to the room. Empty
+    /// until the clips service attaches a sink.
+    pub fn mic_tap(&self) -> MicTap {
+        self.inner.mic_tap.clone()
     }
 
     /// The speakers are open (alerts and voices can be heard).

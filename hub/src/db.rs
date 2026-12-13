@@ -185,6 +185,9 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // rides on every `User` — see `avatar::store`, the only writer.
         ("avatar_animated", "INTEGER NOT NULL DEFAULT 0"),
         ("banner_animated", "INTEGER NOT NULL DEFAULT 0"),
+        // v2.0: the account was deleted by the owner. The row stays as a tombstone so the name
+        // can never be used again and the messages keep an author ("Conta excluída").
+        ("deleted", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !has_column(&tx, "users", column)? {
             tx.execute_batch(&format!("ALTER TABLE users ADD COLUMN {column} {decl}"))?;
@@ -373,6 +376,9 @@ pub struct UserRow {
     /// The effective badge flags (automatic rules OR the admin's grants), materialized in
     /// the `users.badges` column by [`recompute_badges`] — the wire reads them from here.
     pub badges: u64,
+    /// The owner deleted the account (v2.0): a tombstone. The name stays reserved, the profile is
+    /// gone and the login never gets past the refusal in `api::login`.
+    pub deleted: bool,
 }
 
 /// `owner` is `config.toml`'s owner name (empty = none); it is compared like SQLite's NOCASE.
@@ -410,6 +416,11 @@ impl UserRow {
     }
 
     pub fn user(&self, owner: &str) -> User {
+        // v2.0: a deleted account is the tombstone the rest of the hub already shows: no name,
+        // no picture, no role. The messages written before keep this author.
+        if self.deleted {
+            return User { id: self.id, username: "Conta excluída".into(), role: vox_proto::Role::Member, flags: 0, role_ids: Vec::new(), avatar: None, display_name: None, banner: None, avatar_animated: false, banner_animated: false };
+        }
         // v1.1: `role_ids` is filled by the callers that know the database (login, the
         // admin lists); a bare row keeps the default of none.
         User { id: self.id, username: self.username.clone(), role: self.role(owner), flags: self.badges, role_ids: Vec::new(), avatar: self.avatar.clone(), display_name: self.display_name.clone(), banner: self.banner_version.clone(), avatar_animated: self.avatar_animated, banner_animated: self.banner_animated }
@@ -420,7 +431,7 @@ impl UserRow {
     }
 }
 
-const USER_COLS: &str = "u.id, u.username, u.role, u.password_hash, u.reset_hash, u.reset_expires_ms, u.server_muted, u.created_at_ms, u.avatar_version, u.display_name, u.banner_version, u.badges, u.avatar_animated, u.banner_animated";
+const USER_COLS: &str = "u.id, u.username, u.role, u.password_hash, u.reset_hash, u.reset_expires_ms, u.server_muted, u.created_at_ms, u.avatar_version, u.display_name, u.banner_version, u.badges, u.avatar_animated, u.banner_animated, u.deleted";
 
 fn user_row(r: &rusqlite::Row) -> rusqlite::Result<UserRow> {
     Ok(UserRow {
@@ -439,6 +450,7 @@ fn user_row(r: &rusqlite::Row) -> rusqlite::Result<UserRow> {
         // Last, so the indices above never shift when a column is added here.
         avatar_animated: r.get::<_, i64>(12)? != 0,
         banner_animated: r.get::<_, i64>(13)? != 0,
+        deleted: r.get::<_, i64>(14)? != 0,
     })
 }
 
@@ -451,7 +463,8 @@ pub fn get_user(conn: &Connection, id: UserId) -> rusqlite::Result<Option<UserRo
 }
 
 pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<UserRow>> {
-    let mut st = conn.prepare(&format!("SELECT {USER_COLS} FROM users u ORDER BY u.username COLLATE NOCASE"))?;
+    // v2.0: deleted accounts are tombstones, not members.
+    let mut st = conn.prepare(&format!("SELECT {USER_COLS} FROM users u WHERE u.deleted = 0 ORDER BY u.username COLLATE NOCASE"))?;
     let rows = st.query_map([], user_row)?;
     rows.collect()
 }
@@ -797,7 +810,8 @@ pub fn insert_message_with(
         return Ok(Err(e));
     }
     let extras = crate::chat::resolve_channel(&tx, user.id, ChannelId(channel_id), caption, draft, owner)?;
-    let content = vox_proto::with_attachment_marker(caption, attachments.len());
+    let (images, clips) = crate::attachments::count_kinds(&tx, attachments)?;
+    let content = vox_proto::with_markers(caption, images, clips);
     let mut msg = insert_message(&tx, channel_id, user, &content, extras)?;
     msg.attachments = crate::attachments::link(&tx, attachments, crate::attachments::Owner::Channel(Some(msg.id)))?;
     tx.commit()?;
@@ -808,7 +822,7 @@ pub fn insert_message_with(
 pub fn list_messages(conn: &Connection, channel_id: i64, before: Option<i64>, limit: i64, owner: &str) -> rusqlite::Result<Vec<Message>> {
     let mut st = conn.prepare(
         "SELECT m.id, m.content, m.created_at_ms, u.id, u.username, u.role, u.avatar_version, u.banner_version, u.display_name, u.badges,
-                m.mentions, m.mention_everyone, m.reply_to, u.avatar_animated, u.banner_animated FROM messages m
+                m.mentions, m.mention_everyone, m.reply_to, u.avatar_animated, u.banner_animated, u.deleted FROM messages m
          JOIN users u ON u.id = m.user_id
          WHERE m.channel_id = ?1 AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3",
     )?;
@@ -818,7 +832,7 @@ pub fn list_messages(conn: &Connection, channel_id: i64, before: Option<i64>, li
             channel_id: ChannelId(channel_id),
             content: r.get(1)?,
             created_at_ms: r.get(2)?,
-            author: display_user(r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, i64>(9)?.max(0) as u64, r.get::<_, i64>(13)? != 0, r.get::<_, i64>(14)? != 0, owner),
+            author: display_user(r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, i64>(9)?.max(0) as u64, r.get::<_, i64>(13)? != 0, r.get::<_, i64>(14)? != 0, r.get::<_, i64>(15)? != 0, owner),
             attachments: Vec::new(),
             mentions: Vec::new(),
             mention_everyone: false,
@@ -834,7 +848,11 @@ pub fn list_messages(conn: &Connection, channel_id: i64, before: Option<i64>, li
     Ok(msgs)
 }
 
-pub(crate) fn display_user(id: UserId, username: String, stored_role: &str, avatar: Option<String>, banner_version: Option<String>, display_name: Option<String>, badges: u64, avatar_animated: bool, banner_animated: bool, owner: &str) -> User {
+pub(crate) fn display_user(id: UserId, username: String, stored_role: &str, avatar: Option<String>, banner_version: Option<String>, display_name: Option<String>, badges: u64, avatar_animated: bool, banner_animated: bool, deleted: bool, owner: &str) -> User {
+    // v2.0: a deleted account keeps its messages, under the tombstone name and nothing else.
+    if deleted {
+        return User { id, username: "Conta excluída".into(), role: Role::Member, flags: 0, role_ids: Vec::new(), avatar: None, banner: None, display_name: None, avatar_animated: false, banner_animated: false };
+    }
     let role = if is_owner(&username, owner) { Role::Owner } else { Role::from_wire(stored_role).min(Role::Admin) };
     // The animation flags ride here too: a message author from history is drawn exactly like a
     // live one, so a GIF avatar in the backlog animates as well.
@@ -901,7 +919,8 @@ pub fn refresh_badges(conn: &Connection, id: UserId, owner: &str) -> rusqlite::R
 pub fn recompute_badges(conn: &Connection, owner: &str) -> rusqlite::Result<usize> {
     let mut st = conn.prepare(
         "SELECT u.id, u.username, u.created_at_ms, u.badges, COALESCE(g.flags, 0)
-         FROM users u LEFT JOIN badge_grants g ON g.user_id = u.id",
+         FROM users u LEFT JOIN badge_grants g ON g.user_id = u.id
+         WHERE u.deleted = 0",
     )?;
     let rows = st.query_map([], |r| {
         Ok((r.get::<_, UserId>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
@@ -924,6 +943,7 @@ pub fn recompute_badges(conn: &Connection, owner: &str) -> rusqlite::Result<usiz
             avatar_animated: false,
             banner_animated: false,
             badges: have.max(0) as u64,
+            deleted: false,
         };
         let rank = conn.query_row("SELECT COUNT(*) FROM users WHERE id < ?1", [id], |r| r.get::<_, i64>(0))?;
         let flags = grant.max(0) as u64 | auto_badges(&row, owner, rank);
@@ -977,6 +997,47 @@ pub fn ban(conn: &Connection, id: UserId, by: Option<UserId>, reason: &str) -> r
 /// they still have to type the server password like anybody else).
 pub fn unban(conn: &Connection, id: UserId) -> rusqlite::Result<bool> {
     Ok(conn.execute("DELETE FROM banned WHERE user_id = ?1", [id])? > 0)
+}
+
+/// Deletes the account for good (v2.0): every personal thing goes (sessions, devices, password,
+/// picture, banner, profile, roles, badges, E2EE keys, invites they made), and the `users` row
+/// stays as a tombstone — the username can never be registered again and the messages already
+/// written keep the author the rest of the hub renders ("Conta excluída"). Their messages stay,
+/// like Discord's.
+pub fn delete_account(conn: &mut Connection, id: UserId) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    for sql in [
+        "DELETE FROM sessions WHERE user_id = ?1",
+        "DELETE FROM device_tokens WHERE user_id = ?1",
+        "DELETE FROM banned WHERE user_id = ?1",
+        "DELETE FROM badge_grants WHERE user_id = ?1",
+        "DELETE FROM custom_role_members WHERE user_id = ?1",
+        "DELETE FROM profiles WHERE user_id = ?1",
+        "DELETE FROM avatars WHERE user_id = ?1",
+        "DELETE FROM banner_blobs WHERE user_id = ?1",
+        "DELETE FROM voice_revocations WHERE user_id = ?1",
+        "DELETE FROM dm_blocks WHERE blocker_id = ?1 OR blocked_id = ?1",
+        "DELETE FROM e2ee_public WHERE user_id = ?1",
+        "DELETE FROM e2ee_shares WHERE user_id = ?1",
+        "DELETE FROM reactions WHERE user_id = ?1",
+        "DELETE FROM dm_reactions WHERE user_id = ?1",
+        "DELETE FROM channel_access_users WHERE user_id = ?1",
+        "DELETE FROM invites WHERE created_by = ?1",
+        "DELETE FROM invite_members WHERE user_id = ?1",
+        "DELETE FROM attachment_uploads WHERE user_id = ?1",
+        "DELETE FROM clip_uploads WHERE user_id = ?1",
+    ] {
+        tx.execute(sql, [id])?;
+    }
+    let changed = tx.execute(
+        "UPDATE users SET deleted = 1, role = 'member', server_muted = 0, display_name = NULL, password_hash = NULL,
+             reset_hash = NULL, reset_expires_ms = NULL, avatar_version = NULL, banner_version = NULL,
+             avatar_animated = 0, banner_animated = 0, badges = 0
+         WHERE id = ?1 AND deleted = 0",
+        [id],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
 }
 
 // ---------------------------------------------------------------- custom roles (v1.1)
@@ -1298,7 +1359,7 @@ pub fn audit(conn: &Connection, actor: Option<UserId>, action: &str, target: Opt
 /// Newest first; `before` is an exclusive id cursor.
 pub fn list_audit(conn: &Connection, before: Option<i64>, limit: i64, owner: &str) -> rusqlite::Result<Vec<AuditEntry>> {
     let mut st = conn.prepare(
-        "SELECT a.id, a.at_ms, a.action, a.detail, au.id, au.username, au.role, au.avatar_version, au.banner_version, au.display_name, au.badges, tu.id, tu.username, tu.role, tu.avatar_version, tu.banner_version, tu.display_name, tu.badges, au.avatar_animated, au.banner_animated, tu.avatar_animated, tu.banner_animated
+        "SELECT a.id, a.at_ms, a.action, a.detail, au.id, au.username, au.role, au.avatar_version, au.banner_version, au.display_name, au.badges, tu.id, tu.username, tu.role, tu.avatar_version, tu.banner_version, tu.display_name, tu.badges, au.avatar_animated, au.banner_animated, tu.avatar_animated, tu.banner_animated, au.deleted, tu.deleted
          FROM audit_log a
          LEFT JOIN users au ON au.id = a.actor_id
          LEFT JOIN users tu ON tu.id = a.target_id
@@ -1306,15 +1367,15 @@ pub fn list_audit(conn: &Connection, before: Option<i64>, limit: i64, owner: &st
     )?;
     let rows = st.query_map(params![before.unwrap_or(i64::MAX), limit], |r| {
         // `i` is the person's first column (4 = actor, 11 = target); `ai` their first
-        // animation-flag column (18 = actor, 20 = target).
-        let person = |i: usize, ai: usize| -> rusqlite::Result<Option<User>> {
+        // animation-flag column (18 = actor, 20 = target); `di` the deleted flag (22/23).
+        let person = |i: usize, ai: usize, di: usize| -> rusqlite::Result<Option<User>> {
             let id: Option<i64> = r.get(i)?;
             Ok(match id {
-                Some(id) => Some(display_user(UserId(id), r.get(i + 1)?, &r.get::<_, String>(i + 2)?, r.get(i + 3)?, r.get(i + 4)?, r.get(i + 5)?, r.get::<_, i64>(i + 6)?.max(0) as u64, r.get::<_, i64>(ai)? != 0, r.get::<_, i64>(ai + 1)? != 0, owner)),
+                Some(id) => Some(display_user(UserId(id), r.get(i + 1)?, &r.get::<_, String>(i + 2)?, r.get(i + 3)?, r.get(i + 4)?, r.get(i + 5)?, r.get::<_, i64>(i + 6)?.max(0) as u64, r.get::<_, i64>(ai)? != 0, r.get::<_, i64>(ai + 1)? != 0, r.get::<_, i64>(di)? != 0, owner)),
                 None => None,
             })
         };
-        Ok(AuditEntry { id: r.get(0)?, at_ms: r.get(1)?, action: r.get(2)?, detail: r.get(3)?, actor: person(4, 18)?, target: person(11, 20)? })
+        Ok(AuditEntry { id: r.get(0)?, at_ms: r.get(1)?, action: r.get(2)?, detail: r.get(3)?, actor: person(4, 18, 22)?, target: person(11, 20, 23)? })
     })?;
     rows.collect()
 }

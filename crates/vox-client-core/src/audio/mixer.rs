@@ -34,6 +34,11 @@ const MAX_SAMPLES: usize = 20 * MIX_10MS; // 200 ms
 
 pub type SourceId = u64;
 
+/// A clip's voice track: one 10 ms block (interleaved stereo) of the room's voice as it happened,
+/// with nobody's local volume, mute or deafen applied. Called on the audio thread; keep it short
+/// and allocation-light (the clips service just copies it into a bounded queue).
+pub type ClipTap = Arc<dyn Fn(&[i16]) + Send + Sync>;
+
 /// Highest per-source gain (200 %).
 pub const MAX_GAIN: f32 = 2.0;
 
@@ -162,6 +167,11 @@ struct Inner {
     sources: HashMap<SourceId, Source>,
     next_id: SourceId,
     acc: Vec<i32>,
+    /// Clip tap (v1.2): the room's voice at unity gain, regardless of per-person volume, mute or
+    /// deafen. Built in the same pass that drains the sources, handed over after the lock.
+    clip_tap: Option<ClipTap>,
+    clip_acc: Vec<i32>,
+    clip_pcm: Vec<i16>,
     ui: Vec<UiVoice>,
     sounds: Vec<SoundVoice>,
     /// Soundboard gain at the end of the previous block (start of the next ramp).
@@ -229,6 +239,11 @@ impl Mixer {
 
     pub fn remove_source(&self, id: SourceId) {
         self.inner.lock().sources.remove(&id);
+    }
+
+    /// Attach/detach the clip voice tap (v1.2). See [`ClipTap`].
+    pub fn set_clip_tap(&self, tap: Option<ClipTap>) {
+        self.inner.lock().clip_tap = tap;
     }
 
     pub fn source_count(&self) -> usize {
@@ -367,9 +382,16 @@ impl Mixer {
     /// ([`SourceKind::Stream`]) keeps playing.
     pub fn mix_with_deafen(&self, out: &mut [i16], deafened: bool) {
         let mut g = self.inner.lock();
-        let Inner { sources, acc, sounds, sound_applied, .. } = &mut *g;
+        let tap = g.clip_tap.clone();
+        let Inner { sources, acc, clip_acc, clip_pcm, sounds, sound_applied, .. } = &mut *g;
         acc.clear();
         acc.resize(out.len(), 0);
+        clip_acc.clear();
+        if tap.is_some() {
+            clip_acc.resize(out.len(), 0);
+            clip_pcm.clear();
+            clip_pcm.resize(out.len(), 0);
+        }
         for s in sources.values_mut() {
             // v1.1: deafen silences the room's voice; a watched screen share keeps playing.
             let target = if deafened && s.kind == SourceKind::Voice { 0.0 } else { s.ctl.target() };
@@ -381,6 +403,13 @@ impl Mixer {
                 s.primed = true;
             }
             let n = out.len().min(s.buf.len());
+            // The clip track keeps every source at unity: the conversation happened, even if the
+            // user had that person muted or was deafened at that moment.
+            if tap.is_some() {
+                for (a, v) in clip_acc.iter_mut().zip(s.buf.iter().take(n)) {
+                    *a += *v as i32;
+                }
+            }
             let (from, to) = (s.applied, target);
             s.applied = to;
             if from == to {
@@ -434,6 +463,14 @@ impl Mixer {
         }
         for (o, a) in out.iter_mut().zip(acc.iter()) {
             *o = (*a).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(tap) = tap {
+            for (o, a) in clip_pcm.iter_mut().zip(clip_acc.iter()) {
+                *o = (*a).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+            // Under the lock: the tap only copies into a bounded queue (see `ClipTap`). It must
+            // never touch this mixer.
+            tap(clip_pcm);
         }
     }
 }
@@ -790,6 +827,43 @@ mod tests {
         let mut out = vec![0i16; MIX_10MS];
         m.mix(&mut out);
         assert!(out.iter().all(|&s| s == i16::MAX));
+    }
+
+    #[test]
+    fn the_clip_tap_hears_the_room_even_when_the_user_does_not() {
+        let m = Mixer::new();
+        let heard: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = heard.clone();
+        m.set_clip_tap(Some(Arc::new(move |pcm: &[i16]| sink.lock().extend_from_slice(pcm))));
+        let a = m.add_source_with(SourceCtl::new(Arc::new(Gain::new(0.0, false)), None));
+        let b = m.add_source_with(SourceCtl::new(Arc::new(Gain::new(1.0, true)), None));
+        m.push(a, &filled(500, 4 * MIX_10MS));
+        m.push(b, &filled(-300, 4 * MIX_10MS));
+        let mut out = vec![9i16; MIX_10MS];
+        m.mix_with_deafen(&mut out, true);
+        // Playback: deafened, and both sources silent (one at volume 0, the other muted).
+        assert!(out.iter().all(|&s| s == 0), "{out:?}");
+        // The clip track: the sum of what the room sent, at unity.
+        assert_eq!(heard.lock().as_slice(), filled(200, MIX_10MS).as_slice());
+    }
+
+    #[test]
+    fn detaching_the_clip_tap_stops_the_calls() {
+        let m = Mixer::new();
+        let count = Arc::new(AtomicU32::new(0));
+        let c = count.clone();
+        m.set_clip_tap(Some(Arc::new(move |_: &[i16]| {
+            c.fetch_add(1, Ordering::Relaxed);
+        })));
+        let id = m.add_source();
+        m.push(id, &filled(1000, 4 * MIX_10MS));
+        let mut out = vec![0i16; MIX_10MS];
+        m.mix_with_deafen(&mut out, false);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        m.set_clip_tap(None);
+        m.push(id, &filled(1000, MIX_10MS));
+        m.mix_with_deafen(&mut out, false);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
     #[test]

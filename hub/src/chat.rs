@@ -211,28 +211,34 @@ fn reply_refs(conn: &Connection, ids: &[i64], dm: bool, owner: &str) -> rusqlite
     let sql = if dm {
         format!(
             "SELECT m.id, m.body, u.id, u.username, u.role, u.avatar_version, u.banner_version, u.display_name, u.badges,
-                    (SELECT COUNT(*) FROM attachments a WHERE a.dm_message_id = m.id AND a.uploader_id = m.author_id), m.dm_id, u.avatar_animated, u.banner_animated
+                    (SELECT COUNT(*) FROM attachments a WHERE a.dm_message_id = m.id AND a.uploader_id = m.author_id AND a.duration_ms = 0),
+                    (SELECT COUNT(*) FROM attachments a WHERE a.dm_message_id = m.id AND a.uploader_id = m.author_id AND a.duration_ms > 0),
+                    m.dm_id, u.avatar_animated, u.banner_animated, u.deleted
              FROM dm_messages m JOIN users u ON u.id = m.author_id WHERE m.id IN ({marks})"
         )
     } else {
         format!(
             "SELECT m.id, m.content, u.id, u.username, u.role, u.avatar_version, u.banner_version, u.display_name, u.badges,
-                    (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id AND a.uploader_id = m.user_id), m.channel_id, u.avatar_animated, u.banner_animated
+                    (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id AND a.uploader_id = m.user_id AND a.duration_ms = 0),
+                    (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id AND a.uploader_id = m.user_id AND a.duration_ms > 0),
+                    m.channel_id, u.avatar_animated, u.banner_animated, u.deleted
              FROM messages m JOIN users u ON u.id = m.user_id WHERE m.id IN ({marks})"
         )
     };
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
         let images = r.get::<_, i64>(9)?.clamp(0, u32::MAX as i64) as u32;
+        let clips = r.get::<_, i64>(10)?.clamp(0, u32::MAX as i64) as u32;
         let content: String = r.get(1)?;
         let quote = ReplyRef {
             id: r.get(0)?,
-            author: Some(db::display_user(r.get(2)?, r.get(3)?, &r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)?.max(0) as u64, r.get::<_, i64>(11)? != 0, r.get::<_, i64>(12)? != 0, owner)),
-            excerpt: reply_excerpt(strip_attachment_marker(&content, images as usize)),
+            author: Some(db::display_user(r.get(2)?, r.get(3)?, &r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)?.max(0) as u64, r.get::<_, i64>(12)? != 0, r.get::<_, i64>(13)? != 0, r.get::<_, i64>(14)? != 0, owner)),
+            excerpt: reply_excerpt(strip_markers(&content, images as usize, clips as usize)),
             images,
+            clips,
             deleted: false,
         };
-        Ok((r.get::<_, i64>(10)?, quote))
+        Ok((r.get::<_, i64>(11)?, quote))
     })?;
     for r in rows {
         let (container, quote) = r?;

@@ -98,6 +98,8 @@ pub enum Id {
     ModRemovePhoto,
     ModClearProfile,
     Ban,
+    /// v2.0: erase the account for good.
+    DeleteAccount,
     // DMs
     Block,
     Unblock,
@@ -159,6 +161,8 @@ pub struct Facts {
     pub clearable: bool,
     /// v1.1: I may ban this person (the perm + the hierarchy, but not myself or the owner).
     pub can_ban: bool,
+    /// v2.0: I may erase this account (Admin+ only, and only somebody below me).
+    pub can_delete_account: bool,
     /// v1.1: they are already banned (the row becomes "Remover banimento", in the panel).
     pub is_banned: bool,
     // --- my own entry
@@ -332,6 +336,10 @@ fn person_sections(f: &Facts) -> Vec<(Sec, Vec<Row>)> {
         // v1.1: Discord keeps the ban in the person menu too, with the dialog after it.
         if f.can_ban && !f.is_banned {
             m.push(item(Id::Ban));
+        }
+        // v2.0: erasing the account is the final one; the dialog explains what survives.
+        if f.can_delete_account {
+            m.push(item(Id::DeleteAccount));
         }
         secs.push((Sec::Moderation, m));
     } else if f.roles_ok && f.in_voice && f.live {
@@ -579,6 +587,7 @@ impl App {
             has_avatar: user.avatar.is_some(),
             clearable,
             can_ban: !me && theirs != Role::Owner && mine.outranks(theirs) && self.i_allow(vox_proto::perm::BAN_MEMBERS),
+            can_delete_account: !me && theirs != Role::Owner && mine.outranks(theirs) && mine.can_admin() && self.roles.supported,
             is_banned: self.roles.members.iter().any(|m| m.user.id == user.id && m.banned.is_some()),
             presence_ok: self.profile.supported == Some(true),
             my_in_voice: self.voice.channel.is_some(),
@@ -704,6 +713,7 @@ impl App {
             Id::ModRemovePhoto => plain(ui, ph::IMAGE, "Remover foto", false),
             Id::ModClearProfile => plain(ui, ph::TRASH, "Limpar perfil...", true),
             Id::Ban => plain(ui, ph::PROHIBIT, "Banir...", true),
+            Id::DeleteAccount => plain(ui, ph::TRASH, "Excluir conta...", true),
             Id::Block => plain(ui, ph::PROHIBIT, "Bloquear", true),
             Id::Unblock => plain(ui, ph::CHECK, "Desbloquear", false),
             Id::MuteMic => plain(ui, ph::MICROPHONE, if f.my_muted { "Desmutar" } else { "Mutar" }, false),
@@ -910,6 +920,7 @@ impl App {
                     self.cmenu.confirm = Some(Confirm::Clear { user: user.clone(), what, has_bio, has_status, has_name });
                 }
                 Id::Ban => self.roles.confirm_ban = Some(user.clone()),
+                Id::DeleteAccount => self.roles.confirm_delete_account = Some(user.clone()),
                 Id::Block => self.block_user(user, true),
                 Id::Unblock => self.block_user(user, false),
                 Id::MuteMic => self.toggle_mute(),

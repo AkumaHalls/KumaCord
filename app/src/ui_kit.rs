@@ -364,6 +364,26 @@ pub fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
     resp
 }
 
+/// A pill that answers a click (the player's audio toggles and crop tabs): filled when picked and
+/// lightly lit under the pointer.
+pub fn pill_button(ui: &mut Ui, text: &str, on: bool) -> Response {
+    let fg = if on { Color32::WHITE } else { theme::GIZ() };
+    let (g, s) = pill_galley(ui, text, fg, PILL_FONT);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(s.x + 10.0, 22.0), Sense::click());
+    let fill = if on {
+        theme::ABAJUR
+    } else if resp.hovered() {
+        theme::MOVEL_HOVER()
+    } else {
+        theme::MOVEL()
+    };
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, radius::PILL, fill);
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The "ao vivo" tag (white on [`theme::AO_VIVO`], small corners).
 pub fn live_tag(ui: &mut Ui) -> Response {
     let (rect, resp) = ui.allocate_exact_size(live_tag_size(ui.painter()), Sense::hover());

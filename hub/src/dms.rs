@@ -246,7 +246,8 @@ pub fn insert_line_with(
         return Ok(Err(e));
     }
     let reply = crate::chat::resolve_dm_reply(&tx, c.id, reply_to, owner)?;
-    let body = &with_attachment_marker(body, attachments.len());
+    let (images, clips) = crate::attachments::count_kinds(&tx, attachments)?;
+    let body = &with_markers(body, images, clips);
     let now = now_ms();
     // A fresh id: a deleted line's id never comes back (read pointers and the apps' caches use it).
     let id = crate::ids::insert_with(&tx, crate::ids::Seq::DmMessages, |id| {

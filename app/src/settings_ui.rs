@@ -24,16 +24,18 @@ use std::sync::OnceLock;
 
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2};
 use vox_client_core::audio::gate::{HOLD_MAX_MS, HOLD_MIN_MS, THRESHOLD_MAX_DB, THRESHOLD_MIN_DB};
+use vox_client_core::clips::events::{Game, IntegrationStatus};
 use vox_client_core::{GateMode, NoiseLevel};
 
 use super::notify::WinNotify;
 use super::{App, MicTestUi, FOCUS_AUDIO_HOVER, NOISE_FALLBACK_TEXT};
 use crate::backend::{Cmd, E2eeCmd};
 use crate::forms::{self, note, note_colored, row};
-use crate::settings::Preset;
+use crate::settings::{AutoDeleteSettings, ClipResolution, Preset};
 use crate::theme::{self, ph, size, space, stroke};
 use crate::ui_kit::{self, IconState, Kind, Size};
 use crate::{meter, ptt};
+use crate::settings::clip_hotkey_conflicts;
 
 /// The sections of the settings window, in the order of the client's own list. The icon rail
 /// groups them ([`SettingsGroup`]); the second column lists the pages of the open group.
@@ -52,6 +54,7 @@ pub enum SettingsPage {
     Video,
     Chat,
     Notifications,
+    Clips,
     Advanced,
     About,
 }
@@ -93,7 +96,7 @@ impl SettingsGroup {
     fn pages(self) -> &'static [SettingsPage] {
         match self {
             SettingsGroup::Account => &[SettingsPage::Account, SettingsPage::Profiles, SettingsPage::Privacy, SettingsPage::Devices, SettingsPage::Encryption],
-            SettingsGroup::App => &[SettingsPage::Appearance, SettingsPage::Accessibility, SettingsPage::Language],
+            SettingsGroup::App => &[SettingsPage::Appearance, SettingsPage::Accessibility, SettingsPage::Language, SettingsPage::Clips],
             SettingsGroup::Voice => &[SettingsPage::Voice, SettingsPage::Video],
             SettingsGroup::Text => &[SettingsPage::Chat, SettingsPage::Notifications],
             SettingsGroup::Advanced => &[SettingsPage::Advanced, SettingsPage::About],
@@ -102,7 +105,7 @@ impl SettingsGroup {
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 14] = [
+    pub const ALL: [SettingsPage; 15] = [
         SettingsPage::Account,
         SettingsPage::Profiles,
         SettingsPage::Privacy,
@@ -115,6 +118,7 @@ impl SettingsPage {
         SettingsPage::Video,
         SettingsPage::Chat,
         SettingsPage::Notifications,
+        SettingsPage::Clips,
         SettingsPage::Advanced,
         SettingsPage::About,
     ];
@@ -133,6 +137,7 @@ impl SettingsPage {
             SettingsPage::Video => "Vídeo",
             SettingsPage::Chat => "Texto e imagens",
             SettingsPage::Notifications => "Notificações",
+            SettingsPage::Clips => "Clipes",
             SettingsPage::Advanced => "Configurações avançadas",
             SettingsPage::About => "Sobre",
         }
@@ -162,6 +167,7 @@ impl SettingsPage {
             SettingsPage::Video => "video",
             SettingsPage::Chat => "texto",
             SettingsPage::Notifications => "notificacoes",
+            SettingsPage::Clips => "clipes",
             SettingsPage::Advanced => "avancado",
             SettingsPage::About => "sobre",
         }
@@ -190,8 +196,23 @@ fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool, hover: Option<&str>)
 /// A slider with the value as a quiet label before it, the way the client shows a percentage
 /// (no boxed value on the track). The response is returned so a caller can also see when the
 /// drag ended (`drag_stopped`/`clicked`).
-fn slider_pct(ui: &mut egui::Ui, value: &mut i32, range: std::ops::RangeInclusive<i32>) -> egui::Response {
-    let text = format!("{value}%");
+/// The line under a game switch: whether its integration file is in place.
+fn integration_status_row(ui: &mut egui::Ui, on: bool, status: Option<&IntegrationStatus>) {
+    let (text, color) = if !on {
+        ("Desligado".to_string(), theme::NEVOA())
+    } else {
+        match status {
+            Some(s) if s.installed && s.game == Game::League => ("API local do jogo pronta".to_string(), theme::ONLINE),
+            Some(s) if s.installed => ("Integração instalada".to_string(), theme::ONLINE),
+            Some(s) if s.path.is_none() => ("Jogo não encontrado neste PC".to_string(), theme::NEVOA_CLARA()),
+            Some(s) => (format!("Falhou: {}", s.error.clone().unwrap_or_default()), theme::DANGER_IDLE),
+            None => ("—".to_string(), theme::NEVOA()),
+        }
+    };
+    note_colored(ui, text, true, color);
+}
+
+fn slider_pct(ui: &mut egui::Ui, value: &mut i32, range: std::ops::RangeInclusive<i32>) -> egui::Response {    let text = format!("{value}%");
     let mut v = *value as f64;
     let r = forms::slider(ui, text, &mut v, *range.start() as f64..=*range.end() as f64, 5.0);
     if r.changed() {
@@ -227,6 +248,8 @@ impl App {
     }
 
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
+        // "Alterar pasta" ran the native picker on its own thread; its answer lands here first.
+        self.poll_clip_folder();
         // "Configurar câmera" opened from here: Settings waits behind it (shown again on close).
         if !self.settings_ui.open || self.settings_ui.cam.window {
             return;
@@ -250,10 +273,37 @@ impl App {
             close |= self.settings_page(ui, content, &mut ch);
         });
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if escape && !self.settings_ui.capturing_key && !egui::Popup::is_any_open(ctx) {
+        if escape && !self.settings_ui.capturing_key && !self.settings_ui.capturing_clip_key && !egui::Popup::is_any_open(ctx) {
             close = true;
         }
         self.apply_settings_changes(ch, devices_before, close);
+    }
+
+    /// The folder picker of Clips → "Alterar pasta": its thread finished while the settings may
+    /// even be closed. The new folder takes over through the backend, which moves the clips.
+    fn poll_clip_folder(&mut self) {
+        let Some(rx) = &self.settings_ui.folder_rx else { return };
+        let answer = match rx.try_recv() {
+            Ok(a) => a,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.settings_ui.folder_rx = None;
+                return;
+            }
+        };
+        self.settings_ui.folder_rx = None;
+        match answer {
+            Ok(Some(to)) => {
+                let Some(old) = self.settings.clips.folder() else { return };
+                if old == to {
+                    return;
+                }
+                let tx = self.backend.tx.clone();
+                let _ = tx.send(Cmd::ClipsMoveFolder { dir: old, to });
+            }
+            Ok(None) => {}
+            Err(e) => self.notice = Some(format!("{} {e}", ph::WARNING)),
+        }
     }
 
     /// The icon rail: the account avatar on top, then one icon per group.
@@ -368,12 +418,19 @@ impl App {
                     SettingsPage::Video => self.page_video(ui, ch),
                     SettingsPage::Chat => self.page_chat(ui, ch),
                     SettingsPage::Notifications => self.page_notifications(ui, ch),
+                    SettingsPage::Clips => self.page_clips(ui, ch),
                     SettingsPage::Advanced => self.page_advanced(ui),
                     SettingsPage::About => self.page_about(ui),
                 }
                 if std::mem::take(&mut self.settings_ui.scroll_end) {
-                    // The screenshots' second half of a long page.
-                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    // The screenshots' second half of a long page. A vertical delta only: asking
+                    // the cursor into view also nudges the horizontal offset when the content is a
+                    // little wider than the viewport, and the capture came out shifted sideways.
+                    ui.scroll_with_delta(egui::Vec2::new(0.0, -100_000.0));
+                }
+                if let Some(dy) = self.settings_ui.scroll_by.take() {
+                    // A screenshot of a middle section (the automatic-clips knobs).
+                    ui.scroll_with_delta(egui::Vec2::new(0.0, dy));
                 }
             });
         });
@@ -406,6 +463,11 @@ impl App {
             self.settings_ui.open = false;
             if self.settings_ui.capturing_key {
                 self.settings_ui.capturing_key = false;
+                ptt::cancel_capture();
+                ptt_changed = true;
+            }
+            if self.settings_ui.capturing_clip_key {
+                self.settings_ui.capturing_clip_key = false;
                 ptt::cancel_capture();
                 ptt_changed = true;
             }
@@ -1137,9 +1199,234 @@ impl App {
             false,
         );
     }
-}
+    // ------------------------------------------------------------ Clipes
 
-// ------------------------------------------------------------ Sobre
+    /// "Clipes": the feature's own page (Discord's App → Clips). Everything the recorder reads
+    /// comes from `settings.clips`; the folder and the keybind go through the backend.
+    fn page_clips(&mut self, ui: &mut egui::Ui, ch: &mut Changes) {
+        let capturing = self.settings_ui.capturing_clip_key;
+        let ptt_busy = self.settings.ptt_enabled && self.settings.ptt_vk != 0;
+        forms::group(ui, "Clipes");
+        ch.save |= toggle(
+            ui,
+            "Ativar clipes",
+            &mut self.settings.clips.enabled,
+            Some("Mantém os últimos segundos do jogo em memória e salva quando você aperta o atalho (ou quando o detector reconhece uma jogada). Tudo fica neste computador."),
+        );
+        let (status, color) = if !self.settings.clips.enabled {
+            ("Desligados".to_string(), theme::NEVOA())
+        } else if let Some(app) = self.clips.recording_app() {
+            (format!("Gravando {app}"), theme::ONLINE)
+        } else if self.settings.clips.auto {
+            ("Esperando um jogo".to_string(), theme::NEVOA_CLARA())
+        } else {
+            ("Prontos para gravar".to_string(), theme::NEVOA_CLARA())
+        };
+        row(ui, "Agora", |ui| {
+            ui.label(RichText::new(status).color(color));
+        });
+        note(ui, "Os clipes são salvos na sua máquina. Compartilhar é sempre uma escolha sua.", false);
+
+        forms::divider(ui);
+        forms::group(ui, "Gravação");
+        ch.save |= toggle(
+            ui,
+            "Iniciar com o jogo",
+            &mut self.settings.clips.auto,
+            Some("Ligar sozinho quando um jogo abre e desligar quando ele fecha."),
+        );
+        row(ui, "Comprimento", |ui| {
+            let label = self.settings.clips.length_label();
+            let length = &mut self.settings.clips.length_ms;
+            forms::combo(ui, "clip_length", forms::COMBO_W, &label, |ui| {
+                for (ms, label) in [(30_000u64, "30 segundos"), (60_000, "1 minuto"), (120_000, "2 minutos")] {
+                    ch.save |= ui.selectable_value(length, ms, label).changed();
+                }
+            });
+        });
+        row(ui, "Resolução", |ui| {
+            let resolution = &mut self.settings.clips.resolution;
+            let current = resolution.label();
+            forms::combo(ui, "clip_resolution", forms::COMBO_W, current, |ui| {
+                for r in ClipResolution::ALL {
+                    ch.save |= ui.selectable_value(resolution, r, r.label()).changed();
+                }
+            });
+        });
+        row(ui, "Taxa de quadros", |ui| {
+            let label = format!("{} fps", self.settings.clips.fps);
+            let fps = &mut self.settings.clips.fps;
+            forms::combo(ui, "clip_fps", forms::COMBO_W, &label, |ui| {
+                for n in [30u32, 60] {
+                    ch.save |= ui.selectable_value(fps, n, format!("{n} fps")).changed();
+                }
+            });
+        });
+        row(ui, "Qualidade", |ui| {
+            let mut pct = self.settings.clips.bitrate_pct as i32;
+            if slider_pct(ui, &mut pct, 50..=100).changed() {
+                self.settings.clips.bitrate_pct = pct.clamp(50, 100) as u32;
+                ch.save = true;
+            }
+        });
+        note(ui, "Resolução, taxa de quadros e qualidade valem para a próxima gravação; pausar o jogo não é preciso.", false);
+
+        forms::divider(ui);
+        forms::group(ui, "Clipes automáticos");
+        ch.save |= toggle(
+            ui,
+            "Salvar sozinho os destaques",
+            &mut self.settings.clips.autoclip,
+            Some("O detector ouve o microfone e a voz da chamada e salva o clipe quando reconhece um destaque. Até 20 por sessão, um a cada 30 s."),
+        );
+        if self.settings.clips.autoclip {
+            ch.save |= toggle(ui, "Risadas", &mut self.settings.clips.auto_laugh, Some("Uma sequência de gargalhadas vira um clipe."));
+            ch.save |= toggle(ui, "Gritos", &mut self.settings.clips.auto_shout, Some("Um grito sustentado vira um clipe."));
+            note(ui, "Cada destaque entra na galeria como um clipe Automático, com o momento marcado no arquivo.", false);
+        }
+
+        forms::divider(ui);
+        forms::group(ui, "Eventos do jogo");
+        ch.save |= toggle(
+            ui,
+            "Salvar eventos do jogo",
+            &mut self.settings.clips.game_events,
+            Some("Como o Auto Clips do Discord: abates, multikills, ace, bomba e fim de round no CS2; abates no Dota 2; abates e objetivos no League; gols e defesas no Rocket League. O clipe continua gravando 5 s depois do evento."),
+        );
+        if self.settings.clips.game_events {
+            ch.save |= toggle(
+                ui,
+                "Counter-Strike 2",
+                &mut self.settings.clips.game_cs2,
+                Some("Abate, multikill, ace, bomba plantada/defusada e round vencido."),
+            );
+            let st = self.clips.integration_status(Game::Cs2);
+            integration_status_row(ui, self.settings.clips.game_cs2, st);
+            ch.save |= toggle(ui, "Dota 2", &mut self.settings.clips.game_dota2, Some("Abates, mortes, assistências e o fim da partida."));
+            let st = self.clips.integration_status(Game::Dota2);
+            integration_status_row(ui, self.settings.clips.game_dota2, st);
+            ch.save |= toggle(ui, "League of Legends", &mut self.settings.clips.game_league, Some("Abates, assistências, ace, dragão/barão e vitória. Usa a API local do próprio jogo."));
+            let st = self.clips.integration_status(Game::League);
+            integration_status_row(ui, self.settings.clips.game_league, st);
+            ch.save |= toggle(ui, "Rocket League", &mut self.settings.clips.game_rocket_league, Some("Gols, assistências, defesas, demolições e fim de partida."));
+            let st = self.clips.integration_status(Game::RocketLeague);
+            integration_status_row(ui, self.settings.clips.game_rocket_league, st);
+            if ui_kit::button(ui, Kind::Secondary, Some(ph::ARROWS_CLOCKWISE), "Reinstalar integrações").clicked() {
+                self.clips.reinstall_integrations();
+            }
+            note(
+                ui,
+                "Os mesmos quatro jogos do Auto Clips do Discord. Depois de ligar pela primeira vez, reinicie o jogo para ele ler o arquivo de integração. Em outros jogos, os clipes automáticos por risada e grito continuam valendo.",
+                false,
+            );
+        }
+
+        forms::divider(ui);
+        forms::group(ui, "Áudio");
+        ch.save |= toggle(ui, "Microfone", &mut self.settings.clips.record_mic, Some("O seu microfone entra numa faixa própria."));
+        ch.save |= toggle(ui, "Voz da chamada", &mut self.settings.clips.record_voice, Some("As pessoas da sala de voz entram numa faixa própria."));
+        ch.save |= toggle(ui, "Áudio do jogo", &mut self.settings.clips.record_app, Some("O som do jogo entra numa faixa própria."));
+        ch.save |= toggle(
+            ui,
+            "Áudio do sistema quando o jogo fica mudo",
+            &mut self.settings.clips.audio_fallback,
+            Some("Se o jogo não produzir som, o KumaCord grava o resto do sistema (sem a própria chamada)."),
+        );
+
+        forms::divider(ui);
+        forms::group(ui, "Arquivos");
+        row(ui, "Pasta dos clipes", |ui| {
+            let shown = self
+                .settings
+                .clips
+                .folder()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(nenhuma)".into());
+            let short = shorten_path(&shown);
+            ui.label(RichText::new(short).color(theme::NEVOA_CLARA())).on_hover_text(shown);
+            if self.settings_ui.folder_rx.is_some() {
+                ui.label(RichText::new("escolhendo...").color(theme::NEVOA()));
+            } else if ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::FOLDER_OPEN), "Alterar pasta").clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.settings_ui.folder_rx = Some(rx);
+                let owner = self.video.parent;
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let r = crate::filedlg::folder(owner, "Escolher a pasta dos clipes");
+                    let _ = tx.send(r);
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(dir) = self.settings.clips.folder() {
+                if ui_kit::button_sized(ui, Kind::Ghost, Size::Small, Some(ph::ARROW_SQUARE_OUT), "Abrir").clicked() {
+                    crate::clips::open_folder(&dir);
+                }
+            }
+        });
+        note(ui, "A pasta nova recebe as próximas gravações; os clipes que já existem são levados junto.", false);
+
+        forms::divider(ui);
+        forms::group(ui, "Atalho");
+        row(ui, "Salvar um clipe", |ui| {
+            let key = if capturing {
+                "pressione uma tecla...".to_string()
+            } else {
+                self.settings.clips.hotkey_label()
+            };
+            ui_kit::pill(ui, &key, if capturing { theme::MOVEL_HOVER() } else { theme::MOVEL() }, theme::GIZ());
+            if !capturing && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Alterar").clicked() {
+                self.settings_ui.capturing_clip_key = true;
+                self.sync_ptt_hook();
+                ptt::begin_capture();
+            }
+            if capturing && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Cancelar").clicked() {
+                self.settings_ui.capturing_clip_key = false;
+                ptt::cancel_capture();
+                self.sync_ptt_hook();
+            }
+        });
+        if clip_hotkey_conflicts(self.settings.clips.hotkey_vk, ptt_busy, self.settings.ptt_vk) {
+            note_colored(ui, "Esta tecla é a do push-to-talk. Escolha outra para salvar clipes.", false, theme::AVISO());
+        } else {
+            note(ui, "Funciona com o jogo na frente (Alt + uma tecla).", false);
+        }
+
+        forms::divider(ui);
+        forms::group(ui, "Lembretes");
+        ch.save |= toggle(
+            ui,
+            "Avisar quando a gravação começar",
+            &mut self.settings.clips.reminders,
+            Some("Um aviso do Windows com o atalho e o comprimento, uma vez por sessão de jogo."),
+        );
+
+        forms::divider(ui);
+        forms::group(ui, "Auto-exclusão");
+        let ad = &mut self.settings.clips.auto_delete;
+        ch.save |= toggle(
+            ui,
+            "Excluir clipes antigos",
+            &mut ad.enabled,
+            Some("Apaga sozinho o que passou do prazo. Favoritos e clipes que você compartilhou nunca são apagados."),
+        );
+        row(ui, "Apagar depois de", |ui| {
+            let label = format!("{} dias", ad.days);
+            let days = &mut ad.days;
+            forms::combo(ui, "clip_auto_delete", forms::COMBO_W, &label, |ui| {
+                for d in AutoDeleteSettings::DAYS {
+                    ch.save |= ui.selectable_value(days, d, format!("{d} dias")).changed();
+                }
+            });
+        });
+        note(ui, "A limpeza roda ao abrir a galeria e de tempos em tempos.", false);
+        ch.save |= toggle(
+            ui,
+            "Só os clipes automáticos",
+            &mut ad.auto_only,
+            Some("Os clipes que você salvou com o atalho ficam intocados."),
+        );
+    }
+}
 
 impl App {
     fn page_about(&mut self, ui: &mut egui::Ui) {
@@ -1202,6 +1489,13 @@ impl App {
             ui.label(RichText::new(status).size(theme::size::SMALL + 0.5).color(theme::NEVOA()));
         }
         forms::divider(ui);
+        forms::group(ui, "Novidades");
+        note(ui, "O resumo do que mudou nesta versão. Ele abre sozinho na primeira vez que o app roda depois de uma atualização.", false);
+        ui.add_space(space::S);
+        if ui_kit::button(ui, Kind::Secondary, Some(ph::SPARKLE), "Ver novidades").clicked() {
+            self.open_whats_new(true);
+        }
+        forms::divider(ui);
         forms::group(ui, "Registros");
         note(ui, "Se algo der errado, os registros (logs) ajudam a achar o problema. Eles ficam só neste computador; nada é enviado.", false);
         ui.add_space(space::S);
@@ -1243,6 +1537,19 @@ fn open_folder(dir: &std::path::Path) {
     }
 }
 
+/// "C:\Users\ana\Vídeos\Clipe muito comprido": the last two components with a leading "…" when
+/// the whole thing would not fit the row (the full path stays in the hover text).
+fn shorten_path(path: &str) -> String {
+    if path.chars().count() <= 38 {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        0 | 1 => path.to_string(),
+        n => format!("…\\{}\\{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
 /// A device picker: "Padrão do sistema (name)" or one of the devices.
 fn device_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<String>, devices: &[String], default: Option<&str>, changed: &mut bool) {
     let current = match value {
@@ -1266,6 +1573,14 @@ fn device_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<String>, devic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clips_folder_line_keeps_the_last_two_components() {
+        assert_eq!(shorten_path("C:\\clipes"), "C:\\clipes");
+        assert_eq!(shorten_path(""), "");
+        let long = "C:\\Users\\Administrator\\Vídeos\\Clipe muito comprido\\jogos-2026";
+        assert_eq!(shorten_path(long), "…\\Clipe muito comprido\\jogos-2026");
+    }
 
     #[test]
     fn every_page_has_a_title_and_a_distinct_slug_and_belongs_to_one_group() {

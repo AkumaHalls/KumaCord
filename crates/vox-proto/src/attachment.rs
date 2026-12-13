@@ -39,6 +39,13 @@
 //! marker again with [`strip_attachment_marker`] (`Message::caption`, `DmMessage::caption`).
 //! Deleting a message deletes its images (a file shared by several messages stays until the last
 //! one goes); moderators deleting a channel message remove its images too.
+//!
+//! **Clips** (v2, "Clipes") reuse all of this: an `attachment` whose `duration_ms` is not zero is
+//! a video (`video/mp4` when the hub could check it, `application/octet-stream` when it is sealed
+//! end to end). They have their own size / duration / storage / daily limits ([`
+//! ATTACHMENT_MAX_VIDEO_BYTES`], [`ATTACHMENT_MAX_VIDEO_MS`]), are served with `Range` / `206`,
+//! and get their own marker line (`[clipe]`, `[2 clipes]`) after the image marker, so an old app
+//! shows the caption plus both markers. `Message::attachment_counts` splits the two.
 
 use serde::{Deserialize, Serialize};
 use crate::AttachmentId;
@@ -61,6 +68,20 @@ pub const ATTACHMENT_PENDING_SECS: u64 = 3600;
 pub const ATTACHMENT_MAX_PENDING: usize = 16;
 /// The request body limit of the upload (image + thumbnail + slack).
 pub const ATTACHMENT_MAX_UPLOAD_BODY: usize = ATTACHMENT_MAX_ANIMATED_BYTES + ATTACHMENT_MAX_THUMB_BYTES + 4096;
+
+/// Biggest clip the hub accepts (the app exports at 64 MiB).
+pub const ATTACHMENT_MAX_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+/// Longest clip, in milliseconds (3 minutes).
+pub const ATTACHMENT_MAX_VIDEO_MS: u64 = 180_000;
+/// Tracks a clip may carry: video + microphone + voice + application audio.
+pub const ATTACHMENT_MAX_VIDEO_TRACKS: usize = 4;
+/// The request body limit of a clip upload (the clip + its thumbnail + slack).
+pub const ATTACHMENT_MAX_VIDEO_UPLOAD_BODY: usize = ATTACHMENT_MAX_VIDEO_BYTES + ATTACHMENT_MAX_THUMB_BYTES + 4096;
+
+/// `429` answer: the per-person daily clip allowance is used up.
+pub const ERR_CLIP_DAILY: &str = "daily clip upload limit reached";
+/// `507` answer: the server's clip storage is full.
+pub const ERR_CLIP_STORAGE_FULL: &str = "server clip storage is full";
 
 /// `429` answer: the per-person daily upload allowance is used up.
 pub const ERR_ATTACHMENT_DAILY: &str = "daily upload limit reached";
@@ -102,6 +123,23 @@ pub struct Attachment {
     /// a file that is not sealed.
     #[serde(default, skip_serializing_if = "crate::is_zero")]
     pub key_id: u64,
+    /// v2: the clip's length in milliseconds. `0` on an image; anything else marks a clip (a clip
+    /// the hub could check has `video/mp4`, a sealed one `application/octet-stream`).
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    pub duration_ms: u64,
+}
+
+impl Attachment {
+    /// A clip (video), sealed or not.
+    pub fn is_clip(&self) -> bool {
+        self.duration_ms > 0
+    }
+}
+
+/// How many of `attachments` are images and how many are clips.
+pub fn attachment_counts(attachments: &[Attachment]) -> (usize, usize) {
+    let clips = attachments.iter().filter(|a| a.is_clip()).count();
+    (attachments.len() - clips, clips)
 }
 
 /// `GET /api/attachments/limits`: what this hub accepts, and how much of my daily allowance is
@@ -118,6 +156,18 @@ pub struct AttachmentLimits {
     /// The total storage cap is reached (uploads are refused until the owner frees space).
     #[serde(default)]
     pub storage_full: bool,
+    /// v2: the biggest clip, its longest duration, and the clip allowances. `0` on a hub older
+    /// than clips: the app then hides the share button for them.
+    #[serde(default)]
+    pub max_video_bytes: u64,
+    #[serde(default)]
+    pub max_video_ms: u64,
+    #[serde(default)]
+    pub video_daily_bytes: u64,
+    #[serde(default)]
+    pub video_daily_bytes_left: u64,
+    #[serde(default)]
+    pub video_storage_full: bool,
 }
 
 /// `POST /api/channels/{id}/messages`
@@ -144,12 +194,42 @@ pub fn attachment_marker(n: usize) -> String {
     if n <= 1 { "[imagem]".to_string() } else { format!("[{n} imagens]") }
 }
 
+/// The line an older app shows for `n` clips: `[clipe]`, `[2 clipes]`.
+pub fn clip_marker(n: usize) -> String {
+    if n <= 1 { "[clipe]".to_string() } else { format!("[{n} clipes]") }
+}
+
+/// Marker lines for a message with `images` images and `clips` clips (images first), or an empty
+/// string when it has neither.
+pub fn markers(images: usize, clips: usize) -> String {
+    let mut out = String::new();
+    if images > 0 {
+        out.push_str(&attachment_marker(images));
+    }
+    if clips > 0 {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&clip_marker(clips));
+    }
+    out
+}
+
 /// The stored / sent `content` of a message with `n` images: the caption, then the marker line.
 pub fn with_attachment_marker(caption: &str, n: usize) -> String {
     if n == 0 {
         return caption.to_string();
     }
     let marker = attachment_marker(n);
+    if caption.is_empty() { marker } else { format!("{caption}\n{marker}") }
+}
+
+/// The stored / sent `content` of a message with `images` images and `clips` clips.
+pub fn with_markers(caption: &str, images: usize, clips: usize) -> String {
+    let marker = markers(images, clips);
+    if marker.is_empty() {
+        return caption.to_string();
+    }
     if caption.is_empty() { marker } else { format!("{caption}\n{marker}") }
 }
 
@@ -167,17 +247,47 @@ pub fn strip_attachment_marker(content: &str, n: usize) -> &str {
     }
 }
 
+/// The caption of a message with `images` images and `clips` clips: both marker lines taken off
+/// (clips first: they were appended last). Content of another shape is returned as it is.
+pub fn strip_markers(content: &str, images: usize, clips: usize) -> &str {
+    if clips == 0 {
+        return strip_attachment_marker(content, images);
+    }
+    let Some(rest) = content.strip_suffix(clip_marker(clips).as_str()) else { return content };
+    let rest = if rest.is_empty() {
+        ""
+    } else {
+        match rest.strip_suffix('\n') {
+            Some(r) => r,
+            None => return content,
+        }
+    };
+    strip_attachment_marker(rest, images)
+}
+
 impl crate::Message {
-    /// What to show as the text of this message (without the `[imagem]` marker of its images).
+    /// How many images and how many clips this message carries.
+    pub fn attachment_counts(&self) -> (usize, usize) {
+        attachment_counts(&self.attachments)
+    }
+
+    /// What to show as the text of this message (without the `[imagem]` / `[clipe]` markers).
     pub fn caption(&self) -> &str {
-        strip_attachment_marker(&self.content, self.attachments.len())
+        let (images, clips) = self.attachment_counts();
+        strip_markers(&self.content, images, clips)
     }
 }
 
 impl crate::DmMessage {
-    /// What to show as the text of this line (without the `[imagem]` marker of its images).
+    /// How many images and how many clips this line carries.
+    pub fn attachment_counts(&self) -> (usize, usize) {
+        attachment_counts(&self.attachments)
+    }
+
+    /// What to show as the text of this line (without the `[imagem]` / `[clipe]` markers).
     pub fn caption(&self) -> &str {
-        strip_attachment_marker(&self.content, self.attachments.len())
+        let (images, clips) = self.attachment_counts();
+        strip_markers(&self.content, images, clips)
     }
 }
 
@@ -187,7 +297,45 @@ mod tests {
     use crate::{ChannelId, Message, MessageId, ServerEvent, User, UserId};
 
     fn att(id: i64) -> Attachment {
-        Attachment { id: AttachmentId(id), mime: "image/webp".into(), width: 1920, height: 1080, size: 312_000, thumb_w: 400, thumb_h: 225, animated: false, hash: "ab12".into(), sealed: false, nonce: String::new(), key_id: 0 }
+        Attachment { id: AttachmentId(id), mime: "image/webp".into(), width: 1920, height: 1080, size: 312_000, thumb_w: 400, thumb_h: 225, animated: false, hash: "ab12".into(), sealed: false, nonce: String::new(), key_id: 0, duration_ms: 0 }
+    }
+
+    fn clip(id: i64, ms: u64) -> Attachment {
+        Attachment { id: AttachmentId(id), mime: "video/mp4".into(), width: 1920, height: 1080, size: 8_000_000, thumb_w: 400, thumb_h: 225, animated: false, hash: "cd34".into(), sealed: false, nonce: String::new(), key_id: 0, duration_ms: ms }
+    }
+
+    #[test]
+    fn clip_markers_round_trip_after_the_image_ones() {
+        assert_eq!(clip_marker(1), "[clipe]");
+        assert_eq!(clip_marker(4), "[4 clipes]");
+        assert_eq!(markers(2, 1), "[2 imagens]\n[clipe]");
+        assert_eq!(markers(0, 2), "[2 clipes]");
+        assert_eq!(markers(0, 0), "");
+        assert_eq!(with_markers("olha", 1, 1), "olha\n[imagem]\n[clipe]");
+        assert_eq!(with_markers("", 0, 1), "[clipe]");
+        assert_eq!(with_markers("só texto", 0, 0), "só texto");
+        for (caption, images, clips) in [("olha", 1, 1), ("", 0, 2), ("x", 2, 0), ("[clipe]", 0, 1)] {
+            assert_eq!(strip_markers(&with_markers(caption, images, clips), images, clips), caption);
+        }
+        // Mismatched counts: nothing is taken off.
+        assert_eq!(strip_markers("oi\n[imagem]\n[clipe]", 1, 0), "oi\n[imagem]\n[clipe]");
+        assert_eq!(strip_markers("oi\n[imagem]", 1, 1), "oi\n[imagem]");
+        // An image-only marker still strips through `strip_markers`.
+        assert_eq!(strip_markers("oi\n[2 imagens]", 2, 0), "oi");
+    }
+
+    #[test]
+    fn a_clip_is_told_apart_from_an_image_and_an_old_app_sees_its_marker() {
+        let mut m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: with_markers("boa", 1, 1), created_at_ms: 4, attachments: vec![att(7), clip(8, 30_000)], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        assert_eq!(m.attachment_counts(), (1, 1));
+        assert_eq!(m.caption(), "boa");
+        assert_eq!(m.content, "boa\n[imagem]\n[clipe]");
+        assert!(m.attachments[1].is_clip() && !m.attachments[0].is_clip());
+        // The wire keeps `duration_ms` out of an image and carries it on a clip.
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(json.matches("\"duration_ms\"").count(), 1);
+        m.attachments.clear();
+        assert_eq!(m.caption(), "boa\n[imagem]\n[clipe]", "without the rows the text is shown as it is");
     }
 
     #[test]

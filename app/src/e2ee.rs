@@ -583,8 +583,9 @@ impl E2ee {
         Ok(crypto::seal(&key, &crypto::channel_aad(channel.0, me.0), text))
     }
 
-    /// Decrypt one channel message (an unsealed line passes through).
-    pub fn open_channel(&self, channel: ChannelId, author: UserId, content: &str, images: usize) -> String {
+    /// Decrypt one channel message (an unsealed line passes through). `images` / `clips` are the
+    /// attachment counts of the message, whose clear-text markers sit after the sealed body.
+    pub fn open_channel(&self, channel: ChannelId, author: UserId, content: &str, images: usize, clips: usize) -> String {
         if !crypto::is_sealed(content) {
             return content.to_string();
         }
@@ -601,16 +602,10 @@ impl E2ee {
         if keys.is_empty() {
             return LOCKED_TEXT.into();
         }
-        let body = match images {
-            0 => content,
-            n => match content.strip_suffix(&vox_proto::attachment_marker(n)) {
-                Some(rest) => rest.trim_end_matches('\n'),
-                None => content,
-            },
-        };
+        let body = vox_proto::strip_markers(content, images, clips);
         for key in keys {
             if let Some(text) = crypto::open(&key, &crypto::channel_aad(channel.0, author.0), body) {
-                return if images == 0 { text } else { vox_proto::with_attachment_marker(&text, images) };
+                return vox_proto::with_markers(&text, images, clips);
             }
         }
         LOCKED_TEXT.into()
@@ -647,23 +642,16 @@ impl E2ee {
         Ok(crypto::seal(&key, &crypto::dm_aad(dm.0, me.0), text))
     }
 
-    pub fn open_dm(&self, dm: DmId, author: UserId, content: &str, images: usize) -> String {
+    pub fn open_dm(&self, dm: DmId, author: UserId, content: &str, images: usize, clips: usize) -> String {
         if !crypto::is_sealed(content) {
             return content.to_string();
         }
         let Some(key) = self.dm_counterpart(dm, author).and_then(|peer| self.dm_key_with(peer)) else {
             return LOCKED_TEXT.into();
         };
-        let body = match images {
-            0 => content,
-            n => match content.strip_suffix(&vox_proto::attachment_marker(n)) {
-                Some(rest) => rest.trim_end_matches('\n'),
-                None => content,
-            },
-        };
+        let body = vox_proto::strip_markers(content, images, clips);
         match crypto::open(&key, &crypto::dm_aad(dm.0, author.0), body) {
-            Some(text) if images == 0 => text,
-            Some(text) => vox_proto::with_attachment_marker(&text, images),
+            Some(text) => vox_proto::with_markers(&text, images, clips),
             None => LOCKED_TEXT.into(),
         }
     }
@@ -1110,11 +1098,11 @@ mod tests {
         e.set_hub_key(key);
         let sealed = e.seal_channel(ChannelId(4), "oi, turma").unwrap();
         assert!(crypto::is_sealed(&sealed));
-        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &sealed, 0), "oi, turma");
-        assert_eq!(e.open_channel(ChannelId(5), UserId(1), &sealed, 0), LOCKED_TEXT);
+        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &sealed, 0, 0), "oi, turma");
+        assert_eq!(e.open_channel(ChannelId(5), UserId(1), &sealed, 0, 0), LOCKED_TEXT);
         // Another installation has no key.
         let other = E2ee::load(keys_path(Some(&temp_dir("other"))));
-        assert_eq!(other.open_channel(ChannelId(4), UserId(1), &sealed, 0), LOCKED_TEXT);
+        assert_eq!(other.open_channel(ChannelId(4), UserId(1), &sealed, 0, 0), LOCKED_TEXT);
     }
 
     #[test]
@@ -1128,8 +1116,16 @@ mod tests {
         // caption.
         let sealed = e.seal_channel(ChannelId(4), "olha isso").unwrap();
         let stored = vox_proto::with_attachment_marker(&sealed, 2);
-        let shown = e.open_channel(ChannelId(4), UserId(1), &stored, 2);
+        let shown = e.open_channel(ChannelId(4), UserId(1), &stored, 2, 0);
         assert_eq!(vox_proto::strip_attachment_marker(&shown, 2), "olha isso");
+        // A picture and a clip: both marker lines sit after the envelope and both come back.
+        let stored = vox_proto::with_markers(&sealed, 1, 2);
+        let shown = e.open_channel(ChannelId(4), UserId(1), &stored, 1, 2);
+        assert_eq!(vox_proto::strip_markers(&shown, 1, 2), "olha isso");
+        assert_eq!(shown, format!("olha isso\n[imagem]\n[2 clipes]"));
+        // A clip only.
+        let stored = vox_proto::with_markers(&sealed, 0, 1);
+        assert_eq!(vox_proto::strip_markers(&e.open_channel(ChannelId(4), UserId(1), &stored, 0, 1), 0, 1), "olha isso");
     }
 
     #[test]
@@ -1142,11 +1138,11 @@ mod tests {
         alice.learn_peer_code(UserId(2), &bob.public_code());
         bob.learn_peer_code(UserId(1), &alice.public_code());
         let sealed = alice.seal_dm(DmId(9), UserId(2), "só nós").unwrap();
-        assert_eq!(bob.open_dm(DmId(9), UserId(1), &sealed, 0), "só nós");
-        assert_eq!(alice.open_dm(DmId(9), UserId(1), &sealed, 0), LOCKED_TEXT, "my own line needs the conversation's other side");
+        assert_eq!(bob.open_dm(DmId(9), UserId(1), &sealed, 0, 0), "só nós");
+        assert_eq!(alice.open_dm(DmId(9), UserId(1), &sealed, 0, 0), LOCKED_TEXT, "my own line needs the conversation's other side");
         alice.set_dm_peer(DmId(9), UserId(2));
         bob.set_dm_peer(DmId(9), UserId(1));
-        assert_eq!(alice.open_dm(DmId(9), UserId(1), &sealed, 0), "só nós", "my own line opens with the conversation's key");
+        assert_eq!(alice.open_dm(DmId(9), UserId(1), &sealed, 0, 0), "só nós", "my own line opens with the conversation's key");
     }
 
     #[test]
@@ -1276,9 +1272,9 @@ mod tests {
             let info = refresh(&hub_b, &b).await.expect("the directory answered");
             assert!(info.enabled && info.has_key, "a key holder handed the hub key out automatically");
             let sealed = a.seal_dm(DmId(7), login_b.user.id, "segredo").unwrap();
-            assert_eq!(b.open_dm(DmId(7), login_a.user.id, &sealed, 0), "segredo");
+            assert_eq!(b.open_dm(DmId(7), login_a.user.id, &sealed, 0, 0), "segredo");
             let sealed = a.seal_channel(ChannelId(3), "canal").unwrap();
-            assert_eq!(b.open_channel(ChannelId(3), login_a.user.id, &sealed, 0), "canal");
+            assert_eq!(b.open_channel(ChannelId(3), login_a.user.id, &sealed, 0, 0), "canal");
 
             // A member who holds the key (not an administrator) hands it to somebody who arrives
             // later: the key spreads with whoever is online, no role and no button needed.
@@ -1293,7 +1289,7 @@ mod tests {
             let info = refresh(&hub_c, &c).await.expect("the directory answered");
             assert!(info.has_key, "a plain member handed the hub key out");
             let sealed = c.seal_dm(DmId(8), login_b.user.id, "oi").unwrap();
-            assert_eq!(b.open_dm(DmId(8), login_c.user.id, &sealed, 0), "oi");
+            assert_eq!(b.open_dm(DmId(8), login_c.user.id, &sealed, 0, 0), "oi");
 
             server.shutdown().await;
         });
@@ -1428,14 +1424,14 @@ mod tests {
         e.record_epoch();
         let after = e.seal_channel(ChannelId(4), "depois da troca").unwrap();
 
-        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &before, 0), "antes da troca");
-        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &after, 0), "depois da troca");
+        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &before, 0, 0), "antes da troca");
+        assert_eq!(e.open_channel(ChannelId(4), UserId(1), &after, 0, 0), "depois da troca");
 
         // The history survives a restart, with the current key still in force.
         let again = E2ee::load(path);
         again.begin_session("srv", UserId(1));
         assert_eq!(again.hub_key(), Some(new));
-        assert_eq!(again.open_channel(ChannelId(4), UserId(1), &before, 0), "antes da troca");
+        assert_eq!(again.open_channel(ChannelId(4), UserId(1), &before, 0, 0), "antes da troca");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

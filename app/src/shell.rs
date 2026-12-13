@@ -82,7 +82,16 @@ impl App {
             .frame(egui::Frame::new().fill(theme::PAINEL()))
             .show(ui, |ui| self.left_panel(ui));
         match self.effective_mode() {
-            CenterMode::Chat => self.chat_center(ui),
+            CenterMode::Chat => {
+                if self.center == Center::Clips {
+                    // The local gallery: the sidebar stays, the center is the folder (`clips_ui.rs`).
+                    let dir = self.settings.clips.folder();
+                    let tx = self.backend.tx.clone();
+                    self.clips_lib.ui(ui, dir.as_deref(), &mut self.settings.clips, &tx);
+                } else {
+                    self.chat_center(ui);
+                }
+            }
             mode => self.stage_center(ui, mode),
         }
         let ctx = ui.ctx().clone();

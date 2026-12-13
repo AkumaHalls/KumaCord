@@ -8,8 +8,11 @@ description = "Screen/window capture, per-app audio capture and cameras (Windows
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 vox-log = { workspace = true }
+# Clips: NV12 preview frame -> JPEG card thumbnail (same crate the chat images use).
+jpeg-encoder = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"

@@ -6020,11 +6020,12 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vox-capture"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "hound",
+ "jpeg-encoder",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
@@ -6045,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "vox-client-core"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6068,6 +6069,7 @@ dependencies = [
  "softbuffer",
  "symphonia",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.29.0",
  "tracing",
@@ -6084,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "vox-log"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "tracing",
  "tracing-appender",
@@ -6093,7 +6095,7 @@ dependencies = [
 
 [[package]]
 name = "vox-proto"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -6102,7 +6104,7 @@ dependencies = [
 
 [[package]]
 name = "voxhub-app"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6129,7 +6131,7 @@ dependencies = [
 
 [[package]]
 name = "voxhub-server"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6155,6 +6157,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "toml",
  "tower",
  "tracing",

@@ -33,6 +33,7 @@ pub mod serve;
 pub mod sounds;
 pub mod state;
 pub mod util;
+pub mod video;
 pub mod voice_guard;
 pub mod ws;
 

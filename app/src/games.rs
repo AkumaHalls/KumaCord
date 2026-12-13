@@ -230,24 +230,31 @@ pub fn detect() -> Option<&'static str> {
     detect_from(&running_exes())
 }
 
+/// The running process of the game (its catalogue name and pid), if any. The same ordering as
+/// [`detect_from`], so the presence field and the clips recorder always agree on the game.
+pub fn detect_process() -> Option<(&'static str, u32)> {
+    detect_process_from(&running_processes())
+}
+
+/// Pure core of [`detect_process`]: the first catalogue hit in the sorted list.
+pub fn detect_process_from(procs: &[(String, u32)]) -> Option<(&'static str, u32)> {
+    let mut sorted: Vec<&(String, u32)> = procs.iter().collect();
+    sorted.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    sorted.iter().find_map(|(exe, pid)| catalogue_lookup(exe).map(|name| (name, *pid)))
+}
+
 // ---------------------------------------------------------------- Windows: the real thing
 
-/// The executable basenames (lowercased, without ".exe") of the processes running right now.
-///
-/// A Toolhelp32 process snapshot: the same call Discord makes, and the only one that gives the
-/// executable name of every process without opening a handle on each. Empty on any failure (no
-/// snapshot, no first entry): a failed poll is indistinguishable from "nothing running", which is
-/// the safe answer for a presence field.
+/// The executable basenames (lowercased, without ".exe") and pids of the processes running right
+/// now. Same snapshot as [`running_exes`], keeping the pid for the clips recorder.
 #[cfg(windows)]
-pub fn running_exes() -> Vec<String> {
+pub fn running_processes() -> Vec<(String, u32)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 
-    let mut out: Vec<String> = Vec::new();
-    // SAFETY: `snap` is an opaque read-only handle to a snapshot of the process list, used only as
-    // an argument to Process32FirstW/NextW and closed with CloseHandle on every path below.
-    // `entry` is a local struct whose `dwSize` is set to its own size before the first call, which
-    // is what both APIs require, and its `szExeFile` is a fixed-size buffer owned by this frame.
+    let mut out: Vec<(String, u32)> = Vec::new();
+    // SAFETY: as in `running_exes`: an opaque snapshot handle closed on every path, a local
+    // PROCESSENTRY32W with its own size set, and a fixed-size szExeFile buffer owned by the frame.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -258,7 +265,7 @@ pub fn running_exes() -> Vec<String> {
         let mut more = Process32FirstW(snap, &mut entry);
         while more != 0 {
             if let Some(name) = basename_from_wide(&entry.szExeFile) {
-                out.push(name);
+                out.push((name, entry.th32ProcessID));
             }
             more = Process32NextW(snap, &mut entry);
         }
@@ -267,6 +274,20 @@ pub fn running_exes() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The executable basenames (lowercased, without ".exe") of the processes running right now.
+///
+/// A Toolhelp32 process snapshot: the same call Discord makes, and the only one that gives the
+/// executable name of every process without opening a handle on each. Empty on any failure (no
+/// snapshot, no first entry): a failed poll is indistinguishable from "nothing running", which is
+/// the safe answer for a presence field.
+#[cfg(windows)]
+pub fn running_exes() -> Vec<String> {
+    let mut names: Vec<String> = running_processes().into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The basename in a `szExeFile` buffer: up to the first NUL, the last path segment (some builds
@@ -292,9 +313,34 @@ pub fn running_exes() -> Vec<String> {
     Vec::new()
 }
 
+/// Non-Windows: nothing to poll, the feature is Windows-only (as it is in Discord).
+#[cfg(not(windows))]
+pub fn running_processes() -> Vec<(String, u32)> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pid the clips recorder gets is the one of the same game the presence field names, and
+    /// the answer does not depend on the snapshot's order.
+    #[test]
+    fn the_detected_process_carries_the_game_pid() {
+        let procs = vec![
+            ("steam".to_string(), 10),
+            ("cs2".to_string(), 4242),
+            ("chrome".to_string(), 77),
+            ("cs2".to_string(), 999),
+        ];
+        assert_eq!(detect_process_from(&procs), Some(("Counter-Strike 2", 999)));
+        // Two copies of the same game: the lowest pid wins, always.
+        let mut flipped = procs.clone();
+        flipped.reverse();
+        assert_eq!(detect_process_from(&flipped), Some(("Counter-Strike 2", 999)));
+        assert_eq!(detect_process_from(&[("explorer".to_string(), 1)]), None);
+        assert_eq!(detect_process_from(&[]), None);
+    }
 
     /// The catalogue itself: lowercase keys, no ".exe", no duplicate keys, every key reachable, and
     /// a sane number of distinct games (the aliases do not count towards it).

@@ -240,6 +240,7 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit:
                     thumb_w: c.thumb_w,
                     thumb_h: c.thumb_h,
                     animated: c.animated,
+                    dur: 0,
                 });
                 let (main, thumb) = match &sealed {
                     Some(s) => (s.main.as_slice(), s.thumb.as_deref()),
@@ -266,14 +267,14 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: ImageCmd, emit:
                         mention_everyone: extras.mention_everyone,
                     };
                     hub.send_channel_request(ch, &req).await.map(|mut m| {
-                        m.content = e2ee.open_channel(ch, m.author.id, &m.content, m.attachments.len());
+                        m.content = e2ee.open_channel(ch, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
                         SentMessage::Channel(Box::new(m))
                     })
                 }
                 Target::Dm(dm) => {
                     let req = vox_proto::DmSendRequest { content, attachments: ids, reply_to: extras.reply_to.map(vox_proto::DmMessageId) };
                     hub.send_dm_request(dm, &req).await.map(|mut m| {
-                        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+                        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
                         SentMessage::Dm(Box::new(m))
                     })
                 }
@@ -1146,6 +1147,53 @@ pub fn show_attachments(ui: &mut egui::Ui, images: &mut ImagesUi, atts: &[Attach
     clicked
 }
 
+/// Draw a clip attachment under a message: its frame, a play badge and the length. Returns true
+/// when it was clicked (the App downloads it and opens the player).
+pub fn show_clip_card(ui: &mut egui::Ui, images: &mut ImagesUi, att: &Attachment, auto: bool, on_screen: bool) -> bool {
+    let w = ui.available_width().min(400.0).max(160.0);
+    let size = Vec2::new(w, (w * 9.0 / 16.0).round());
+    ui.add_space(2.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = resp.on_hover_text(format!("Clipe · {}", crate::clips_ui::format_length(att.duration_ms)));
+    let key = ImgKey::of(att);
+    let allowed = auto || images.allowed.contains(&key);
+    let now = Instant::now();
+    if on_screen && allowed {
+        images.store.want_thumb(key, now);
+    }
+    let thumb = images.store.thumb_texture_for(ui.ctx(), key, now).filter(|_| allowed);
+    match thumb {
+        Some(tex) => {
+            let uv = crate::avatars::cover_uv(rect, [att.thumb_w.max(1) as usize, att.thumb_h.max(1) as usize]);
+            egui::Image::new(egui::load::SizedTexture::new(tex, rect.size()))
+                .uv(uv)
+                .corner_radius(ROUND)
+                .paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, ROUND, ui.visuals().faint_bg_color);
+            let text = if allowed { ph::PLAY.to_string() } else { format!("{} Clipe · {} · clique para carregar", ph::PLAY, crate::clips_ui::format_length(att.duration_ms)) };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), ui.visuals().weak_text_color());
+            if resp.clicked() && !allowed {
+                images.allowed.insert(key);
+            }
+        }
+    }
+    // The play badge and the length, readable over any frame.
+    let center = rect.left_center() + Vec2::new(34.0, 0.0);
+    ui.painter().circle_filled(center, 20.0, Color32::from_black_alpha(165));
+    ui.painter().text(center, egui::Align2::CENTER_CENTER, ph::PLAY, crate::theme::body(16.0), Color32::WHITE);
+    let label = crate::clips_ui::format_length(att.duration_ms);
+    let galley = ui.painter().layout_no_wrap(label, crate::theme::semibold(11.5), Color32::WHITE);
+    let pad = Vec2::new(6.0, 3.0);
+    let pill = Rect::from_min_size(rect.right_bottom() - Vec2::new(galley.size().x + pad.x * 2.0 + 8.0, galley.size().y + pad.y * 2.0 + 8.0), galley.size() + pad * 2.0);
+    ui.painter().rect_filled(pill, 4.0, Color32::from_black_alpha(165));
+    ui.painter().galley(pill.min + pad, galley, Color32::WHITE);
+    ui.add_space(2.0);
+    resp.clicked() && allowed
+}
+
 // ---------------------------------------------------------------- the store
 
 enum Bytes {
@@ -1585,7 +1633,7 @@ mod tests {
     fn a_reused_id_with_other_content_is_a_different_image() {
         let mut s = ImageStore::default();
         let t0 = Instant::now();
-        let old = Attachment { id: AttachmentId(7), mime: "image/webp".into(), width: 10, height: 10, size: 1, thumb_w: 10, thumb_h: 10, animated: false, hash: "00000000000000aa".into(), sealed: false, nonce: String::new(), key_id: 0 };
+        let old = Attachment { id: AttachmentId(7), mime: "image/webp".into(), width: 10, height: 10, size: 1, thumb_w: 10, thumb_h: 10, animated: false, hash: "00000000000000aa".into(), sealed: false, nonce: String::new(), key_id: 0, duration_ms: 0 };
         let new = Attachment { hash: "00000000000000bb".into(), ..old.clone() };
         let (ko, kn) = (ImgKey::of(&old), ImgKey::of(&new));
         assert_ne!(ko, kn);

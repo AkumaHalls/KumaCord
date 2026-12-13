@@ -124,6 +124,30 @@ pub enum MicSink {
     Discard,
 }
 
+/// A clip's microphone track: the processed 10 ms chunks exactly as they go to the room, with the
+/// mute and the gate already applied (a muted mic records silence). The holder travels with the
+/// session from the start, so clips can be turned on and off while the mic stream keeps running.
+#[derive(Clone, Default)]
+pub struct MicTap {
+    inner: Arc<Mutex<Option<MicTapFn>>>,
+}
+
+pub type MicTapFn = Arc<dyn Fn(&[i16]) + Send + Sync>;
+
+impl MicTap {
+    pub fn set(&self, tap: Option<MicTapFn>) {
+        *self.inner.lock() = tap;
+    }
+
+    /// Call the tap, if any, outside the holder's lock.
+    pub fn emit(&self, chunk: &[i16]) {
+        let tap = self.inner.lock().clone();
+        if let Some(tap) = tap {
+            tap(chunk);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MicConfig {
     pub device: Option<String>,
@@ -136,6 +160,8 @@ pub struct MicConfig {
     /// Noise suppression level (the AI denoiser reads it on every chunk) and the voice changer
     /// setting it carries.
     pub noise: Arc<NoiseControl>,
+    /// Clip recording tap (v1.2).
+    pub tap: MicTap,
 }
 
 #[derive(Clone)]
@@ -488,6 +514,7 @@ struct MicState {
     resampled: Vec<f32>,
     chunk: Vec<i16>,
     was_muted: bool,
+    tap: MicTap,
 }
 
 impl MicState {
@@ -549,6 +576,8 @@ impl MicState {
         // Level meter + voice-activity gate on what would be sent; a closed gate turns the chunk
         // into digital silence (which the Opus DTX makes nearly free).
         self.gate.process(&mut self.chunk);
+        // The clip's microphone track is what the room would hear (post-denoise, post-gate).
+        self.tap.emit(&self.chunk);
         if self.sink.send(&self.chunk) {
             self.counters.audio(&self.chunk);
         } else {
@@ -579,6 +608,7 @@ fn open_mic(host: &cpal::Host, cfg: MicConfig, on_lost: impl Fn() + Send + 'stat
         resampled: Vec::with_capacity(4096),
         chunk: Vec::with_capacity(MIC_CHUNK),
         was_muted: false,
+        tap: cfg.tap,
     };
     let stream = match supported.sample_format() {
         SampleFormat::F32 => build_mic::<f32>(&device, &config, state, on_lost)?,
@@ -842,6 +872,7 @@ mod tests {
             resampled: Vec::new(),
             chunk: Vec::new(),
             was_muted: false,
+            tap: MicTap::default(),
         };
         (st, muted, mixer)
     }

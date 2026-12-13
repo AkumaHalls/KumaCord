@@ -368,6 +368,8 @@ egui_phosphor::subset! {
             PENCIL_SIMPLE, PHONE, PHONE_X, PLAY, PLUS, PLUS_CIRCLE, PROHIBIT, PUSH_PIN, RECORD, SCREENCAST, SHIELD,
             SMILEY, SPARKLE, SPEAKER_HIGH, SPEAKER_LOW, SPEAKER_SIMPLE_HIGH, SPEAKER_SLASH, SQUARE_SPLIT_HORIZONTAL,
             SQUARES_FOUR, STOP, TRASH, USER, USERS, USERS_THREE, VIDEO_CAMERA, VIDEO_CAMERA_SLASH, WARNING, WRENCH, X,
+            // (clips: the gallery's row, the favorite star on the cards; the player's pause.)
+            FILM_STRIP, STAR, PAUSE,
             // (v1.4: the settings navigation: appearance, accessibility, language, devices and the
             // two account actions.)
             DEVICES, KEY, PAINT_BRUSH, PERSON_ARMS_SPREAD, SIGN_OUT, TRANSLATE,

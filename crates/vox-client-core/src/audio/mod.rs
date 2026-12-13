@@ -19,6 +19,7 @@ pub mod voicefx;
 mod voicefx_eval;
 
 pub use mixer::{Gain, Mixer, SourceCtl, SourceId, MAX_GAIN, MIX_10MS, MIX_CHANNELS, MIX_RATE};
+pub use device::MicTap;
 pub use alerts::AlertKind;
 pub use prefs::{AudioPrefs, UserAudio};
 pub use denoise::{NoiseControl, NoiseLevel};

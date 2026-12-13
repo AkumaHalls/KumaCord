@@ -146,7 +146,7 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: DmCmd) -> DmEv 
             };
             let req = vox_proto::DmSendRequest { content: sealed, attachments: Vec::new(), reply_to };
             let result = hub.send_dm_request(dm, &req).await.map_err(err).map(|mut m| {
-                m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+                m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
                 m
             });
             DmEv::Sent { dm, content, result }
@@ -188,7 +188,7 @@ fn open_page(mut page: Vec<DmMessage>, dm: DmId, e2ee: &crate::e2ee::E2ee) -> Ve
         }
     }
     for m in &mut page {
-        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.len());
+        m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
     }
     page
 }

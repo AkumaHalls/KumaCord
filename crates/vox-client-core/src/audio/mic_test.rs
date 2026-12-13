@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-use super::device::{new_voice_apm, AudioIo, MicConfig, MicSink, PlaybackConfig};
+use super::device::{new_voice_apm, AudioIo, MicConfig, MicSink, MicTap, PlaybackConfig};
 use super::denoise::NoiseControl;
 use super::gate::VoiceGate;
 use super::mixer::Mixer;
@@ -54,6 +54,7 @@ impl MicTest {
             counters: Arc::new(StreamCounters::default()),
             gate: cfg.gate.clone(),
             noise: cfg.noise.clone(),
+            tap: MicTap::default(),
         };
         let playback = cfg.playback.then(|| PlaybackConfig {
             device: cfg.output_device,

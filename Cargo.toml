@@ -13,7 +13,7 @@ exclude = ["vendor/deep_filter"]
 
 [workspace.package]
 edition = "2021"
-version = "1.9.4"
+version = "2.0.0"
 publish = false
 
 [workspace.dependencies]
@@ -53,6 +53,15 @@ opt-level = "z"
 # Less debug info in dev/test builds: lower peak RAM while linking and much smaller target dirs.
 [profile.dev]
 debug = "line-tables-only"
+
+# The player decodes and converts 1080p frames; unoptimized per-pixel loops in our own crates
+# turned a 13 s clip into 107 s of decoding (a frame every ~280 ms, unwatchable). Hot local
+# crates get the optimizer even in the dev build used for testing.
+[profile.dev.package.vox-capture]
+opt-level = 3
+
+[profile.dev.package.voxhub-app]
+opt-level = 2
 
 [profile.dev.package."*"]
 opt-level = 2

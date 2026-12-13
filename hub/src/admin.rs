@@ -513,6 +513,39 @@ pub async fn unban_user(State(s): State<AppState>, me: Authed, Path(id): Path<Us
     Ok(ok())
 }
 
+/// `DELETE /api/admin/users/{id}` (v2.0): erases the account for good. Everything personal is
+/// gone (password, picture, banner, profile, roles, badges, keys, sessions, devices, invites),
+/// the person is cut from the server like a ban, and their name stays as a tombstone — nobody
+/// registers it again and the messages already written keep an author ("Conta excluída").
+///
+/// Admin+ only, and only somebody the caller outranks: an Admin cannot erase another Admin or
+/// the Owner, and nobody erases themselves (hand the server over or ask another admin).
+pub async fn delete_user(State(s): State<AppState>, me: Authed, Path(id): Path<UserId>) -> ApiResult<OkResponse> {
+    if !me.role.can_admin() {
+        return Err(forbidden());
+    }
+    if id == me.user.id {
+        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "not on yourself"));
+    }
+    let t = target_row(&s, id).await?;
+    if t.deleted {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "account already deleted"));
+    }
+    let theirs = t.role(&s.owner());
+    if theirs == Role::Owner || !me.role.outranks(theirs) {
+        return Err(forbidden());
+    }
+    // Tell them why while their socket can still hear it, then erase and cut.
+    s.send_to(id, &ServerEvent::Moderated { action: ModAction::Banned { reason: "sua conta foi excluída do servidor".into() }, by: me.user.clone() });
+    s.db.call(move |c| db::delete_account(c, id)).await?;
+    s.kick(id, None);
+    voice_guard::revoke(&s, id).await;
+    s.force_leave(id);
+    let detail = format!("@{}, id {}", t.username, id.0);
+    audit(&s, Some(me.user.id), AUDIT_DELETE_ACCOUNT, Some(id), detail).await;
+    Ok(ok())
+}
+
 // ---------------------------------------------------------------- custom roles (v1.1)
 
 /// The permission gate of the custom-role world (v1.2: the full effective mask — fixed ladder,

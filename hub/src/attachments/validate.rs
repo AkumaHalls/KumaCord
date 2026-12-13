@@ -39,6 +39,8 @@ pub enum Kind {
     /// v1.9.1: opaque bytes (a sealed image). The hub stores them without decoding or cleaning;
     /// only the members holding the hub key can open them.
     Sealed,
+    /// v2: an MP4 clip. Checked by [`crate::video`], never decoded here.
+    Mp4,
 }
 
 impl Kind {
@@ -49,11 +51,12 @@ impl Kind {
             Kind::Gif => "image/gif",
             Kind::WebP => "image/webp",
             Kind::Sealed => "application/octet-stream",
+            Kind::Mp4 => "video/mp4",
         }
     }
 
     pub fn from_mime(m: &str) -> Option<Kind> {
-        [Kind::Jpeg, Kind::Png, Kind::Gif, Kind::WebP, Kind::Sealed].into_iter().find(|k| k.mime() == m)
+        [Kind::Jpeg, Kind::Png, Kind::Gif, Kind::WebP, Kind::Sealed, Kind::Mp4].into_iter().find(|k| k.mime() == m)
     }
 
     pub fn ext(self) -> &'static str {
@@ -63,6 +66,7 @@ impl Kind {
             Kind::Gif => "gif",
             Kind::WebP => "webp",
             Kind::Sealed => "bin",
+            Kind::Mp4 => "mp4",
         }
     }
 }
@@ -70,7 +74,7 @@ impl Kind {
 /// Why an upload was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// Not JPEG / PNG / GIF / WebP.
+    /// Not JPEG / PNG / GIF / WebP / MP4.
     Unsupported,
     /// The container or the picture data is broken.
     Damaged,
@@ -82,6 +86,8 @@ pub enum Refusal {
     TooBig { animated: bool },
     /// The thumbnail does not match the image (shape, size, format).
     BadThumb,
+    /// A clip the hub cannot serve (`crate::video::Refusal` says why).
+    Clip(crate::video::Refusal),
 }
 
 /// A checked file, ready to store.
@@ -104,6 +110,8 @@ pub fn sniff(b: &[u8]) -> Option<Kind> {
         Some(Kind::Gif)
     } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
         Some(Kind::WebP)
+    } else if b.len() >= 12 && &b[4..8] == b"ftyp" {
+        Some(Kind::Mp4)
     } else {
         None
     }
@@ -121,6 +129,9 @@ fn thumb_err(e: ThumbError) -> Refusal {
 /// thumbnail the hub may have to make).
 pub fn image(raw: &[u8]) -> Result<(Clean, DynamicImage), Refusal> {
     let kind = sniff(raw).ok_or(Refusal::Unsupported)?;
+    if matches!(kind, Kind::Mp4 | Kind::Sealed) {
+        return Err(Refusal::Unsupported);
+    }
     let (mut bytes, container_animated) = strip(kind, raw).ok_or(Refusal::Damaged)?;
     let mut kind_out = kind;
     let first = if kind == Kind::Jpeg && needs_rotation(raw) {
@@ -257,8 +268,9 @@ pub fn strip(kind: Kind, b: &[u8]) -> Option<(Vec<u8>, bool)> {
         Kind::Png => strip_png(b).map(|v| (v, false)),
         Kind::Gif => strip_gif(b).map(|(v, frames)| (v, frames > 1)),
         Kind::WebP => strip_webp(b),
-        // Never sniffed; sealed bytes are not a container the hub reads.
-        Kind::Sealed => None,
+        // Never sniffed here; sealed bytes are not a container the hub reads, and an MP4 is
+        // checked by `crate::video` instead.
+        Kind::Sealed | Kind::Mp4 => None,
     }
 }
 

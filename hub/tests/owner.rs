@@ -299,7 +299,8 @@ async fn a_login_from_a_non_loopback_address_does_not_claim() {
     write_config(dir.path(), None);
     let server = start_in(dir.path(), "0.0.0.0:0").await;
     let host = format!("{lan}:{}", server.addr.port());
-    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).build().unwrap();
+    // No proxy: the test talks to this machine directly (a system proxy would answer 502).
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).no_proxy().build().unwrap();
     let req = LoginRequest { username: "anfitriao".into(), server_password: String::new(), protocol_version: PROTOCOL_VERSION, ..Default::default() };
     let r = match http.post(format!("http://{host}/api/login")).json(&req).send().await {
         Ok(r) => r,

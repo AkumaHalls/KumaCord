@@ -86,6 +86,7 @@ pub struct Focus {
 /// else the DM or the text channel picked last.
 pub fn open_in_center(f: Focus) -> Open {
     match (f.center, f.call) {
+        (Center::Clips, _) => Open::Nothing,
         (Center::Call, Some(ch)) => Open::Stage(ch),
         _ => match (f.dm, f.text) {
             (Some(dm), _) => Open::Dm(dm),
@@ -99,6 +100,7 @@ pub fn open_in_center(f: Focus) -> Open {
 /// remembered stage mode (a remembered Chat shows the cards: the stage was asked for).
 pub fn effective_mode(center: Center, in_call: bool, remembered: CenterMode) -> CenterMode {
     match (center, in_call, remembered) {
+        (Center::Clips, _, _) => CenterMode::Chat,
         (Center::Chat, _, _) | (_, false, _) => CenterMode::Chat,
         (Center::Call, true, CenterMode::CardsWithChat) => CenterMode::CardsWithChat,
         (Center::Call, true, _) => CenterMode::Cards,
@@ -155,6 +157,9 @@ impl App {
 
     /// The text channel whose chat is on screen (see [`text_on_screen`]).
     pub fn chat_on_screen(&self) -> Option<ChannelId> {
+        if self.center == Center::Clips {
+            return None;
+        }
         let main = self.screen == crate::app::Screen::Main;
         text_on_screen(main, self.stage_fullscreen, self.open_in_center(), self.effective_mode(), self.docked_channel())
     }

@@ -17,7 +17,7 @@ mod imp {
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
-        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     fn err(what: &str, e: windows::core::Error) -> String {
@@ -78,6 +78,27 @@ mod imp {
                     out.push(path_of(&item)?);
                 }
                 Ok(out)
+            }
+        })
+    }
+
+    pub fn folder(owner: Option<isize>, title: &str) -> Result<Option<PathBuf>, String> {
+        with_com(|| {
+            // SAFETY: as in `open`; a folder picker has no file types and no multi-select.
+            unsafe {
+                let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|e| err("folder dialog", e))?;
+                let opts = dlg.GetOptions().map_err(|e| err("folder dialog", e))? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+                dlg.SetOptions(opts).map_err(|e| err("folder dialog", e))?;
+                dlg.SetTitle(&HSTRING::from(title)).map_err(|e| err("folder dialog", e))?;
+                let parent = owner.map(|h| HWND(h as *mut std::ffi::c_void));
+                if let Err(e) = dlg.Show(parent) {
+                    if e.code() == ERROR_CANCELLED.to_hresult() {
+                        return Ok(None);
+                    }
+                    return Err(err("folder dialog", e));
+                }
+                let item = dlg.GetResult().map_err(|e| err("folder dialog", e))?;
+                path_of(&item).map(Some)
             }
         })
     }
@@ -147,6 +168,11 @@ mod imp {
         Ok(run(&script)?.map(|t| t.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default())
     }
 
+    pub fn folder(_owner: Option<isize>, title: &str) -> Result<Option<PathBuf>, String> {
+        let script = format!("POSIX path of (choose folder with prompt {})", quoted(title));
+        Ok(run(&script)?.map(PathBuf::from))
+    }
+
     pub fn save(_owner: Option<isize>, title: &str, file_name: &str, _filter: (&str, &str), ext: &str) -> Result<Option<PathBuf>, String> {
         let script = format!("POSIX path of (choose file name with prompt {} default name {})", quoted(title), quoted(file_name));
         Ok(run(&script)?.map(|p| {
@@ -167,6 +193,10 @@ mod imp {
         Err("Escolher arquivo só está disponível no Windows.".into())
     }
 
+    pub fn folder(_owner: Option<isize>, _title: &str) -> Result<Option<PathBuf>, String> {
+        Err("Escolher pasta só está disponível no Windows.".into())
+    }
+
     pub fn save(_owner: Option<isize>, _title: &str, _file_name: &str, _filter: (&str, &str), _ext: &str) -> Result<Option<PathBuf>, String> {
         Err("Salvar arquivo só está disponível no Windows.".into())
     }
@@ -175,6 +205,11 @@ mod imp {
 /// "Abrir": the chosen files (empty: cancelled). `owner` is the parent window.
 pub fn open(owner: Option<isize>, title: &str, filter: (&str, &str), multi: bool) -> Result<Vec<PathBuf>, String> {
     imp::open(owner, title, filter, multi)
+}
+
+/// "Escolher pasta": the chosen folder (`None`: cancelled). Blocks like the file dialogs.
+pub fn folder(owner: Option<isize>, title: &str) -> Result<Option<PathBuf>, String> {
+    imp::folder(owner, title)
 }
 
 /// "Salvar como": the chosen path (`None`: cancelled). `ext` without the dot.

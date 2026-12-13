@@ -333,6 +333,14 @@ pub async fn put_profile(State(s): State<AppState>, me: Authed, body: Result<Jso
     let display_name = req.display_name.as_deref().map(clean_display_name).transpose().map_err(refusal)?;
     let bio = req.bio.as_deref().map(clean_bio).transpose().map_err(refusal)?;
     let accent = req.accent.as_deref().map(clean_accent).transpose().map_err(refusal)?;
+    // v2.0: the display name people see goes through the same filter as a new nickname.
+    if s.cfg.block_offensive_names {
+        if let Some(Some(name)) = &display_name {
+            if vox_proto::offensive_name(name) {
+                return Err(ApiErr::new(StatusCode::BAD_REQUEST, "Esse nome não é permitido neste servidor."));
+            }
+        }
+    }
     if let Err(wait) = s.profiles.edits.allow(me.user.id, Instant::now()) {
         tracing::warn!(user = %me.user.username, "profile edit refused: rate limit");
         return Err(too_fast(wait, "profile"));

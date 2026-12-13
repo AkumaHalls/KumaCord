@@ -128,6 +128,8 @@ Run-Clients "multi"   @(@{role="multi-a"; name="mA1"; extra="--hwnd $h1"; delay=
 Run-Clients "stage"   @(@{role="multi-a"; name="sgA1"; extra="--hwnd $h1"; delay=2}, @{role="multi-a"; name="sgA2"; extra="--hwnd $h2"; delay=2}, @{role="cam-a"; name="sgC1"; extra="--hold 20"; delay=3}, @{role="stage-b"; name="sgB1"; extra=""; delay=0}) 300
 Run-Clients "audio"   @(@{role="audio-a"; name="dono"; extra=""; delay=3}, @{role="audio-b"; name="Tati"; extra=""; delay=0}) 300
 Run-Clients "mod"     @(@{role="mod-a"; name="dono"; extra="--mode Tati"; delay=3}, @{role="mod-b"; name="Tati"; extra=""; delay=0}) 300
+# v2.0: ban pill in the list, unban with the member back, account deletion and the tombstone.
+Run-Clients "modx"    @(@{role="modx-a"; name="dono"; extra="--mode Tati"; delay=3}, @{role="modx-b"; name="Tati"; extra=""; delay=0}) 300
 Run-Clients "avatar"  @(@{role="avatar-a"; name="dono"; extra=""; delay=3}, @{role="avatar-b"; name="Tati"; extra=""; delay=0}) 240
 Run-Clients "sound"   @(@{role="sound-a"; name="dono"; extra=""; delay=3}, @{role="sound-b"; name="Tati"; extra=""; delay=0}) 240
 Run-Clients "profile" @(@{role="profile-a"; name="dono"; extra=""; delay=3}, @{role="profile-b"; name="Tati"; extra=""; delay=0}) 240
