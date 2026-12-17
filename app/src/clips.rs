@@ -94,6 +94,8 @@ pub struct ClipsUi {
     integrations: Vec<IntegrationStatus>,
     /// The switches those statuses were produced for (an install runs only when they change).
     integrations_cfg: Option<GameEventsConfig>,
+    /// When the Arena Breakout log was last checked (the game may run long after the app).
+    integrations_check: Instant,
 }
 
 /// The parts of [`ClipsConfig`] a running capture can pick up live (changing any of them sends a
@@ -149,6 +151,7 @@ impl Default for ClipsUi {
             applied: None,
             integrations: Vec::new(),
             integrations_cfg: None,
+            integrations_check: Instant::now(),
         }
     }
 }
@@ -189,6 +192,7 @@ impl ClipsUi {
     fn sync_integrations(&mut self, settings: &ClipsSettings, tx: &UnboundedSender<Cmd>) {
         let cfg = settings.game_events_config();
         if self.integrations_cfg == Some(cfg) {
+            self.refresh_arena_status(&cfg);
             return;
         }
         self.integrations_cfg = Some(cfg);
@@ -198,6 +202,32 @@ impl ClipsUi {
             Vec::new()
         };
         let _ = tx.send(Cmd::ClipsEvents(cfg));
+    }
+
+    /// Arena Breakout has no file to install: its status is "the game wrote its log". The game can
+    /// run long after the app, so the answer is checked again every couple of seconds instead of
+    /// waiting for a switch to change.
+    fn refresh_arena_status(&mut self, cfg: &GameEventsConfig) {
+        if !cfg.any() || !cfg.allows(Game::ArenaBreakoutInfinite) {
+            return;
+        }
+        let Some(status) = self
+            .integrations
+            .iter()
+            .find(|s| s.game == Game::ArenaBreakoutInfinite)
+        else {
+            return;
+        };
+        if status.installed {
+            return;
+        }
+        if self.integrations_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.integrations_check = Instant::now();
+        if vox_client_core::clips::events::arena_log_path().is_some_and(|p| p.is_file()) {
+            self.integrations = crate::game_integrations::sync(cfg);
+        }
     }
 
     /// The "Lembretes" text the capture start owed (the App shows the Windows balloon).

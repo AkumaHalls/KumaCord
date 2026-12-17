@@ -640,7 +640,8 @@ enum Internal {
     ClipStartFailed(String),
     /// The save failed (nothing buffered, disk error).
     ClipSaveFailed(String),
-    /// A game event from a local integration (CS2, Dota 2, League, Rocket League).
+    /// A game event from a local integration (CS2, Dota 2, League, Rocket League, Arena
+    /// Breakout: Infinite).
     GameEvent(GameEvent),
 }
 

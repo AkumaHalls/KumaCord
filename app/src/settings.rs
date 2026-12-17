@@ -235,6 +235,7 @@ pub struct ClipsSettings {
     pub game_dota2: bool,
     pub game_league: bool,
     pub game_rocket_league: bool,
+    pub game_arena_breakout: bool,
     /// The clips folder (`None`: `<data>/clips`).
     pub dir: Option<String>,
     /// The clip keybind: Alt + this virtual-key code (VK_C, `C`, by default).
@@ -269,6 +270,7 @@ impl Default for ClipsSettings {
             game_dota2: true,
             game_league: true,
             game_rocket_league: true,
+            game_arena_breakout: true,
             dir: None,
             hotkey_vk: 0x43,
             hotkey_name: "C".into(),
@@ -325,7 +327,7 @@ impl ClipsSettings {
         Some(cfg)
     }
 
-    /// The four in-game integrations, as the listeners read them.
+    /// The five in-game integrations, as the listeners read them.
     pub fn game_events_config(&self) -> vox_client_core::clips::GameEventsConfig {
         vox_client_core::clips::GameEventsConfig {
             enabled: self.enabled && self.game_events,
@@ -333,6 +335,7 @@ impl ClipsSettings {
             dota2: self.game_dota2,
             league: self.game_league,
             rocket_league: self.game_rocket_league,
+            arena_breakout: self.game_arena_breakout,
         }
     }
 }
@@ -1041,6 +1044,36 @@ mod tests {
         assert!(clip_hotkey_conflicts(0x43, true, 0x43));
         assert!(!clip_hotkey_conflicts(0x43, false, 0x43));
         assert!(!clip_hotkey_conflicts(0x43, true, 0x56));
+    }
+
+    /// The five in-game integrations are on by default and follow their own switches; the master
+    /// "Salvar eventos do jogo" closes all of them.
+    #[test]
+    fn the_five_game_integrations_follow_their_switches() {
+        use vox_client_core::clips::Game;
+        let mut on = ClipsSettings {
+            enabled: true,
+            game_events: true,
+            ..ClipsSettings::default()
+        };
+        assert!(on.game_arena_breakout);
+        for game in [
+            Game::Cs2,
+            Game::Dota2,
+            Game::League,
+            Game::RocketLeague,
+            Game::ArenaBreakoutInfinite,
+        ] {
+            assert!(on.to_service().unwrap().game_events.allows(game), "{game:?}");
+        }
+        on.game_arena_breakout = false;
+        assert!(!on
+            .to_service()
+            .unwrap()
+            .game_events
+            .allows(Game::ArenaBreakoutInfinite));
+        on.game_events = false;
+        assert!(!on.to_service().unwrap().game_events.any());
     }
 
     #[test]

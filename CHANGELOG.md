@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.1.0] - 2026-12-14
+
+### Presença e Clipes
+
+- **Muito mais jogos contam como "Jogando"**: o catálogo de executáveis passou de ~70 para mais de
+  450 jogos — shooters modernos (Battlefield, Call of Duty, Escape from Tarkov, Squad), extração e
+  battle royale (NARAKA, Dark and Darker, ARC Raiders), RTS/4X (Age of Empires, StarCraft II,
+  Crusader Kings III), survival (ARK, Project Zomboid, 7 Days to Die), RPG/AAA (Elden Ring, God of
+  War, Persona, Final Fantasy), corrida (Forza, F1, iRacing), esporte e luta (EA SPORTS FC, TEKKEN
+  8), gacha/anime, MMO, card, party/VR, indie, terror e simulação. Launchers continuam fora: Steam,
+  Epic, Battle.net, Riot Client, Ubisoft Connect e navegadores nunca viram "Jogando".
+- **Arena Breakout: Infinite entra nos clipes automáticos**: como o jogo não tem API local de
+  estatísticas, o app acompanha o log do próprio jogo e salva o clipe no abate — com multiabate e
+  ace quando a sequência encadeia. O interruptor e o status do log ficam em Configurações > Clipes.
+  O clipe guarda os 5 s depois do lance, como nos outros jogos.
+- **Status honesto**: quando o log do Arena Breakout ainda não existe nesta máquina, a página diz
+  que o jogo não foi encontrado em vez de fingir que a integração está pronta.
+
 ## [2.0.0] - 2026-12-13
 
 Baixe em https://kumacord.akuma-labs.duckdns.org — o instalador roda por cima da versão antiga

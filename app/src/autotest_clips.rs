@@ -290,6 +290,151 @@ impl Auto {
         None
     }
 
+    /// `clips-ab`: the Arena Breakout path end to end. Records the primary monitor, confirms the
+    /// settings page reports the log the watcher follows, appends a kill record to that log in the
+    /// game's own encoding (letters XOR 0x43) and checks the automatic clip that came back.
+    pub(super) fn run_clips_ab(&mut self, app: &mut App) -> Option<i32> {
+        use vox_client_core::clips::events::{arena_log_path, Game, POST_ROLL_MS};
+        const LENGTH_MS: u64 = 10_000;
+        match self.step {
+            0 => self.connect(app),
+            1 => {
+                if app.screen == Screen::Main && app.ready && app.hub_up {
+                    let Some(log) = arena_log_path() else {
+                        return self.fail("clips-ab: no log path (set KUMA_ARENA_LOG)");
+                    };
+                    app.settings.clips.length_ms = LENGTH_MS;
+                    let Some(mut cfg) = app.settings.clips.to_service() else {
+                        return self.fail("clips-ab: no folder in the settings");
+                    };
+                    cfg.length_ms = LENGTH_MS;
+                    let Some(monitors) =
+                        vox_capture::list_monitors().ok().filter(|m| !m.is_empty())
+                    else {
+                        return self.fail("clips-ab: no monitor to record");
+                    };
+                    let index = monitors.iter().position(|m| m.primary).unwrap_or(0);
+                    // Start from an empty log: whatever this test appends is the raid's first
+                    // kill, and nothing the machine already had can turn into a clip.
+                    if let Some(parent) = log.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&log, b"").is_err() {
+                        return self.fail(&format!("clips-ab: could not write {}", log.display()));
+                    }
+                    tracing::info!(target: "autotest", "AUTOTEST clips-ab: monitor {index}, log {}, folder {}", log.display(), cfg.dir.display());
+                    app.backend.send(Cmd::ClipStart {
+                        cfg,
+                        target: ClipTarget {
+                            video: VideoTarget::Monitor(index),
+                            app: "Autoteste".into(),
+                            pid: 0,
+                        },
+                    });
+                    self.goto(2, "start requested");
+                } else if self.waited(30) || app.form.error.is_some() {
+                    return self.fail(&format!(
+                        "could not log in: {}",
+                        app.form.error.clone().unwrap_or_default()
+                    ));
+                }
+            }
+            2 => {
+                if app.clips.is_recording() {
+                    tracing::info!(target: "autotest", "AUTOTEST clips-ab: recording; filling the buffer");
+                    self.goto(3, "recording");
+                } else if let Some(e) = app.clips.last_error() {
+                    return self.fail(&format!("the capture did not start: {e}"));
+                } else if self.waited(20) {
+                    return self.fail("the capture did not start in 20 s");
+                }
+            }
+            // The buffer has to be longer than the ring keeps, so the save has to trim at the
+            // configured length instead of handing back everything since the start.
+            3 if self.waited(LENGTH_MS / 1000 + 10) => {
+                let status = app.clips.integration_status(Game::ArenaBreakoutInfinite);
+                if !status.is_some_and(|s| s.installed) {
+                    return self.fail(&format!(
+                        "the settings page still says the Arena log is missing: {status:?}"
+                    ));
+                }
+                let Some(log) = arena_log_path() else {
+                    return self.fail("clips-ab: no log path (set KUMA_ARENA_LOG)");
+                };
+                match append_arena_kill(log.as_path()) {
+                    Ok(()) => self.goto(4, "kill record appended"),
+                    Err(e) => return self.fail(&format!("could not append the kill: {e}")),
+                }
+            }
+            4 => {
+                if let Some(clip) = app.clips.last_saved() {
+                    let size = std::fs::metadata(&clip.path).map(|m| m.len()).unwrap_or(0);
+                    let dur = clip.meta.duration_ms;
+                    let signal = clip.meta.signals.first().map(|s| (s.kind, s.at_ms));
+                    let thumb = clip.thumb.as_ref().is_some_and(|p| p.exists());
+                    tracing::info!(target: "autotest", "AUTOTEST clips-ab: saved {} ({size} bytes, {dur} ms, signal {signal:?})", clip.path.display());
+                    if clip.meta.method != ClipMethod::Auto {
+                        return self.fail(&format!(
+                            "the clip came back as {:?}, not Auto",
+                            clip.meta.method
+                        ));
+                    }
+                    let Some((kind, at_ms)) = signal else {
+                        return self.fail("the clip has no signal");
+                    };
+                    if kind != SignalKind::Kill || !kind.is_game_event() {
+                        return self
+                            .fail(&format!("the clip signal is {kind:?}, not the Arena kill"));
+                    }
+                    if size < 10_000 {
+                        return self.fail(&format!("the clip is {size} bytes"));
+                    }
+                    if dur < at_ms + POST_ROLL_MS - 1_000 {
+                        return self.fail(&format!(
+                            "the clip is {dur} ms, too short for the post-roll after {at_ms} ms"
+                        ));
+                    }
+                    if dur < LENGTH_MS - 500 {
+                        return self.fail(&format!(
+                            "the clip is {dur} ms, shorter than the configured {LENGTH_MS} ms"
+                        ));
+                    }
+                    if dur > LENGTH_MS + 4_000 {
+                        return self.fail(&format!(
+                            "the clip is {dur} ms: the save kept the whole buffer instead of cutting at {LENGTH_MS} ms"
+                        ));
+                    }
+                    if !thumb {
+                        return self.fail("no thumbnail next to the clip");
+                    }
+                    match vox_capture::clips::mp4::read_meta(&clip.path) {
+                        Some(m) if m.signals.iter().any(|s| s.kind.is_game_event()) => {}
+                        other => {
+                            return self
+                                .fail(&format!("the MP4 metadata box lost the event: {other:?}"))
+                        }
+                    }
+                    app.backend.send(Cmd::ClipStop);
+                    self.goto(5, "clip verified; stopping");
+                } else if let Some(e) = app.clips.last_error() {
+                    return self.fail(&format!("the save failed: {e}"));
+                } else if self.waited(20) {
+                    return self.fail("no Arena kill clip was saved in 20 s");
+                }
+            }
+            5 => {
+                if !app.clips.is_recording() {
+                    tracing::info!(target: "autotest", "AUTOTEST clips-ab: stopped; the Arena kill clip checked out");
+                    return self.pass();
+                } else if self.waited(5) {
+                    return self.fail("the recording did not stop");
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
     /// `clips-g`: the gallery end to end, without a game and without recording. A real MP4 is
     /// written into the settings' clips folder; the backend lists it, the card is favorited and
     /// renamed (both read back from the file's own metadata box) and the clip is deleted.
@@ -1393,5 +1538,26 @@ fn post_cs2_kill(port: u16) -> Result<(), String> {
             response.lines().next().unwrap_or("no response")
         ));
     }
+    Ok(())
+}
+
+/// A kill record as the Arena Breakout log writes it: every letter carries the log's XOR 0x43
+/// (digits and punctuation stay as they are). Appending is what the game does while a raid runs,
+/// and the watcher reads it the same way.
+fn append_arena_kill(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let line = "[2026.12.14-21.33.04:512][  1]LogSG: [debugreplay] InsertPlayerKillInfo 12345\r\n";
+    let encoded: Vec<u8> = line
+        .bytes()
+        .map(|b| if b.is_ascii_alphabetic() { b ^ 0x43 } else { b })
+        .collect();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.write_all(&encoded)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.flush().map_err(|e| format!("flush: {e}"))?;
     Ok(())
 }

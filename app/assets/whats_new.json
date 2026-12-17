@@ -1,36 +1,36 @@
 {
-  "version": "2.0.0",
-  "date": "2026-12-13",
+  "version": "2.1.0",
+  "date": "2026-12-14",
   "hero": {
     "badge": "NOVO",
-    "title": "Clipes no KumaCord",
-    "text": "Salve os melhores momentos sem parar o que você está fazendo. O KumaCord guarda os últimos segundos e você decide o que vira clipe."
+    "title": "Mais jogos, mais clipes",
+    "text": "O KumaCord agora reconhece mais de 450 jogos e salva os melhores momentos do Arena Breakout: Infinite junto com CS2, Dota 2, League of Legends e Rocket League."
   },
   "cards": [
     {
-      "icon": "film-strip",
-      "title": "Salve o que acabou de acontecer",
-      "text": "Com o jogo aberto, Alt+C salva os últimos 30 segundos. O comprimento, a qualidade e o atalho ficam em Configurações > Clipes."
+      "icon": "gamepad",
+      "title": "O jogo certo no perfil",
+      "text": "Battlefield, Call of Duty, Tarkov, Squad, NARAKA, ARK, Elden Ring, Forza, TEKKEN, MMOs e centenas de outros títulos passam a aparecer como \"Jogando\" — com o nome certo, sem launcher nem navegador."
     },
     {
-      "icon": "scissors",
-      "title": "Corte, edite e exporte",
-      "text": "Corte o começo e o fim, ajuste o enquadramento e ligue ou desligue o microfone, a call e o jogo. O arquivo exportado abre em qualquer player."
+      "icon": "film-strip",
+      "title": "Arena Breakout também salva",
+      "text": "O Arena Breakout: Infinite não tem API de estatísticas: o app acompanha o log do jogo e salva o clipe no abate, no multiabate e no ace, com os 5 segundos depois do lance."
     },
     {
       "icon": "sparkle",
-      "title": "Destaques automáticos",
-      "text": "O detector escuta risadas e gritos e salva os melhores momentos sozinho. No fim da sessão, um resumo mostra o que ele guardou."
+      "title": "Clipes automáticos por jogo",
+      "text": "Cada jogo com integração tem seu próprio interruptor e o status aparece na hora: integração instalada, API do jogo pronta ou log encontrado."
     },
     {
       "icon": "paper-plane-right",
-      "title": "Compartilhe no chat",
-      "text": "Envie o clipe em um canal ou em uma conversa privada. Em conversas privadas ele continua protegido pela criptografia de ponta a ponta."
+      "title": "Continua na sua máquina",
+      "text": "Os clipes ficam na pasta local e só saem de lá quando você compartilha no chat, com a mesma criptografia de ponta a ponta das conversas."
     }
   ],
   "notes": [
-    "Os clipes ficam na sua máquina; nada é enviado sem você mandar.",
-    "Até 20 clipes automáticos por sessão.",
-    "O player e o editor estão disponíveis no Windows."
+    "O Arena Breakout salva por abate; multiabate e ace agrupam a sequência.",
+    "Launchers como Steam, Epic, Battle.net e Riot Client não contam como jogo.",
+    "Os clipes ficam na sua máquina; nada é enviado sem você mandar."
   ]
 }

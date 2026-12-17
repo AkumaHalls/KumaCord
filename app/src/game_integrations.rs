@@ -4,13 +4,15 @@
 //! Discord's Auto Clips and Medal both need a per-game handshake: Valve's Game State Integration
 //! for CS2 and Dota 2, Rocket League's Stats API `ini`. The files point at `127.0.0.1` only; no
 //! match data leaves the machine. League of Legends needs nothing installed (its Live Client Data
-//! API is already local), so it is reported as ready.
+//! API is already local), so it is reported as ready. Arena Breakout: Infinite has no API at all:
+//! the watcher follows the game's own log under `%LOCALAPPDATA%`, so what this module reports is
+//! whether that log exists.
 //!
 //! Nothing here starts a listener: `vox_client_core::clips::events` owns the endpoint.
 
 use std::path::{Path, PathBuf};
 
-use vox_client_core::clips::events::{Game, GSI_PORT, ROCKET_LEAGUE_PORT};
+use vox_client_core::clips::events::{arena_log_path, Game, GSI_PORT, ROCKET_LEAGUE_PORT};
 use vox_client_core::clips::{GameEventsConfig, IntegrationStatus};
 
 const CS2_CFG: &str = "gamestate_integration_kumacord.cfg";
@@ -20,12 +22,13 @@ const DOTA_CFG: &str = "gamestate_integration_kumacord.cfg";
 /// come back as `missing`; the settings page says so instead of pretending the switch works.
 pub fn sync(cfg: &GameEventsConfig) -> Vec<IntegrationStatus> {
     let roots = steam_roots();
-    let mut out = Vec::with_capacity(4);
-    out.push(sync_cs2(cfg, &roots));
-    out.push(sync_dota(cfg, &roots));
-    out.push(sync_league(cfg));
-    out.push(sync_rocket_league(cfg));
-    out
+    vec![
+        sync_cs2(cfg, &roots),
+        sync_dota(cfg, &roots),
+        sync_league(cfg),
+        sync_rocket_league(cfg),
+        sync_arena(cfg),
+    ]
 }
 
 fn sync_cs2(cfg: &GameEventsConfig, roots: &[PathBuf]) -> IntegrationStatus {
@@ -89,6 +92,33 @@ fn sync_rocket_league(cfg: &GameEventsConfig) -> IntegrationStatus {
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let body = merge_rl_ini(&existing);
     write_integration(Game::RocketLeague, &path, &body)
+}
+
+/// Arena Breakout writes its own log; there is nothing to install. The switch only works after
+/// the game has run once on this machine, so "installed" here means "the log exists".
+fn sync_arena(cfg: &GameEventsConfig) -> IntegrationStatus {
+    if !cfg.enabled || !cfg.arena_breakout {
+        return IntegrationStatus::missing(Game::ArenaBreakoutInfinite);
+    }
+    let Some(path) = arena_log_path() else {
+        return IntegrationStatus {
+            game: Game::ArenaBreakoutInfinite,
+            path: None,
+            installed: false,
+            error: Some("pasta do usuário não encontrada".into()),
+        };
+    };
+    if path.is_file() {
+        IntegrationStatus {
+            game: Game::ArenaBreakoutInfinite,
+            path: Some(path),
+            installed: true,
+            error: None,
+        }
+    } else {
+        // The game has not written its log yet: the watcher waits for it and the page says so.
+        IntegrationStatus::missing(Game::ArenaBreakoutInfinite)
+    }
 }
 
 fn write_integration(game: Game, path: &Path, body: &str) -> IntegrationStatus {
@@ -379,5 +409,41 @@ mod tests {
         assert!(cs.contains("\"bomb\" \"1\""), "{cs}");
         let dota = dota_cfg();
         assert!(dota.contains("127.0.0.1:41652/dota2"), "{dota}");
+    }
+
+    /// Arena Breakout has no file to install: the status reports the log the watcher follows.
+    #[test]
+    fn the_arena_status_follows_the_log_file() {
+        let cfg = |arena: bool| GameEventsConfig {
+            enabled: true,
+            cs2: false,
+            dota2: false,
+            league: false,
+            rocket_league: false,
+            arena_breakout: arena,
+        };
+        let dir = std::env::temp_dir().join(format!("kuma-arena-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("ABInfinite.log");
+        let saved = std::env::var_os("KUMA_ARENA_LOG");
+        std::env::set_var("KUMA_ARENA_LOG", &log);
+
+        let missing = sync_arena(&cfg(true));
+        assert!(!missing.installed);
+        assert!(missing.path.is_none(), "no log, nothing to point at");
+
+        std::fs::write(&log, b"x").unwrap();
+        let found = sync_arena(&cfg(true));
+        assert!(found.installed);
+        assert_eq!(found.path.as_deref(), Some(log.as_path()));
+
+        // Switched off is "Desligado", not "jogo não encontrado".
+        assert!(!sync_arena(&cfg(false)).installed);
+
+        match saved {
+            Some(v) => std::env::set_var("KUMA_ARENA_LOG", v),
+            None => std::env::remove_var("KUMA_ARENA_LOG"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

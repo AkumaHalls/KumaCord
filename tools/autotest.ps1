@@ -4,7 +4,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\autotest.ps1 -Role clips-e -TimeoutSec 240
 param(
-    [ValidateSet("idle", "clips-a", "clips-b", "clips-g", "clips-p", "clips-s", "clips-w", "clips-e")]
+    [ValidateSet("idle", "clips-a", "clips-b", "clips-g", "clips-p", "clips-s", "clips-w", "clips-e", "clips-ab")]
     [string]$Role = "clips-e",
     [int]$TimeoutSec = 180
 )
@@ -34,6 +34,8 @@ use_external_ip = false
 $hub = Start-Process (Join-Path $B "kumacord-server.exe") -ArgumentList "--data-dir `"$G\data`" --livekit-bin `"$LK`" --log-dir `"$G\hub`"" -WindowStyle Hidden -PassThru
 Start-Sleep 4
 $env:VOX_NO_PLAYBACK = "1"; $env:VOX_NO_MIC = "1"; $env:VOX_FAKE_CAMERA = "1"
+# The Arena Breakout run follows a log of its own instead of the game's real one.
+if ($Role -eq "clips-ab") { $env:KUMA_ARENA_LOG = "$G\arena\ABInfinite.log" }
 $app = Start-Process (Join-Path $B "KumaCord.exe") -ArgumentList "--autotest $Role --server http://127.0.0.1:7996 --password x --name dono --run-id devtest --settings-dir `"$G\settings`" --log-dir `"$G\$Role`"" -PassThru
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 while ((Get-Date) -lt $deadline -and -not $app.HasExited) { Start-Sleep 2 }

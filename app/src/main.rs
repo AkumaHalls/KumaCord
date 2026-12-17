@@ -251,7 +251,9 @@ fn main() {
             "clips-g" => Role::ClipsG,
             "clips-p" => Role::ClipsP,
             "clips-s" => Role::ClipsS,
-            "clips-e" => Role::ClipsE,            "clips-b" => Role::ClipsB,
+            "clips-e" => Role::ClipsE,
+            "clips-ab" => Role::ClipsAb,
+            "clips-b" => Role::ClipsB,
             "clips-w" => Role::ClipsW,
             _ => Role::Idle,
         };
@@ -313,6 +315,20 @@ fn main() {
             settings.clips.game_dota2 = false;
             settings.clips.game_league = false;
             settings.clips.game_rocket_league = false;
+            settings.clips.game_arena_breakout = false;
+        }
+        if args.autotest.as_deref() == Some("clips-ab") {
+            // The Arena Breakout run records locally and appends a kill record to the log the
+            // watcher follows (`KUMA_ARENA_LOG`, set by the harness).
+            settings.clips.enabled = true;
+            settings.clips.auto = false;
+            settings.clips.length_ms = 30_000;
+            settings.clips.game_events = true;
+            settings.clips.game_cs2 = false;
+            settings.clips.game_dota2 = false;
+            settings.clips.game_league = false;
+            settings.clips.game_rocket_league = false;
+            settings.clips.game_arena_breakout = true;
         }
         if args.autotest.as_deref() == Some("clips-g") {
             // The gallery run only reads and edits its own folder.

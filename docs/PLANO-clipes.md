@@ -96,9 +96,9 @@ O que **não** copiamos: `disclip://` (protocolo interno do Electron), o módulo
 
 ### 3.6 Clipes automáticos (equivalente funcional)
 
-- Sem o ML proprietário do Discord. Detector determinístico sobre as trilhas de áudio:
-  - pico de RMS + voz ativa (risada/grito aproximados por envelope espectral e duração);
-  - "evento de jogo" não existe → triggers configuráveis: risada, grito, pico de voz.
+- Sem o ML proprietário do Discord. Duas fontes, independentes:
+  - **Eventos de jogo** (T13/T17): CS2 e Dota 2 por Game State Integration (HTTP local), League of Legends pela Live Client Data API, Rocket League pela Stats API e Arena Breakout: Infinite pelo log do próprio jogo. Cada jogo tem interruptor próprio e o clipe sai 5 s depois do lance.
+  - **Detector de áudio** como fallback para todo jogo sem API: pico de RMS + voz ativa (risada/grito aproximados por envelope espectral e duração).
 - Candidato é salvo ao fim da janela com `method=auto`; limite `max_auto_clips` (padrão 20/sessão); recap "Você salvou N clipes" no topo da galeria na primeira sessão.
 - Documentado na UI como "detecção por áudio", sem prometer ML.
 
@@ -286,6 +286,13 @@ Cada tarefa é um chunk de commit próprio (Gate 2 no fim).
 - **Correção achada pelo autoteste:** o cliente mapeava qualquer `403` do login para "Seu cargo não permite isso.", escondendo o motivo do ban e da conta excluída. `LoginFail::from_error` agora preserva a mensagem do hub para `HTTP 403 Forbidden` (teste `a_login_refusal_keeps_the_hubs_reason`).
 - **Aceite:** `@cuzao` (e disfarces) não cria conta; banir reflete na lista e no login na hora; excluir remove a conta, reserva o nome e mantém o histórico assinado como "Conta excluída".
 
+### T17 — Catálogo de jogos ampliado e Arena Breakout: Infinite por log
+- **Estado:** implementada, pendente de validação em raid real. **Catálogo:** `app/src/games.rs` passou de ~70 para 531 chaves (456 nomes únicos), agrupadas por gênero — shooters modernos, Battlefield/CoD, extração/BR, RTS/4X, survival/co-op, RPG/AAA, corrida/esporte, luta, gacha/anime, MMO, card/auto battler, party/VR, indie/roguelike, terror, simulação/gestão e ports asiáticos. O executável real do Arena Breakout (`UAGame.exe`) entrou como `uagame` → "Arena Breakout: Infinite"; o launcher (`GameLoader.exe`, `arena_breakout_infinite_launcher.exe`) continua fora. O lookup virou tabela `OnceLock<HashMap>` (o poll de presença roda a cada 5 s sobre todos os processos) e o teste de catálogo subiu para 300–500 nomes. **Arena Breakout:** não existe API local de estatísticas (launcher WebView2, caches e `%LOCALAPPDATA%\ABInfinite` não guardam kills); o único rastro local é `%LOCALAPPDATA%\ABInfinite\Saved\Logs\ABInfinite.log`, escrito com XOR 0x43 nas letras e pontuação remapeada. `ArenaLogParser` procura as agulhas só-de-letras `nsertPlayerKill`/`ddPlayerKill` nos bytes crus (sem depender da tabela de pontuação), deduplica o par linha-de-replay/contador de equipe em 300 ms e escala sequência em multiabate/ace dentro de 15 s. `watch_arena_log` segue o arquivo a cada 500 ms, começa no fim do arquivo (não salva kill velho), reinicia a posição quando o jogo trunca o log e respeita o interruptor por jogo. `KUMA_ARENA_LOG` troca o caminho (teste e instalação movida). A UI ganhou o interruptor e o status "Log do jogo encontrado" em Configurações > Clipes.
+- **Arquivos:** `app/src/games.rs`, `crates/vox-client-core/src/clips/events.rs`, `app/src/settings.rs`, `app/src/settings_ui.rs`, `app/src/game_integrations.rs`, `app/src/clips.rs`, `app/src/main.rs`, `app/src/backend.rs`, `app/src/autotest.rs`, `app/src/autotest_clips.rs`, `tools/autotest.ps1`
+- **Testes:** `games::` — catálogo bem formado (300–500 nomes), lookup dos ~70 executáveis novos, launchers do Arena fora do catálogo; `clips::events` — decodificação de um registro de kill, registro partido entre duas leituras, dedupe/sequência (Kill → Multikill ×3 → Ace), ruído ignorado, expiração da sequência, caminho do log e watcher real sobre arquivo temporário (não replayed o kill antigo, kill anexado vira evento); `game_integrations` — status do Arena com e sem o log. `cargo test --workspace` verde: 48 suítes `test result: ok` (app 418, core 249, hub 185). Autoteste novo `clips-ab` (role `ClipsAb`, `tools/autotest.ps1 -Role clips-ab`) PASS: grava a tela, confere que a página de Configurações reporta o log e anexa um kill codificado ao arquivo; o clipe automático saiu com método Auto, selo `Kill`, 11.066 ms, thumbnail e o evento na caixa de metadados do MP4. `clips-e` (CS2, ABI desligado) continua PASS.
+- **Limitação declarada:** a sessão de log analisada nesta máquina não teve raid e não continha `InsertPlayerKillInfo`/`ScoreLog`; os formatos vêm das strings do `UAGame.exe`. Confirmar em raid real se essas linhas chegam ao `ABInfinite.log` e em qual verbosidade; se não chegarem, o caminho é ligar a categoria de log do jogo ou trocar a agulha pelo registro `DeathServerTime…KillerName` comparando com o nick local (a decidir com evidência do raid).
+- **Aceite:** Arena Breakout aparece como "Jogando" com `UAGame.exe` aberto; um kill no log gera clipe automático com selo `ABATE`/`MULTI`/`ACE`; os ~300 jogos novos alimentam a presença sem falso positivo de launcher.
+
 ---
 
 ## 6. Ordem de dependências
@@ -332,7 +339,7 @@ T1 e T2 podem correr em paralelo. T10 não bloqueia T11.
 
 ## 9. Limitações declaradas
 
-- Sem overlay in-game: os clipes automáticos vêm das APIs locais dos jogos (CS2/Dota 2, LoL, Rocket League) e do detector de áudio como fallback.
+- Sem overlay in-game: os clipes automáticos vêm das APIs locais dos jogos (CS2/Dota 2, LoL, Rocket League), do log local do Arena Breakout: Infinite e do detector de áudio como fallback.
 - Sem ML proprietário: autoclipping por sinais de áudio.
 - No Windows 10 anterior ao build 20348 não há loopback por processo: a trilha App captura o dispositivo de reprodução inteiro (inclui a voz dos outros e os sons do sistema), sem separar por app; o editor permite desligar a trilha.
 - Reprodução embutida só no Windows (MF); no macOS abre no player do sistema.

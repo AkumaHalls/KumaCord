@@ -203,6 +203,7 @@ fn integration_status_row(ui: &mut egui::Ui, on: bool, status: Option<&Integrati
     } else {
         match status {
             Some(s) if s.installed && s.game == Game::League => ("API local do jogo pronta".to_string(), theme::ONLINE),
+            Some(s) if s.installed && s.game == Game::ArenaBreakoutInfinite => ("Log do jogo encontrado".to_string(), theme::ONLINE),
             Some(s) if s.installed => ("Integração instalada".to_string(), theme::ONLINE),
             Some(s) if s.path.is_none() => ("Jogo não encontrado neste PC".to_string(), theme::NEVOA_CLARA()),
             Some(s) => (format!("Falhou: {}", s.error.clone().unwrap_or_default()), theme::DANGER_IDLE),
@@ -1291,7 +1292,7 @@ impl App {
             ui,
             "Salvar eventos do jogo",
             &mut self.settings.clips.game_events,
-            Some("Como o Auto Clips do Discord: abates, multikills, ace, bomba e fim de round no CS2; abates no Dota 2; abates e objetivos no League; gols e defesas no Rocket League. O clipe continua gravando 5 s depois do evento."),
+            Some("Como o Auto Clips do Discord: abates, multikills, ace, bomba e fim de round no CS2; abates no Dota 2; abates e objetivos no League; gols e defesas no Rocket League; abates no Arena Breakout: Infinite. O clipe continua gravando 5 s depois do evento."),
         );
         if self.settings.clips.game_events {
             ch.save |= toggle(
@@ -1311,12 +1312,20 @@ impl App {
             ch.save |= toggle(ui, "Rocket League", &mut self.settings.clips.game_rocket_league, Some("Gols, assistências, defesas, demolições e fim de partida."));
             let st = self.clips.integration_status(Game::RocketLeague);
             integration_status_row(ui, self.settings.clips.game_rocket_league, st);
+            ch.save |= toggle(
+                ui,
+                "Arena Breakout: Infinite",
+                &mut self.settings.clips.game_arena_breakout,
+                Some("Abates, multikill e ace lidos do log do próprio jogo (sem API local). Acompanha o arquivo enquanto a raid roda."),
+            );
+            let st = self.clips.integration_status(Game::ArenaBreakoutInfinite);
+            integration_status_row(ui, self.settings.clips.game_arena_breakout, st);
             if ui_kit::button(ui, Kind::Secondary, Some(ph::ARROWS_CLOCKWISE), "Reinstalar integrações").clicked() {
                 self.clips.reinstall_integrations();
             }
             note(
                 ui,
-                "Os mesmos quatro jogos do Auto Clips do Discord. Depois de ligar pela primeira vez, reinicie o jogo para ele ler o arquivo de integração. Em outros jogos, os clipes automáticos por risada e grito continuam valendo.",
+                "Os mesmos jogos do Auto Clips do Discord, mais o Arena Breakout: Infinite pelo log local. Depois de ligar pela primeira vez, reinicie o jogo para ele ler o arquivo de integração. Em outros jogos, os clipes automáticos por risada e grito continuam valendo.",
                 false,
             );
         }

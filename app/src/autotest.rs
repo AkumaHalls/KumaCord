@@ -164,6 +164,9 @@ pub enum Role {
     /// local endpoint, becomes a game event and saves an automatic clip after the post-roll
     /// (see `autotest_clips.rs`).
     ClipsE,
+    /// Arena Breakout: a kill record written to the game's log (in its own encoding) is followed
+    /// by the watcher and saves an automatic clip, with the settings page reporting the log.
+    ClipsAb,
 }
 
 #[path = "autotest_roles.rs"]
@@ -558,6 +561,7 @@ impl Auto {
             Role::ClipsP => self.run_clips_p(app),
             Role::ClipsS => self.run_clips_s(app),
             Role::ClipsE => self.run_clips_e(app),
+            Role::ClipsAb => self.run_clips_ab(app),
             Role::ClipsB => self.run_clips_b(app),
             Role::ClipsW => self.run_clips_w(app),
         }
