@@ -44,6 +44,14 @@ pub trait ChatLine {
     fn mention_ids(&self) -> &[UserId];
     fn everyone(&self) -> bool;
     fn mentions_me(&self, me: UserId) -> bool;
+    /// When the author edited it (v2.1), if ever.
+    fn edited_at_ms(&self) -> Option<i64> {
+        None
+    }
+    /// Pinned in its conversation (v2.1).
+    fn pinned(&self) -> bool {
+        false
+    }
     /// A DM's call line ("Chamada perdida"...): its text and whether it ended normally.
     fn call_line(&self, _me: UserId) -> Option<(String, bool)> {
         None
@@ -81,6 +89,12 @@ impl ChatLine for Message {
     fn mentions_me(&self, me: UserId) -> bool {
         Message::mentions_me(self, me)
     }
+    fn edited_at_ms(&self) -> Option<i64> {
+        self.edited_at_ms
+    }
+    fn pinned(&self) -> bool {
+        self.pinned
+    }
 }
 
 impl ChatLine for DmMessage {
@@ -113,6 +127,12 @@ impl ChatLine for DmMessage {
     }
     fn mentions_me(&self, _me: UserId) -> bool {
         false
+    }
+    fn edited_at_ms(&self) -> Option<i64> {
+        self.edited_at_ms
+    }
+    fn pinned(&self) -> bool {
+        self.pinned
     }
     fn call_line(&self, me: UserId) -> Option<(String, bool)> {
         (self.kind != DmMessageKind::Text).then(|| (super::dms::call_line_text(self, me), self.kind == DmMessageKind::CallEnded))
@@ -233,7 +253,7 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
                         }
                     }
                     if new_group {
-                        header(ui, author, spec.roles_on, spec.custom_roles, &format_time(m.at_ms(), now, offset), &mut out);
+                        header(ui, author, spec.roles_on, spec.custom_roles, &format_time(m.at_ms(), now, offset), m.edited_at_ms().is_some(), m.pinned(), &mut out);
                     }
                     let top = ui.cursor().top();
                     let caption = m.caption();
@@ -299,6 +319,9 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
                 social: spec.social,
                 delete: chat_extras::may_delete(spec.target, roles_for_delete, me, author.id, can_mod, true),
                 own,
+                can_edit: spec.features.edit && own && spec.social,
+                can_pin: spec.features.pin,
+                pinned: m.pinned(),
             };
             if actions.delete {
                 out.offers.push((spec.target, m.id()));
@@ -315,8 +338,9 @@ pub fn message_list<T: ChatLine>(ui: &mut egui::Ui, p: Parts<'_>, msgs: &[T], sp
     out
 }
 
-/// A group's header: the name (role colour, or the person's colour), the role badge, the time.
-fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, custom: &[vox_proto::CustomRole], time: &str, out: &mut ListOut) {
+/// A group's header: the name (role colour, or the person's colour), the role badge, the time —
+/// and, on v2.1 messages, "(editada)" and the pin glyph.
+fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, custom: &[vox_proto::CustomRole], time: &str, edited: bool, pinned: bool, out: &mut ListOut) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let role = if roles_on { author.role } else { Default::default() };
@@ -332,6 +356,12 @@ fn header(ui: &mut egui::Ui, author: &User, roles_on: bool, custom: &[vox_proto:
         }
         crate::roles::role_badge(ui, role);
         ui.label(RichText::new(time).font(theme::body(11.0)).color(theme::NEVOA()));
+        if edited {
+            ui.label(RichText::new("(editada)").font(theme::body(10.5)).color(theme::NEVOA())).on_hover_text("Esta mensagem foi editada");
+        }
+        if pinned {
+            ui.label(RichText::new(ph::PUSH_PIN).font(theme::body(11.5)).color(theme::NEVOA())).on_hover_text("Mensagem fixada");
+        }
     });
 }
 
@@ -391,6 +421,7 @@ impl App {
         let mut features = self.chatx.features;
         features.reactions &= may_react;
         features.replies &= may_send;
+        features.pin &= can_mod;
         let log = self.logs.entry(ch).or_default();
         let spec = ListSpec {
             target: Target::Channel(ch),
@@ -431,11 +462,13 @@ impl App {
         let me = self.my_id().unwrap_or_default();
         let log = self.dms.logs.entry(dm).or_default();
         let empty = format!("Este é o começo da sua conversa com {}.", peer.shown_name());
+        let mut features = self.chatx.features;
+        features.pin &= !blocked;
         let spec = ListSpec {
             target: Target::Dm(dm),
             scroll_id: egui::Id::new(("dm", dm)),
             me: Some(me),
-            features: self.chatx.features,
+            features,
             social: !blocked,
             roles_on: false,
             can_mod: false,
@@ -491,6 +524,7 @@ impl App {
             self.attach_strip(ui, target);
         }
         self.reply_bar(ui, target);
+        self.edit_bar(ui, target);
         let mut send = false;
         input_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -528,6 +562,7 @@ impl App {
         if !blocked {
             self.attach_strip(ui, target);
             self.reply_bar(ui, target);
+            self.edit_bar(ui, target);
         }
         let mut send = false;
         input_frame().show(ui, |ui| {
@@ -547,7 +582,12 @@ impl App {
                     );
                     send |= resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.cancel_reply(target);
+                        // Esc leaves the edit first (putting the old draft back), then the reply.
+                        if self.chatx.editing.as_ref().is_some_and(|e| e.target == target) {
+                            self.cancel_edit(target);
+                        } else {
+                            self.cancel_reply(target);
+                        }
                     }
                     if emoji_button(ui, &mut self.dms.input, &mut self.emoji, &mut self.emoji_textures, &mut self.settings.recent_emoji, crate::app::now_ms() as u64) {
                         resp.request_focus();

@@ -1,5 +1,57 @@
 # Changelog
 
+## [2.2.0] - 2026-12-22
+
+### Mensagens
+
+- **Editar mensagem**: no menu ou no hover de uma mensagem sua, "Editar mensagem" abre a barra de
+  edição (Enter salva, Esc cancela); o texto é re-selado quando a criptografia de ponta a ponta está
+  ligada e a mensagem ganha a tag "(editada)". Vale para canais e para DMs.
+- **Fixar mensagem**: "Fixar mensagem" no menu/hover e o botão de fixadas no cabeçalho do canal ou
+  da conversa. O painel "Mensagens fixadas" lista até 50 pins por canal/DM, e clicar numa fixada
+  salta para a mensagem no histórico. Exige a permissão de apagar mensagens em canais.
+- **Mensagens diretas mais completas**: a lista "Mensagens diretas" abre conversa com qualquer
+  membro; "Fechar conversa" esconde a DM da sua lista (ela volta ao receber mensagem nova ou ao
+  abrir de novo), "Excluir conversa" (no menu da conversa, com confirmação) apaga o histórico e as
+  fixadas só para você e tira a conversa da lista — a outra pessoa mantém tudo — e o menu da
+  mensagem ganhou as ações de editar e fixar.
+- **Rail e botão de Mensagens diretas**: a lateral ganhou o rail à esquerda no estilo Discord, com
+  o botão "Mensagens diretas" (contador de não lidas) acima do ícone do servidor. As conversas
+  privadas saem da lista de canais do servidor e ficam só na visão de DMs, com cabeçalho próprio,
+  tela inicial com as conversas recentes e "Nova mensagem" tanto no cabeçalho quanto na lista.
+- **Markdown**: spoiler `||...||` (coberto até o clique) e citação `> ` (linhas com barra contínua,
+  recuo e tinta de citação), com parser puro em `app/src/markdown.rs`.
+
+### Clipes e interface
+
+- **Clipes fora da lista de salas**: o card "Clipes" agora fica num lugar próprio na barra lateral,
+  acima do seu painel, com o ícone, a contagem do computador e a seta de abrir — e não se mistura
+  mais com os canais e DMs.
+- **Selo Beta**: a tag "Beta" brilhante marca o recurso em todas as superfícies: card da barra
+  lateral, página de Clipes, painel de fixadas, player, diálogos de compartilhar/renomear, toast e
+  balões da bandeja.
+- **Modal "O que há de novo"**: layout refeito — hero mais curto, coluna de texto única para cards,
+  legenda e notas, rodapé com a versão e o botão "Começar" — e o conteúdo passou a ser o desta
+  versão.
+
+### Servidor
+
+- **Rotas novas**: `POST /api/messages/{id}/edit`, `POST /api/messages/{id}/pin`,
+  `GET /api/channels/{id}/pins`, `POST /api/dms/{id}/messages/{message_id}/edit`,
+  `POST /api/dms/{id}/messages/{message_id}/pin`, `GET /api/dms/{id}/pins`,
+  `POST /api/dms/{id}/close` e `POST /api/dms/{id}/delete` (apaga o histórico só do meu lado,
+  colunas `lo_cleared_id`/`hi_cleared_id`), com migração aditiva das tabelas (colunas
+  `edited_at_ms`, `pinned`, `lo_closed`/`hi_closed` e `lo_cleared_id`/`hi_cleared_id`).
+- **Compatibilidade**: apps antigos ignoram os campos e eventos novos; o hub só anuncia
+  `edit`/`pin` nos `ChatFeatures` quando a versão suporta.
+
+### Correções
+
+- **Clipe malformado não derruba mais o app**: o walker de caixas MP4 agora calcula o fim da caixa
+  com `checked_add`; uma caixa `largesize` com tamanho que estourava o `usize` (24 bytes bastavam)
+  era aceita pelo teste de limites e o slice entrava em pânico com `panic = "abort"`. Agora é
+  recusada como `box out of bounds`, com teste de regressão para o buffer de 24 bytes.
+
 ## [2.1.0] - 2026-12-14
 
 ### Presença e Clipes

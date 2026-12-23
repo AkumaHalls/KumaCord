@@ -1266,7 +1266,7 @@ mod tests {
         let linked = link(&c, &[a.id], Owner::Channel(Some(MessageId(77)))).unwrap();
         assert_eq!(linked[0].id, a.id);
         assert_eq!(check_pending(&c, UserId(1), &[a.id]).unwrap(), Err(LinkError::Invalid), "already used");
-        let mut m = vec![Message { id: MessageId(77), channel_id: ChannelId(1), author: User::new(UserId(1), "a"), content: String::new(), created_at_ms: 0, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] }];
+        let mut m = vec![Message { id: MessageId(77), channel_id: ChannelId(1), author: User::new(UserId(1), "a"), content: String::new(), created_at_ms: 0, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false }];
         fill_messages(&c, &mut m).unwrap();
         assert_eq!(m[0].attachments.len(), 1);
         assert_eq!(unlink_message(&c, MessageId(77)).unwrap(), 1);
@@ -1281,7 +1281,7 @@ mod tests {
         // An older hub's insert: no id named, so SQLite hands out `MAX(id) + 1`.
         let old_insert = |c: &Connection, conv: &dms::ConvRow, author: UserId, body: &str| -> rusqlite::Result<DmMessage> {
             c.execute("INSERT INTO dm_messages (dm_id, author_id, kind, format, body, call_secs, created_at_ms) VALUES (?, ?, 'text', 'plain', ?, 0, 1)", params![conv.id, author, body])?;
-            Ok(dms::list_lines(c, conv, None, 1, "")?.remove(0))
+            Ok(dms::list_lines(c, conv, author, None, 1, "")?.remove(0))
         };
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&dir.path().join("voxhub.db")).unwrap();

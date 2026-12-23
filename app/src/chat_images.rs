@@ -1152,7 +1152,9 @@ pub fn show_attachments(ui: &mut egui::Ui, images: &mut ImagesUi, atts: &[Attach
 pub fn show_clip_card(ui: &mut egui::Ui, images: &mut ImagesUi, att: &Attachment, auto: bool, on_screen: bool) -> bool {
     let w = ui.available_width().min(400.0).max(160.0);
     let size = Vec2::new(w, (w * 9.0 / 16.0).round());
+    // The clips feature is in Beta: the glowing tag sits above the clip card.
     ui.add_space(2.0);
+    crate::ui_kit::beta_tag(ui);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = resp.on_hover_text(format!("Clipe · {}", crate::clips_ui::format_length(att.duration_ms)));

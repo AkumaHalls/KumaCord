@@ -50,6 +50,17 @@ pub enum DmCmd {
     /// `reply_to`: the line this one answers (v0.8).
     Send { dm: DmId, content: String, reply_to: Option<DmMessageId> },
     Delete { dm: DmId, id: DmMessageId },
+    /// v2.1: edit a message of my own (sealed on the way out, like a send).
+    Edit { dm: DmId, id: DmMessageId, content: String },
+    /// v2.1: pin or unpin one of the conversation's messages.
+    Pin { dm: DmId, id: DmMessageId, pinned: bool },
+    /// v2.1: the conversation's pinned messages, newest pin first.
+    Pins(DmId),
+    /// v2.1: "Fechar conversa" — off the list until somebody writes again.
+    Close(DmId),
+    /// v2.2: "Excluir conversa" — erase my side's history (and pins) and take it off the list
+    /// until somebody writes again. The other person keeps the conversation.
+    DeleteConversation(DmId),
     Read { dm: DmId, up_to: DmMessageId },
     Block { user: UserId, blocked: bool },
     Decline { dm: DmId },
@@ -63,6 +74,12 @@ pub enum DmEv {
     Opened(Result<DmConversation, String>),
     History { dm: DmId, before: Option<DmMessageId>, result: Result<Vec<DmMessage>, String> },
     Sent { dm: DmId, content: String, result: Result<DmMessage, String> },
+    /// v2.1: the edit answer (the stored line, opened), or why it was refused.
+    Edited { dm: DmId, id: DmMessageId, content: String, result: Result<DmMessage, String> },
+    /// v2.1: the pinned line as the hub stored it.
+    Pinned { dm: DmId, result: Result<DmMessage, String> },
+    /// v2.1: the conversation's pinned messages (opened).
+    Pins { dm: DmId, result: Result<Vec<DmMessage>, String> },
     /// Anything else finished; `Err` is a message for the user.
     Done { cmd: DmCmd, result: Result<(), String> },
 }
@@ -76,6 +93,9 @@ impl DmCmd {
             DmCmd::Open(_) => DmEv::Opened(Err(msg)),
             DmCmd::History { dm, before } => DmEv::History { dm, before, result: Err(msg) },
             DmCmd::Send { dm, content, .. } => DmEv::Sent { dm, content, result: Err(msg) },
+            DmCmd::Edit { dm, id, content } => DmEv::Edited { dm, id, content, result: Err(msg) },
+            DmCmd::Pin { dm, .. } => DmEv::Pinned { dm, result: Err(msg) },
+            DmCmd::Pins(dm) => DmEv::Pins { dm, result: Err(msg) },
             cmd => DmEv::Done { cmd, result: Err(msg) },
         }
     }
@@ -151,9 +171,51 @@ pub async fn run(hub: &HubClient, e2ee: &crate::e2ee::E2ee, cmd: DmCmd) -> DmEv 
             });
             DmEv::Sent { dm, content, result }
         }
+        DmCmd::Edit { dm, id, content } => {
+            // Same sealing path as a send: an edit is also a message leaving the machine, so it
+            // never goes in clear while encryption is on (no silent downgrade), and the peer's
+            // key is asked for once more if it has not arrived.
+            if let Some(peer) = e2ee.dm_peer(dm) {
+                learn_key(hub, e2ee, peer).await;
+            }
+            let sealed = match e2ee.dm_peer(dm) {
+                Some(peer) if e2ee.can_seal_dm(peer) => match e2ee.seal_dm(dm, peer, &content) {
+                    Ok(sealed) => sealed,
+                    Err(_) => {
+                        return DmEv::Edited {
+                            dm,
+                            id,
+                            content,
+                            result: Err("Com a criptografia ligada, a mensagem fica grande demais para uma linha. Divida em duas.".into()),
+                        }
+                    }
+                },
+                _ if e2ee.is_supported() => {
+                    return DmEv::Edited {
+                        dm,
+                        id,
+                        content,
+                        result: Err("A chave da outra pessoa ainda nao chegou neste computador. O app busca sozinho a cada 15 segundos; se ela usa uma versao antiga, peca para atualizar o app dela.".into()),
+                    }
+                }
+                _ => content.clone(),
+            };
+            let result = hub.dm_edit(dm, id, &sealed).await.map_err(err).map(|mut m| {
+                m.content = e2ee.open_dm(dm, m.author.id, &m.content, m.attachments.iter().filter(|a| !a.is_clip()).count(), m.attachments.iter().filter(|a| a.is_clip()).count());
+                m
+            });
+            DmEv::Edited { dm, id, content, result }
+        }
+        DmCmd::Pin { dm, id, pinned } => DmEv::Pinned { dm, result: hub.dm_pin(dm, id, pinned).await.map_err(err) },
+        DmCmd::Pins(dm) => {
+            let result = hub.dm_pins(dm).await.map_err(err).map(|page| open_page(page, dm, e2ee));
+            DmEv::Pins { dm, result }
+        }
         cmd => {
             let result = match &cmd {
                 DmCmd::Delete { dm, id } => hub.delete_dm_message(*dm, *id).await,
+                DmCmd::Close(dm) => hub.dm_close(*dm).await,
+                DmCmd::DeleteConversation(dm) => hub.dm_delete(*dm).await,
                 DmCmd::Read { dm, up_to } => hub.dm_read(*dm, *up_to).await,
                 DmCmd::Block { user, blocked } => hub.dm_block(*user, *blocked).await,
                 DmCmd::Decline { dm } => hub.dm_call_decline(*dm).await,
@@ -197,11 +259,19 @@ fn open_page(mut page: Vec<DmMessage>, dm: DmId, e2ee: &crate::e2ee::E2ee) -> Ve
 pub fn error_text(e: &anyhow::Error) -> String {
     match e.downcast_ref::<HttpStatusError>() {
         Some(s) if s.status == 403 && s.message == ERR_DM_BLOCKED => "Não dá: um de vocês bloqueou o outro.".into(),
+        Some(s) if s.status == 403 && (s.message == "only your own messages" || s.message == "only the author can edit this message") => {
+            "Você só pode editar as suas próprias mensagens.".into()
+        }
         Some(s) if s.status == 403 => "Você só pode apagar as suas próprias mensagens.".into(),
+        Some(s) if s.status == 409 && s.message == vox_proto::ERR_TOO_MANY_PINS => {
+            format!("Esta conversa já tem {} mensagens fixadas. Desafixe uma para fixar outra.", vox_proto::PINS_MAX)
+        }
         Some(s) if s.status == 409 && s.message == ERR_CALL_BUSY => "A pessoa está em outra chamada agora. Ela vai ver que você ligou.".into(),
         Some(s) if s.status == 409 => "Essa chamada já terminou.".into(),
         Some(s) if s.status == 429 => "Calma: espere um instante e tente de novo.".into(),
+        Some(s) if s.status == 400 && s.message == "only text messages can be edited" => "Só dá para editar mensagens de texto.".into(),
         Some(s) if s.status == 400 => format!("A mensagem precisa ter de 1 a {DM_MESSAGE_MAX_CHARS} caracteres."),
+        Some(s) if s.status == 404 && s.message == "message not found" => "Essa mensagem não existe mais (talvez tenha sido apagada).".into(),
         Some(s) if s.status == 404 => "Essa conversa não está disponível.".into(),
         _ => crate::backend::friendly(e),
     }
@@ -239,6 +309,10 @@ pub struct DmUi {
     pub logs: HashMap<DmId, DmLog>,
     /// The DM shown in the center area (instead of a text channel), when the chat is shown.
     pub selected: Option<DmId>,
+    /// v2.2: the rail's "Mensagens diretas" view is on screen (the sidebar lists the DMs and the
+    /// server's rooms stay out of sight). `selected` picks the conversation; without one the
+    /// center shows the DM home.
+    pub dm_home: bool,
     pub input: String,
     pub(super) focus_input: bool,
     pub picker: Picker,
@@ -475,8 +549,24 @@ impl App {
         }
     }
 
+    /// The rail's "Mensagens diretas" button: switch the sidebar to the DM view and show its home
+    /// (no conversation picked). The last one picked stays one click away in the DM list.
+    pub fn open_dm_home(&mut self) {
+        if !self.dms.supported {
+            return;
+        }
+        if let Some(dm) = self.dms.selected {
+            self.cancel_edit_elsewhere(crate::chat_images::Target::Dm(dm));
+        }
+        self.dms.dm_home = true;
+        self.dms.selected = None;
+        self.center = Center::Chat;
+    }
+
     /// Show DM `dm` in the center area.
     pub fn select_dm(&mut self, dm: DmId) {
+        self.cancel_edit_elsewhere(crate::chat_images::Target::Dm(dm));
+        self.dms.dm_home = true;
         self.dms.selected = Some(dm);
         self.center = Center::Chat;
         self.dms.focus_input = true;
@@ -490,12 +580,17 @@ impl App {
     /// Enter / "Enviar" in a DM.
     pub fn send_dm(&mut self) {
         let Some(dm) = self.dms.selected else { return };
+        let target = crate::chat_images::Target::Dm(dm);
+        // v2.1: Enter while editing saves the edit (no new line, no images, no `/calladex`).
+        if self.send_edit(target) {
+            return;
+        }
         // `/calladex` opens the easter egg instead of being sent (`calladex.rs`).
-        if self.calladex_command(crate::chat_images::Target::Dm(dm)) {
+        if self.calladex_command(target) {
             return;
         }
         let text = self.dms.input.trim().to_string();
-        if text.chars().count() <= DM_MESSAGE_MAX_CHARS && self.send_with_images(crate::chat_images::Target::Dm(dm), text.clone()) {
+        if text.chars().count() <= DM_MESSAGE_MAX_CHARS && self.send_with_images(target, text.clone()) {
             return;
         }
         if text.is_empty() {
@@ -506,8 +601,49 @@ impl App {
             return;
         }
         self.dms.input.clear();
-        let extras = self.take_send_extras(crate::chat_images::Target::Dm(dm), &text);
+        let extras = self.take_send_extras(target, &text);
         self.backend.send(Cmd::Dm(DmCmd::Send { dm, content: text, reply_to: extras.reply_to.map(DmMessageId) }));
+    }
+
+    /// "Fechar conversa" (v2.1): takes the conversation off "Mensagens diretas" until somebody
+    /// writes again; the history itself is kept.
+    pub fn close_dm(&mut self, user_id: UserId) {
+        if let Some(dm) = self.dms.conv_with(user_id).map(|c| c.id) {
+            self.backend.send(Cmd::Dm(DmCmd::Close(dm)));
+            if self.dms.selected == Some(dm) {
+                // The conversation leaves the list; the center falls back to the DM home.
+                self.cancel_edit_elsewhere(crate::chat_images::Target::Dm(dm));
+                self.dms.selected = None;
+                self.center = Center::Chat;
+            }
+        }
+    }
+
+    /// "Excluir conversa" (v2.2): the hub erases my side's history and takes the conversation off
+    /// my list; the other person keeps the conversation. The local cleanup happens when the hub
+    /// confirms (`DmEv::Done`), so a failure leaves everything as it was.
+    pub fn delete_dm(&mut self, user_id: UserId) {
+        if let Some(dm) = self.dms.conv_with(user_id).map(|c| c.id) {
+            self.backend.send(Cmd::Dm(DmCmd::DeleteConversation(dm)));
+        }
+    }
+
+    /// The conversation `dm` left my list (closed or deleted): drop it from the sidebar, its log,
+    /// the read marker sent and whatever the chat area was keeping for it. A blocked peer stays
+    /// remembered so the person menu keeps offering "Desbloquear" while the conversation is gone.
+    fn forget_dm(&mut self, dm: DmId) {
+        if let Some(peer) = self.dms.conv(dm).filter(|c| c.blocked).map(|c| c.peer.id) {
+            self.dms.blocked_hint.insert(peer);
+        }
+        self.dms.convs.retain(|c| c.id != dm);
+        self.dms.logs.remove(&dm);
+        self.dms.read_sent.remove(&dm);
+        if self.dms.selected == Some(dm) {
+            self.cancel_edit_elsewhere(crate::chat_images::Target::Dm(dm));
+            self.dms.selected = None;
+            self.dms.input.clear();
+        }
+        self.chatx.forget_target(crate::chat_images::Target::Dm(dm));
     }
 
     /// Viewer counts ("👁") come from the hub's voice state, which never has a private call: they
@@ -693,6 +829,28 @@ impl App {
                 let atts = gone.map(|m| m.attachments).unwrap_or_default();
                 self.forget_message(crate::chat_images::Target::Dm(dm_id), message_id.into_inner(), &atts);
             }
+            ServerEvent::DmMessageEdited { message } => {
+                // v2.1: the edit replaces the line under the same id (order and counters stay);
+                // the preview only changes when the edited line is the newest one.
+                let dm = message.dm_id;
+                if let Some(log) = self.dms.logs.get_mut(&dm).filter(|l| l.requested) {
+                    if let Some(slot) = log.msgs.iter_mut().find(|m| m.id == message.id) {
+                        *slot = message.clone();
+                    }
+                }
+                if let Some(conv) = self.dms.convs.iter_mut().find(|c| c.id == dm) {
+                    if conv.last_message.as_ref().is_some_and(|m| m.id == message.id) {
+                        conv.last_message = Some(message);
+                    }
+                }
+            }
+            ServerEvent::DmMessagePinned { dm_id, message_id, pinned } => {
+                if let Some(m) = self.dms.logs.get_mut(&dm_id).and_then(|log| log.msgs.iter_mut().find(|m| m.id == message_id)) {
+                    m.pinned = pinned;
+                }
+                // An open "Fixadas" panel reloads from the hub (the pin order lives there).
+                self.refresh_pins(crate::chat_images::Target::Dm(dm_id));
+            }
             ServerEvent::DmRead { dm_id, up_to } => {
                 let log = self.dms.logs.get(&dm_id).filter(|l| l.requested).map(|l| l.msgs.as_slice());
                 apply_read(&mut self.dms.convs, dm_id, up_to, log, me);
@@ -843,8 +1001,51 @@ impl App {
                     self.notice = Some(format!("Mensagem não enviada: {e}"));
                 }
             },
+            DmEv::Edited { dm, id, content: _, result } => match result {
+                Ok(m) => {
+                    let mid = m.id;
+                    if let Some(log) = self.dms.logs.get_mut(&dm).filter(|l| l.requested) {
+                        match log.msgs.iter_mut().find(|x| x.id == mid) {
+                            Some(slot) => *slot = m.clone(),
+                            None => insert_line(&mut log.msgs, m.clone()),
+                        }
+                    }
+                    if let Some(conv) = self.dms.convs.iter_mut().find(|c| c.id == dm) {
+                        if conv.last_message.as_ref().is_some_and(|x| x.id == mid) {
+                            conv.last_message = Some(m);
+                        }
+                    }
+                    self.finish_edit(crate::chat_images::Target::Dm(dm), id.into_inner());
+                }
+                Err(e) => self.edit_failed(crate::chat_images::Target::Dm(dm), id.into_inner(), e),
+            },
+            DmEv::Pinned { dm, result } => match result {
+                Ok(m) => {
+                    if let Some(slot) = self.dms.logs.get_mut(&dm).and_then(|l| l.msgs.iter_mut().find(|x| x.id == m.id)) {
+                        slot.pinned = m.pinned;
+                    }
+                    self.refresh_pins(crate::chat_images::Target::Dm(dm));
+                }
+                Err(e) => self.notice = Some(e),
+            },
+            DmEv::Pins { dm, result } => match result {
+                Ok(list) => {
+                    let items = self.dm_pin_items(&list);
+                    self.chatx.pins_loaded(crate::chat_images::Target::Dm(dm), items);
+                }
+                Err(e) => {
+                    if !self.chatx.pins_failed(crate::chat_images::Target::Dm(dm), e.clone()) {
+                        self.notice = Some(e);
+                    }
+                }
+            },
             DmEv::Done { cmd, result } => match (cmd, result) {
                 (DmCmd::Block { .. }, Ok(())) => self.backend.send(Cmd::Dm(DmCmd::List)),
+                (DmCmd::Close(dm), Ok(())) => self.forget_dm(dm),
+                (DmCmd::DeleteConversation(dm), Ok(())) => {
+                    self.forget_dm(dm);
+                    self.toast("Conversa excluída.");
+                }
                 (DmCmd::Read { .. } | DmCmd::End { .. }, Err(e)) => tracing::debug!(error = %e, "dm call failed quietly"),
                 (cmd, Err(e)) => {
                     tracing::warn!(?cmd, error = %e, "dm request failed");
@@ -993,30 +1194,34 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
-    /// "Mensagens diretas" at the top of the sidebar (v1.0: highlighted only while open in the
-    /// center, like the channels).
+    /// The DM view's sidebar header: the title and "Nova mensagem" — the same seat the server
+    /// header takes on the server view, so private conversations never mix with the rooms.
+    pub(super) fn dm_header(&mut self, ui: &mut egui::Ui) {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 50.0), Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui_kit::icon_button(ui, crate::theme::ph::PLUS, "Nova mensagem", crate::ui_kit::IconState::Normal).clicked() {
+                self.open_dm_picker();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Mensagens diretas").font(crate::theme::semibold(16.0)).color(crate::theme::GIZ()));
+            });
+        });
+    }
+
+    /// The DM list, shown only on the rail's DM view (never under the server's rooms). The center
+    /// is a conversation (`Open::Dm`, row highlighted) or the DM home (nothing highlighted).
     pub(super) fn dm_sidebar(&mut self, ui: &mut egui::Ui) {
         if !self.dms.supported {
             return;
         }
         let Some(me) = self.my_id() else { return };
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            let unread = self.dms.total_unread();
-            let title = if unread > 0 { format!("Mensagens diretas ({unread})") } else { "Mensagens diretas".to_string() };
-            crate::ui_kit::section(ui, &title);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if crate::ui_kit::icon_button(ui, crate::theme::ph::PLUS, "Nova mensagem", crate::ui_kit::IconState::Normal).clicked() {
-                    self.open_dm_picker();
-                }
-            });
-        });
         let convs: Vec<DmConversation> = self.dms.convs.clone();
         if convs.is_empty() {
             let r = crate::ui_kit::sidebar_row(ui, crate::ui_kit::Row { icon: crate::theme::ph::PLUS, name: "Nova mensagem", label: "Nova mensagem", selected: false, unread: false, count: 0, mentions: 0, hover: None, id: Some(egui::Id::new("sidebar_new_dm")) }).0;
             if r.clicked() {
                 self.open_dm_picker();
             }
+            ui.add_space(10.0);
+            return;
         }
         let open = self.open_in_center();
         for c in convs {
@@ -1079,6 +1284,7 @@ impl App {
     }
 
     pub fn open_dm_picker(&mut self) {
+        self.dms.dm_home = true;
         self.dms.picker.open = true;
         self.dms.picker.filter.clear();
         self.dms.picker.loading = true;
@@ -1094,6 +1300,10 @@ impl App {
         let peer = conv.peer.clone();
         let call_here = self.dms.call.as_ref().filter(|c| c.dm_id == dm).cloned();
         let in_this_call = self.in_dm_call() && self.dms.voice_dm == Some(dm);
+        let pins_here = self.chatx.pins.as_ref().is_some_and(|p| p.target == crate::chat_images::Target::Dm(dm));
+        if icon_button(ui, crate::theme::ph::PUSH_PIN, "Mensagens fixadas", if pins_here { IconState::On } else { IconState::Normal }).clicked() {
+            self.toggle_pins(crate::chat_images::Target::Dm(dm));
+        }
         let opts = icon_button(ui, crate::theme::ph::DOTS_THREE, "Opções", IconState::Normal);
         egui::Popup::menu(&opts).frame(crate::ui_kit::popup_frame(ui.style())).style(crate::ui_kit::menu_style).show(|ui| {
             let pos = ui.min_rect().left_top();
@@ -1271,7 +1481,7 @@ mod tests {
     }
 
     fn line(id: DmMessageId, dm: DmId, author: UserId, at: i64) -> DmMessage {
-        DmMessage { id, dm_id: dm, author: User::new(author, format!("u{author}")), content: format!("m{id}"), created_at_ms: at, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![] }
+        DmMessage { id, dm_id: dm, author: User::new(author, format!("u{author}")), content: format!("m{id}"), created_at_ms: at, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![], edited_at_ms: None, pinned: false }
     }
 
     const ME: UserId = UserId(1);

@@ -558,3 +558,158 @@ async fn retrying_a_busy_person_is_limited() {
     assert_eq!(lines, 1);
     env.call(&caio, busy_dm.id, "end").await;
 }
+
+// ---------------------------------------------------------------- close, edit, pin (v2.1)
+
+#[tokio::test]
+async fn closing_a_conversation_hides_it_only_for_who_closed_it() {
+    let env = setup().await;
+    let (ana, bia, caio) = (env.who("Ana").await, env.who("Bia").await, env.who("Caio").await);
+    let dm = env.open(&ana, &bia).await;
+    env.send_ok(&ana, dm.id, "oi").await;
+    let close = format!("/api/dms/{}/close", dm.id);
+    assert_eq!(env.post(&caio, &close, json!({})).await.status(), StatusCode::NOT_FOUND);
+    let r = env.post(&bia, &close, json!({})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.json::<OkResponse>().await.unwrap(), OkResponse { ok: true });
+    assert!(env.list(&bia).await.iter().all(|c| c.id != dm.id), "closed: out of Bia's list");
+    assert!(env.list(&ana).await.iter().any(|c| c.id == dm.id), "Ana's list is untouched");
+    // Closing again is harmless.
+    assert_eq!(env.post(&bia, &close, json!({})).await.status(), StatusCode::OK);
+    // Opening it again brings it back (for Bia only, and idempotently).
+    assert_eq!(env.open(&bia, &ana).await.id, dm.id);
+    assert!(env.list(&bia).await.iter().any(|c| c.id == dm.id));
+    // Closed and then a new line arrives: it comes back by itself, for both sides.
+    assert_eq!(env.post(&ana, &close, json!({})).await.status(), StatusCode::OK);
+    assert_eq!(env.post(&bia, &close, json!({})).await.status(), StatusCode::OK);
+    env.send_ok(&ana, dm.id, "chegou").await;
+    for who in [&ana, &bia] {
+        assert!(env.list(who).await.iter().any(|c| c.id == dm.id), "{} after the new line", who.user.username);
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_erases_it_only_for_who_deleted_it() {
+    let env = setup().await;
+    let (ana, bia, caio) = (env.who("Ana").await, env.who("Bia").await, env.who("Caio").await);
+    let dm = env.open(&ana, &bia).await;
+    let old = env.send_ok(&ana, dm.id, "oi").await;
+    let pin = format!("/api/dms/{}/messages/{}/pin", dm.id, old.id);
+    assert_eq!(env.post(&bia, &pin, json!({"pinned": true})).await.status(), StatusCode::OK);
+    let del = format!("/api/dms/{}/delete", dm.id);
+    assert_eq!(env.post(&caio, &del, json!({})).await.status(), StatusCode::NOT_FOUND);
+    let r = env.post(&bia, &del, json!({})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.json::<OkResponse>().await.unwrap(), OkResponse { ok: true });
+    // Out of Bia's list; Ana's list and preview are untouched.
+    assert!(env.list(&bia).await.iter().all(|c| c.id != dm.id), "erased: out of Bia's list");
+    let ana_list = env.list(&ana).await;
+    let ana_conv = ana_list.iter().find(|c| c.id == dm.id).expect("still in Ana's list");
+    assert_eq!(ana_conv.last_message.as_ref().map(|m| m.content.as_str()), Some("oi"));
+    // Bia's history and pins are empty; Ana still has everything.
+    assert!(env.history(&bia, dm.id, "").await.is_empty());
+    let pins: Vec<DmMessage> = env.get(&bia, &format!("/api/dms/{}/pins", dm.id)).await.json().await.unwrap();
+    assert!(pins.is_empty());
+    assert_eq!(env.history(&ana, dm.id, "").await.iter().map(|m| m.id).collect::<Vec<_>>(), vec![old.id]);
+    let pins: Vec<DmMessage> = env.get(&ana, &format!("/api/dms/{}/pins", dm.id)).await.json().await.unwrap();
+    assert_eq!(pins.iter().map(|m| m.id).collect::<Vec<_>>(), vec![old.id]);
+    // Deleting again is harmless.
+    assert_eq!(env.post(&bia, &del, json!({})).await.status(), StatusCode::OK);
+    // A new line brings it back for Bia with only the new line, its preview and its unread count.
+    let new = env.send_ok(&ana, dm.id, "nova").await;
+    let bia_list = env.list(&bia).await;
+    let bia_conv = bia_list.iter().find(|c| c.id == dm.id).expect("back after the new line");
+    assert_eq!((bia_conv.last_message.as_ref().map(|m| m.id), bia_conv.unread), (Some(new.id), 1));
+    let hist = env.history(&bia, dm.id, "").await;
+    assert_eq!(hist.iter().map(|m| m.id).collect::<Vec<_>>(), vec![new.id]);
+    let pins: Vec<DmMessage> = env.get(&bia, &format!("/api/dms/{}/pins", dm.id)).await.json().await.unwrap();
+    assert!(pins.is_empty(), "old pins stay hidden on Bia's side");
+    assert_eq!(
+        env.history(&ana, dm.id, "").await.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![new.id, old.id],
+        "Ana keeps the whole history (newest first)"
+    );
+    // Opening it by hand brings the list entry back, still without the erased history.
+    assert_eq!(env.post(&bia, &del, json!({})).await.status(), StatusCode::OK);
+    assert_eq!(env.open(&bia, &ana).await.id, dm.id);
+    assert!(env.history(&bia, dm.id, "").await.is_empty());
+    assert!(env.list(&bia).await.iter().any(|c| c.id == dm.id), "reopened: listed again");
+}
+
+#[tokio::test]
+async fn dm_edits_pins_and_pins_list_stay_between_the_two() {
+    let env = setup().await;
+    let (ana, bia, caio) = (env.who("Ana").await, env.who("Bia").await, env.who("Caio").await);
+    let (mut ws_ana, mut ws_bia) = (env.ws(&ana).await, env.ws(&bia).await);
+    let dm = env.open(&ana, &bia).await;
+    let mine = env.send_ok(&ana, dm.id, "oi").await;
+    let theirs = env.send_ok(&bia, dm.id, "e ai").await;
+    let other = env.open(&caio, &ana).await;
+    let outside = env.send_ok(&caio, other.id, "outra").await;
+
+    // Edit: only the author, only text, trimmed, stamped, both told.
+    let edit = |id: DmMessageId| format!("/api/dms/{}/messages/{id}/edit", dm.id);
+    assert_eq!(env.post(&bia, &edit(mine.id), json!({"content": "nao e minha"})).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(env.post(&caio, &edit(mine.id), json!({"content": "x"})).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.post(&ana, &format!("/api/dms/{}/messages/{}/edit", dm.id, outside.id), json!({"content": "x"})).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.post(&ana, &edit(mine.id), json!({"content": "   "})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.post(&ana, &edit(mine.id), json!({"content": "x".repeat(DM_MESSAGE_MAX_CHARS + 1)})).await.status(), StatusCode::BAD_REQUEST);
+    let r = env.post(&ana, &edit(mine.id), json!({"content": "  oi, editado  "})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let edited: DmMessage = r.json().await.unwrap();
+    assert_eq!((edited.content.as_str(), edited.edited_at_ms.is_some()), ("oi, editado", true));
+    for ws in [&mut ws_ana, &mut ws_bia] {
+        let ev = ws.wait_for("dm edited", 5, |e| matches!(e, ServerEvent::DmMessageEdited { .. })).await;
+        assert!(matches!(ev, ServerEvent::DmMessageEdited { message } if message.id == mine.id && message.content == "oi, editado" && message.edited_at_ms.is_some()));
+    }
+    // Blocked: no edits until unblocked.
+    env.post(&bia, &format!("/api/dms/blocks/{}", ana.user.id), json!({"blocked": true})).await;
+    assert_eq!(error_of(env.post(&ana, &edit(mine.id), json!({"content": "nem"})).await).await, (StatusCode::FORBIDDEN, ERR_DM_BLOCKED.to_string()));
+    env.post(&bia, &format!("/api/dms/blocks/{}", ana.user.id), json!({"blocked": false})).await;
+
+    // Pin: either of the two; idempotent; both told; a third member sees nothing.
+    let pin = |id: DmMessageId| format!("/api/dms/{}/messages/{id}/pin", dm.id);
+    assert_eq!(env.post(&caio, &pin(theirs.id), json!({"pinned": true})).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.post(&ana, &format!("/api/dms/{}/messages/{}/pin", dm.id, outside.id), json!({"pinned": true})).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.post(&ana, &pin(DmMessageId(999999)), json!({"pinned": true})).await.status(), StatusCode::NOT_FOUND);
+    let r = env.post(&ana, &pin(theirs.id), json!({"pinned": true})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let pinned: DmMessage = r.json().await.unwrap();
+    assert!(pinned.pinned);
+    for ws in [&mut ws_ana, &mut ws_bia] {
+        let ev = ws.wait_for("dm pinned", 5, |e| matches!(e, ServerEvent::DmMessagePinned { .. })).await;
+        assert!(matches!(ev, ServerEvent::DmMessagePinned { dm_id, message_id, pinned: true } if dm_id == dm.id && message_id == theirs.id));
+    }
+    // Idempotent pin: same answer.
+    let again: DmMessage = env.post(&bia, &pin(theirs.id), json!({"pinned": true})).await.json().await.unwrap();
+    assert!(again.pinned);
+    // A newer pin comes first in the list, from either side's point of view.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(env.post(&bia, &pin(mine.id), json!({"pinned": true})).await.status(), StatusCode::OK);
+    for who in [&ana, &bia] {
+        let r = env.get(who, &format!("/api/dms/{}/pins", dm.id)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let pins: Vec<DmMessage> = r.json().await.unwrap();
+        assert_eq!(pins.iter().map(|p| p.id).collect::<Vec<_>>(), vec![mine.id, theirs.id]);
+        assert!(pins.iter().all(|p| p.pinned));
+    }
+    assert_eq!(env.get(&caio, &format!("/api/dms/{}/pins", dm.id)).await.status(), StatusCode::NOT_FOUND);
+    // Unpin.
+    let r = env.post(&bia, &pin(theirs.id), json!({"pinned": false})).await;
+    let unpinned: DmMessage = r.json().await.unwrap();
+    assert!(!unpinned.pinned);
+    let ev = ws_bia.wait_for("dm unpinned", 5, |e| matches!(e, ServerEvent::DmMessagePinned { pinned: false, .. })).await;
+    assert!(matches!(ev, ServerEvent::DmMessagePinned { dm_id, message_id, pinned: false } if dm_id == dm.id && message_id == theirs.id));
+    let pins: Vec<DmMessage> = env.get(&ana, &format!("/api/dms/{}/pins", dm.id)).await.json().await.unwrap();
+    assert_eq!(pins.iter().map(|p| p.id).collect::<Vec<_>>(), vec![mine.id]);
+    // Call lines are not text: they stay out of edits and pins.
+    assert_eq!(env.call(&ana, dm.id, "").await.status(), StatusCode::OK);
+    assert_eq!(env.call(&bia, dm.id, "decline").await.status(), StatusCode::OK);
+    let call_line = env.history(&ana, dm.id, "").await.into_iter().find(|m| !m.kind.is_text()).unwrap();
+    assert_eq!(env.post(&ana, &edit(call_line.id), json!({"content": "x"})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.post(&ana, &pin(call_line.id), json!({"pinned": true})).await.status(), StatusCode::NOT_FOUND);
+    // Deleting a pinned line takes it off the list.
+    assert_eq!(env.post(&ana, &format!("/api/dms/{}/messages/{}/delete", dm.id, mine.id), json!({})).await.status(), StatusCode::OK);
+    let pins: Vec<DmMessage> = env.get(&ana, &format!("/api/dms/{}/pins", dm.id)).await.json().await.unwrap();
+    assert!(pins.is_empty(), "{pins:?}");
+}

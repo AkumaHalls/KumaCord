@@ -438,6 +438,114 @@ pub fn paint_live_tag(painter: &egui::Painter, rect: Rect) {
     painter.text(rect.center(), Align2::CENTER_CENTER, LIVE_TEXT, theme::semibold(LIVE_FONT), Color32::WHITE);
 }
 
+// ---------------------------------------------------------------- beta tag
+
+/// Padding [`beta_tag`] reserves around the badge for its halo. It covers the widest glow
+/// (`spread` 1 + half of the 12-point blur), so no container clips the bloom at full pulse.
+pub const BETA_GLOW: f32 = 7.0;
+const BETA_TEXT: &str = "Beta";
+const BETA_FONT: f32 = 10.5;
+const BETA_H: f32 = 16.0;
+/// A shade under [`theme::ABAJUR`]: white ink over this fill stays above 4.5:1 even under the
+/// brightest top cap (`BETA_CAP_MIN` + `BETA_CAP_SPAN`).
+const BETA_FILL: Color32 = theme::ABAJUR_HOVER;
+const BETA_CAP_MIN: f32 = 10.0;
+const BETA_CAP_SPAN: f32 = 20.0;
+
+/// The size of the "Beta" tag itself (without its halo).
+pub fn beta_tag_size(painter: &egui::Painter) -> Vec2 {
+    let g = painter.layout_no_wrap(BETA_TEXT.to_owned(), theme::semibold(BETA_FONT), Color32::WHITE);
+    Vec2::new((g.size().x + 14.0).max(32.0), BETA_H)
+}
+
+/// The breathing phase (0..=1) of the glowing tag. With reduced motion or in a background
+/// window it holds a bright mid-glow and asks for no extra frames; while animated it asks for
+/// the next frame at 10 fps, under the repaint watch's threshold.
+pub fn beta_wave(ui: &Ui) -> f32 {
+    let animated = ui.style().animation_time > 0.0 && ui.ctx().input(|i| i.focused);
+    if animated {
+        let t = ui.input(|i| i.time) as f32;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        0.5 + 0.5 * (t * 2.6).sin() as f32
+    } else {
+        0.55
+    }
+}
+
+/// Paint the glowing "Beta" tag at `rect` (the badge's visual rect; the halo extends beyond it
+/// by at most `BETA_GLOW`). "Beta" marks the clips feature as in testing; the blurple halo
+/// breathes while motion is on.
+pub fn paint_beta_tag(painter: &egui::Painter, rect: Rect, wave: f32) {
+    let wave = wave.clamp(0.0, 1.0);
+    let corners = CornerRadius::same(theme::radius::TAG);
+    // Two blurred rects fake a lit rim like CSS box-shadow glow: a wide soft halo plus a tight
+    // bright bloom, both visible over the dark room and Discord's light theme.
+    let wide = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: (8.0 + 4.0 * wave).round() as u8,
+        spread: 1,
+        color: Color32::from_rgba_unmultiplied(0x8B, 0x9D, 0xFF, (120.0 + 85.0 * wave).round() as u8),
+    };
+    painter.add(wide.as_shape(rect, corners));
+    let tight = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 3,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0xC7, 0xD2, 0xFF, (200.0 + 55.0 * wave).round() as u8),
+    };
+    painter.add(tight.as_shape(rect, corners));
+    painter.rect_filled(rect, corners, BETA_FILL);
+    // A lighter cap on the top half so the badge reads as lit instead of a flat fill.
+    let cap = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.center().y));
+    painter.rect_filled(
+        cap,
+        CornerRadius { nw: theme::radius::TAG, ne: theme::radius::TAG, sw: 0, se: 0 },
+        Color32::from_white_alpha((BETA_CAP_MIN + BETA_CAP_SPAN * wave).round() as u8),
+    );
+    painter.rect_stroke(
+        rect,
+        corners,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 + 80.0 * wave).round() as u8)),
+        StrokeKind::Inside,
+    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, BETA_TEXT, theme::semibold(BETA_FONT), Color32::WHITE);
+}
+
+/// The glowing "Beta" tag in layout. Its allocated box includes [`BETA_GLOW`] around the badge.
+pub fn beta_tag(ui: &mut Ui) -> Response {
+    let visual = beta_tag_size(ui.painter());
+    let (outer, resp) = ui.allocate_exact_size(visual + Vec2::splat(BETA_GLOW * 2.0), Sense::hover());
+    if ui.is_rect_visible(outer) {
+        let wave = beta_wave(ui);
+        paint_beta_tag(ui.painter(), Rect::from_center_size(outer.center(), visual), wave);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Beta"));
+    resp.on_hover_text("Recurso em testes (Beta): a função de clipes pode mudar.")
+}
+
+/// The clips feature lockup: the glowing "Beta" tag above the film-strip icon and "Clipes".
+pub fn clips_lockup(ui: &mut Ui, icon: f32, title: f32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        beta_tag(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::XS;
+            ui.label(RichText::new(ph::FILM_STRIP).font(theme::body(icon)).color(theme::GIZ()));
+            ui.label(RichText::new("Clipes").font(theme::semibold(title)).color(theme::GIZ()));
+        });
+    });
+}
+
+/// A clip dialog's title: the glowing "Beta" tag above [`dialog_title`].
+pub fn clips_dialog_title(ui: &mut Ui, text: &str) -> Response {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        beta_tag(ui);
+        dialog_title(ui, text)
+    })
+    .inner
+}
+
 // ---------------------------------------------------------------- avatars
 
 /// The lamp ring of whoever speaks, around a round avatar of `radius` at `center`: a 2-point gap in
@@ -897,6 +1005,7 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
                 pill(ui, "99+", theme::GIZ(), theme::NOITE());
                 pill(ui, "Moderador", theme::MOVEL(), theme::NEVOA());
                 live_tag(ui);
+                beta_tag(ui);
                 ui.label(RichText::new("@dono").color(theme::ABAJUR).background_color(theme::ABAJUR_FUNDO()));
             });
             ui.add_space(space::L);
@@ -1005,4 +1114,93 @@ pub fn gallery(ui: &mut Ui, g: &mut Gallery) {
             ui.scroll_to_cursor(Some(egui::Align::Max));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG relative luminance of an opaque colour (sRGB -> linear, Rec.709 weights).
+    fn lum(c: Color32) -> f32 {
+        let ch = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn ratio(a: Color32, b: Color32) -> f32 {
+        let (hi, lo) = if lum(a) > lum(b) { (lum(a), lum(b)) } else { (lum(b), lum(a)) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// The "Beta" tag is white ink over the fill plus a white top cap; at the brightest pulse
+    /// (cap alpha `BETA_CAP_MIN + BETA_CAP_SPAN`) it must still be readable.
+    #[test]
+    fn the_beta_tag_ink_stays_readable_at_full_glow() {
+        let a = (BETA_CAP_MIN + BETA_CAP_SPAN) / 255.0;
+        let blend = |v: u8| (v as f32 * (1.0 - a) + 255.0 * a).round() as u8;
+        let lit = Color32::from_rgb(blend(BETA_FILL.r()), blend(BETA_FILL.g()), blend(BETA_FILL.b()));
+        let r = ratio(Color32::WHITE, lit);
+        assert!(r >= 4.5, "Beta tag text contrast at full glow: {r:.2}:1");
+        let rest = ratio(Color32::WHITE, BETA_FILL);
+        assert!(rest >= 4.5, "Beta tag text contrast at rest: {rest:.2}:1");
+    }
+
+    /// The halo the widget reserves covers the widest blurred shadow: `spread` + half the blur
+    /// of the wide shadow (`Shadow::margin`), so nothing clips it at full pulse.
+    #[test]
+    fn the_beta_tag_reserves_room_for_its_widest_halo() {
+        let widest = egui::epaint::Shadow { offset: [0, 0], blur: 12, spread: 1, color: Color32::WHITE };
+        let m = widest.margin();
+        assert!(m.left <= BETA_GLOW && m.top <= BETA_GLOW, "halo {} exceeds BETA_GLOW {BETA_GLOW}", m.left);
+    }
+
+    /// The tag paints in a headless pass, allocates the badge plus its halo, and asks for the
+    /// next pulse frame only while motion is allowed.
+    #[test]
+    fn the_beta_tag_paints_and_pulses_only_with_motion() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 160.0));
+        let run = |animated: bool| {
+            ctx.all_styles_mut(|s| s.animation_time = if animated { 0.08 } else { 0.0 });
+            // Settle the style/font atlas change in a throwaway pass, so the measured pass only
+            // reports what the tag itself asked for.
+            let mut warm = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    let _ = beta_tag(ui);
+                },
+            );
+            warm.textures_delta.clear();
+            let mut wave = -1.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    let tag = beta_tag(ui);
+                    assert_eq!(tag.rect.size(), beta_tag_size(ui.painter()) + Vec2::splat(BETA_GLOW * 2.0));
+                    wave = beta_wave(ui);
+                },
+            );
+            let delay = out.viewport_output.values().map(|v| v.repaint_delay).min();
+            out.textures_delta.clear();
+            (wave, delay, out.shapes.len())
+        };
+        let (wave, delay, shapes) = run(true);
+        assert!(shapes > 0, "the glowing tag painted nothing");
+        assert!(
+            delay.is_some_and(|d| d <= std::time::Duration::from_millis(100)),
+            "the animated tag did not ask for the next pulse frame: {delay:?}"
+        );
+        assert!((0.0..=1.0).contains(&wave), "pulse phase out of range: {wave}");
+        // With reduced motion the hold stays bright and steady, and no pulse frame is asked.
+        let (wave, delay, shapes) = run(false);
+        assert!(shapes > 0);
+        assert_eq!(wave, 0.55, "reduced motion must hold the glow steady");
+        assert!(
+            delay.is_none_or(|d| d > std::time::Duration::from_millis(100)),
+            "the tag kept pulsing with motion off: {delay:?}"
+        );
+    }
 }

@@ -102,6 +102,8 @@ struct Palette {
     CARGO_DONO: Color32,
     CARGO_ADMIN: Color32,
     CARGO_MOD: Color32,
+    CITACAO_BARRA: Color32,
+    CITACAO_TEXTO: Color32,
 }
 
 /// The historical dark room. Every value is the one the app shipped with before light existed.
@@ -144,6 +146,8 @@ static DARK: Palette = Palette {
     CARGO_DONO: Color32::from_rgb(0xC3, 0xA6, 0xF5),
     CARGO_ADMIN: Color32::from_rgb(0xE9, 0x9A, 0xC0),
     CARGO_MOD: Color32::from_rgb(0x62, 0xC6, 0xD0),
+    CITACAO_BARRA: Color32::from_rgb(0x4E, 0x50, 0x58),
+    CITACAO_TEXTO: Color32::from_rgb(0xE8, 0xEA, 0xED),
 };
 
 /// Discord's light theme, read from its own palette (background-primary #FFFFFF,
@@ -187,6 +191,8 @@ static LIGHT: Palette = Palette {
     CARGO_DONO: Color32::from_rgb(0x6B, 0x4F, 0xA8),
     CARGO_ADMIN: Color32::from_rgb(0xA9, 0x3B, 0x67),
     CARGO_MOD: Color32::from_rgb(0x1D, 0x6B, 0x75),
+    CITACAO_BARRA: Color32::from_rgb(0xC7, 0xCB, 0xD1),
+    CITACAO_TEXTO: Color32::from_rgb(0x31, 0x33, 0x38),
 };
 
 /// The active table. A `RwLock<&'static Palette>` reads as a pointer copy; only a theme change
@@ -230,7 +236,7 @@ tokens!(
     ROW_SELECTED, PERIGO_FUNDO, MENU, CAIXA, CAIXA_HOVER, TRILHO, FUNDO,
     DESLIGADO, LINK, SELECAO, AVISO, CHIP_BG, CHIP_ME_BG, CHIP_ME_TEXT,
     ABAJUR_FUNDO, MENTION_BG, ONLINE_FUNDO, ONLINE_TINTA, AO_VIVO_TINTA,
-    AUSENTE_TEXTO, CARGO_DONO, CARGO_ADMIN, CARGO_MOD,
+    AUSENTE_TEXTO, CARGO_DONO, CARGO_ADMIN, CARGO_MOD, CITACAO_BARRA, CITACAO_TEXTO,
 );
 
 // Tokens that are the same in both themes.
@@ -619,6 +625,10 @@ mod tests {
             for (name_ink, ink) in [("CARGO_DONO", p.CARGO_DONO), ("CARGO_ADMIN", p.CARGO_ADMIN), ("CARGO_MOD", p.CARGO_MOD)] {
                 assert!(ratio(ink, p.PAREDE) >= 4.5, "{name} {name_ink} on PAREDE: {}", ratio(ink, p.PAREDE));
                 assert!(ratio(ink, p.NOITE) >= 4.5, "{name} {name_ink} on NOITE: {}", ratio(ink, p.NOITE));
+            }
+            // v2.1: a quoted line's text is drawn on the chat and on the docked chat's surfaces.
+            for bg in [p.CHAT, p.NOITE, p.PAREDE, p.PAINEL] {
+                assert!(ratio(p.CITACAO_TEXTO, bg) >= 4.5, "{name} CITACAO_TEXTO on {bg:?}: {}", ratio(p.CITACAO_TEXTO, bg));
             }
         }
     }

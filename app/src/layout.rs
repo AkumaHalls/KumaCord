@@ -68,6 +68,8 @@ pub enum Open {
     Text(ChannelId),
     /// A DM conversation (its id).
     Dm(DmId),
+    /// The "Mensagens diretas" home: no conversation picked, the DM view is on screen.
+    DmHome,
     /// The call stage of this voice channel (`dms::DM_CALL_CHANNEL` for a private call).
     Stage(ChannelId),
 }
@@ -80,18 +82,22 @@ pub struct Focus {
     pub call: Option<ChannelId>,
     pub text: Option<ChannelId>,
     pub dm: Option<DmId>,
+    /// The sidebar is on the "Mensagens diretas" view (the rail's DM button).
+    pub dm_home: bool,
 }
 
 /// What is open in the center: the stage while it is in focus and we are in (or joining) a call,
-/// else the DM or the text channel picked last.
+/// else the DM or the text channel picked last; on the DM view with no conversation picked, the
+/// "Mensagens diretas" home.
 pub fn open_in_center(f: Focus) -> Open {
     match (f.center, f.call) {
         (Center::Clips, _) => Open::Nothing,
         (Center::Call, Some(ch)) => Open::Stage(ch),
-        _ => match (f.dm, f.text) {
-            (Some(dm), _) => Open::Dm(dm),
-            (None, Some(t)) => Open::Text(t),
-            (None, None) => Open::Nothing,
+        _ => match (f.dm, f.dm_home, f.text) {
+            (Some(dm), _, _) => Open::Dm(dm),
+            (None, true, _) => Open::DmHome,
+            (None, false, Some(t)) => Open::Text(t),
+            (None, false, None) => Open::Nothing,
         },
     }
 }
@@ -137,7 +143,7 @@ impl App {
 
     /// What the center shows (see [`open_in_center`]).
     pub fn open_in_center(&self) -> Open {
-        open_in_center(Focus { center: self.center, call: self.call_channel(), text: self.selected, dm: self.dms.selected })
+        open_in_center(Focus { center: self.center, call: self.call_channel(), text: self.selected, dm: self.dms.selected, dm_home: self.dms.dm_home })
     }
 
     /// The mode in effect (see [`effective_mode`]).
@@ -227,7 +233,11 @@ mod tests {
     use super::*;
 
     fn focus(center: Center, call: Option<ChannelId>, text: Option<ChannelId>, dm: Option<DmId>) -> Focus {
-        Focus { center, call, text, dm }
+        Focus { center, call, text, dm, dm_home: false }
+    }
+
+    fn focus_home(center: Center, call: Option<ChannelId>, text: Option<ChannelId>) -> Focus {
+        Focus { center, call, text, dm: None, dm_home: true }
     }
 
     #[test]
@@ -242,6 +252,20 @@ mod tests {
         // No call: the stage cannot be open.
         assert_eq!(open_in_center(focus(Center::Call, None, Some(ChannelId(1)), None)), Open::Text(ChannelId(1)));
         assert_eq!(open_in_center(focus(Center::Chat, None, None, None)), Open::Nothing);
+    }
+
+    #[test]
+    fn the_dm_home_wins_over_a_leftover_text_channel_and_loses_to_the_stage() {
+        // The rail's DM button with no conversation picked: the DM home, not the last text channel.
+        assert_eq!(open_in_center(focus_home(Center::Chat, None, Some(ChannelId(1)))), Open::DmHome);
+        assert_eq!(open_in_center(focus_home(Center::Chat, None, None)), Open::DmHome);
+        // A conversation picked on the DM view takes the center.
+        let picked = Focus { center: Center::Chat, call: None, text: Some(ChannelId(1)), dm: Some(DmId(9)), dm_home: true };
+        assert_eq!(open_in_center(picked), Open::Dm(DmId(9)));
+        // The stage still wins while a call is in focus.
+        assert_eq!(open_in_center(focus_home(Center::Call, Some(ChannelId(5)), Some(ChannelId(1)))), Open::Stage(ChannelId(5)));
+        // The DM home shows no channel to read or type in.
+        assert_eq!(text_on_screen(true, false, Open::DmHome, CenterMode::Chat, Some(ChannelId(2))), None);
     }
 
     #[test]

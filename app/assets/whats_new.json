@@ -1,36 +1,36 @@
 {
-  "version": "2.1.0",
-  "date": "2026-12-14",
+  "version": "2.2.0",
+  "date": "2026-12-22",
   "hero": {
     "badge": "NOVO",
-    "title": "Mais jogos, mais clipes",
-    "text": "O KumaCord agora reconhece mais de 450 jogos e salva os melhores momentos do Arena Breakout: Infinite junto com CS2, Dota 2, League of Legends e Rocket League."
+    "title": "Mensagens novas e clipes",
+    "text": "Agora você edita e fixa mensagens e os chats privados saem da lista do servidor: as Mensagens diretas ganharam botão e tela próprios no rail, como no Discord."
   },
   "cards": [
     {
-      "icon": "gamepad",
-      "title": "O jogo certo no perfil",
-      "text": "Battlefield, Call of Duty, Tarkov, Squad, NARAKA, ARK, Elden Ring, Forza, TEKKEN, MMOs e centenas de outros títulos passam a aparecer como \"Jogando\" — com o nome certo, sem launcher nem navegador."
+      "icon": "paper-plane-right",
+      "title": "Editar sem mandar de novo",
+      "text": "No menu ou no hover, \"Editar mensagem\" abre a barra: Enter salva, Esc cancela e a tag \"(editada)\" aparece no canal e nas DMs."
+    },
+    {
+      "icon": "star",
+      "title": "Fixar o que importa",
+      "text": "Fixe até 50 mensagens por canal ou conversa; o painel \"Mensagens fixadas\" abre pelo cabeçalho e um clique salta para a mensagem."
+    },
+    {
+      "icon": "chat-centered-text",
+      "title": "Mensagens diretas com botão próprio",
+      "text": "O rail à esquerda ganhou o botão de Mensagens diretas (com contador de não lidas) e o ícone do servidor. Os chats privados saem da lista de salas e ficam na visão própria, com \"Nova mensagem\" e \"Excluir conversa\" no menu."
     },
     {
       "icon": "film-strip",
-      "title": "Arena Breakout também salva",
-      "text": "O Arena Breakout: Infinite não tem API de estatísticas: o app acompanha o log do jogo e salva o clipe no abate, no multiabate e no ace, com os 5 segundos depois do lance."
-    },
-    {
-      "icon": "sparkle",
-      "title": "Clipes automáticos por jogo",
-      "text": "Cada jogo com integração tem seu próprio interruptor e o status aparece na hora: integração instalada, API do jogo pronta ou log encontrado."
-    },
-    {
-      "icon": "paper-plane-right",
-      "title": "Continua na sua máquina",
-      "text": "Os clipes ficam na pasta local e só saem de lá quando você compartilha no chat, com a mesma criptografia de ponta a ponta das conversas."
+      "title": "Clipes com selo Beta",
+      "text": "Os clipes saíram da lista de salas e ganharam um card próprio na barra lateral, com a tag \"Beta\" brilhante. Tudo continua salvo neste computador."
     }
   ],
   "notes": [
-    "O Arena Breakout salva por abate; multiabate e ace agrupam a sequência.",
-    "Launchers como Steam, Epic, Battle.net e Riot Client não contam como jogo.",
-    "Os clipes ficam na sua máquina; nada é enviado sem você mandar."
+    "O botão de fixadas no cabeçalho abre a lista e salta para a mensagem.",
+    "Fechar esconde a DM da lista; Excluir apaga o histórico só para você.",
+    "Citação usa > no começo da linha; o spoiler fica coberto até o clique."
   ]
 }

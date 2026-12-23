@@ -47,6 +47,9 @@ pub(crate) mod shell;
 /// v1.1: the emoji picker (categories, frecency recents, search).
 #[path = "emoji.rs"]
 mod emoji;
+/// v2.1: the chat's small Markdown subset (quotes `> ` and spoilers `||...||`).
+#[path = "markdown.rs"]
+mod markdown;
 /// v1.1: profile badges (catalog, textures, row rendering).
 #[path = "badges.rs"]
 mod badges;
@@ -971,10 +974,12 @@ impl App {
     }
 
     pub fn select_text(&mut self, id: ChannelId) {
+        self.cancel_edit_elsewhere(crate::chat_images::Target::Channel(id));
         self.selected = Some(id);
         // The last text channel viewed is the one docked beside the cards (`layout.rs`).
         self.docked_chat_channel = Some(id);
         self.dms.selected = None;
+        self.dms.dm_home = false;
         self.center = Center::Chat;
         self.channel_read(id);
         self.focus_input = true;
@@ -992,11 +997,15 @@ impl App {
     }
 
     pub fn send_message_to(&mut self, channel: ChannelId) {
-        if self.calladex_command(crate::chat_images::Target::Channel(channel)) {
+        let target = crate::chat_images::Target::Channel(channel);
+        // v2.1: Enter while editing saves the edit (no new line, no images, no `/calladex`).
+        if self.send_edit(target) {
+            return;
+        }
+        if self.calladex_command(target) {
             return;
         }
         let text = self.input.trim().to_string();
-        let target = crate::chat_images::Target::Channel(channel);
         if self.send_with_images(target, text.clone()) {
             return;
         }
@@ -1009,8 +1018,11 @@ impl App {
     }
 
     pub fn join_voice(&mut self, channel: ChannelId) {
-        // Clicking a voice channel (to join it, or again while in it) shows its call view.
+        // Clicking a voice channel (to join it, or again while in it) shows its call view; the
+        // sidebar goes back to the server's rooms (a DM view never shows them).
         self.center = Center::Call;
+        self.dms.dm_home = false;
+        self.dms.selected = None;
         if self.voice.channel == Some(channel) || self.voice.joining == Some(channel) {
             return;
         }
@@ -2139,6 +2151,8 @@ impl App {
                 // Direct messages and private calls (only ever about my own conversations).
                 ev @ (ServerEvent::DmMessageCreated { .. }
                 | ServerEvent::DmMessageDeleted { .. }
+                | ServerEvent::DmMessageEdited { .. }
+                | ServerEvent::DmMessagePinned { .. }
                 | ServerEvent::DmRead { .. }
                 | ServerEvent::CallInvite { .. }
                 | ServerEvent::CallAccepted { .. }
@@ -2150,6 +2164,8 @@ impl App {
                 ServerEvent::SoundPlayed { .. } | ServerEvent::SoundsChanged { .. } => {}
                 // Item 12: deleted messages, channel changes, roles, moderation.
                 ev @ (ServerEvent::MessageDeleted { .. }
+                | ServerEvent::MessageEdited { .. }
+                | ServerEvent::MessagePinned { .. }
                 | ServerEvent::ChannelsChanged { .. }
                 | ServerEvent::UserUpdated { .. }
                 | ServerEvent::CustomRolesChanged { .. }
@@ -2292,10 +2308,10 @@ impl App {
         let tx = self.backend.tx.clone();
         self.clips.tick(ctx, &self.settings.clips, &tx);
         if let Some(text) = self.clips.take_reminder() {
-            self.notify.balloon("Clipes", &text);
+            self.notify.balloon("Clipes (Beta)", &text);
         }
         if let Some(text) = self.clips.take_auto_notice() {
-            self.notify.balloon("Clipe automático salvo", &text);
+            self.notify.balloon("Clipe automático salvo (Beta)", &text);
         }
         // The session's summary is the gallery's banner ("Você salvou N clipes automáticos").
         if let Some(count) = self.clips.take_recap() {
@@ -2831,6 +2847,8 @@ mod tests {
             mention_everyone: false,
             reply: None,
             reactions: vec![],
+            edited_at_ms: None,
+            pinned: false,
         };
         let mut v = Vec::new();
         for id in [MessageId(5), MessageId(3), MessageId(9), MessageId(3), MessageId(5)] {

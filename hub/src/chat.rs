@@ -1,11 +1,14 @@
-//! Mentions, replies and reactions (v0.8): storage, the checks on a new message, and the reaction
-//! handlers. The wire contract is in `vox_proto::chat`.
+//! Mentions, replies and reactions (v0.8), edits and pins (v2.1): storage, the checks on a new
+//! message, and the reaction/edit/pin handlers. The wire contract is in `vox_proto::chat`.
 //!
 //! Storage (additive and idempotent, so a v0.7.0 hub still runs on a migrated file and simply
 //! never reads any of it):
 //! - `messages.mentions` (comma-separated user ids, `''` = none), `messages.mention_everyone` and
 //!   `messages.reply_to`; `dm_messages.reply_to`. All with defaults, and older hubs' `INSERT`s name
 //!   their columns, so they keep working.
+//! - v2.1: `messages.edited_at_ms`, `messages.pinned` and `messages.pinned_at_ms` (the last one
+//!   orders the pins list and is `NULL` while not pinned); `dm_messages` carries the same three
+//!   column names in `dms::init`.
 //! - `reactions` / `dm_reactions`: one row per (message, person, emoji). Triggers drop a message's
 //!   reactions with it whichever hub deletes it (SQLite reuses the newest id after a delete, so a
 //!   left-over row would land on somebody else's new message).
@@ -34,6 +37,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("messages", "mentions", "TEXT NOT NULL DEFAULT ''"),
         ("messages", "mention_everyone", "INTEGER NOT NULL DEFAULT 0"),
         ("messages", "reply_to", "INTEGER"),
+        ("messages", "edited_at_ms", "INTEGER"),
+        ("messages", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("messages", "pinned_at_ms", "INTEGER"),
         ("dm_messages", "reply_to", "INTEGER"),
     ] {
         if !db::has_column(conn, table, column)? {
@@ -401,6 +407,187 @@ pub async fn react(State(s): State<AppState>, AuthUser(me): AuthUser, Path(id): 
     Ok(Json(OkResponse { ok: true }))
 }
 
+// ---------------------------------------------------------------- edits and pins (v2.1)
+
+/// What an edit did.
+#[derive(Debug)]
+pub enum Edited {
+    NoMessage,
+    NotMine,
+    Done(Box<Message>),
+}
+
+/// What a pin request did.
+#[derive(Debug)]
+pub enum Pinned {
+    NoMessage,
+    Forbidden,
+    TooMany,
+    Unchanged(Box<Message>),
+    Changed(Box<Message>),
+}
+
+/// Everybody whose `@username` or `@display name` sits in plain `caption`, as the client would
+/// send on a new message (the edit request carries only the text, so the hub derives the
+/// candidates itself): people who may see the channel, at most [`MENTIONS_MAX`].
+fn named_users(conn: &Connection, author: UserId, channel_id: ChannelId, caption: &str, draft: &Draft) -> rusqlite::Result<Vec<UserId>> {
+    let mut st = conn.prepare("SELECT id, username, display_name FROM users WHERE id != ?1 ORDER BY id")?;
+    let rows = st.query_map([author], |r| Ok((r.get::<_, UserId>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if out.len() >= MENTIONS_MAX {
+            break;
+        }
+        let (id, username, display_name) = row?;
+        if draft.may_see(id, channel_id) && (!find_mention(caption, &username).is_empty() || display_name.as_deref().is_some_and(|d| !find_mention(caption, d).is_empty())) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Replace the text of message `id` (the author's own) with `caption` in one transaction: the
+/// `[imagem]` / `[clipe]` markers come back from the attachments already linked to the message,
+/// and plain text resolves its mentions and `@todos` again. A sealed text is opaque: its
+/// mentions stay as they were. `edited_at_ms` moves to now even when the text is the same.
+pub fn edit_message(
+    conn: &mut Connection,
+    id: i64,
+    me: UserId,
+    caption: &str,
+    access: &std::sync::Arc<crate::access::Rules>,
+    owner: &str,
+) -> rusqlite::Result<Edited> {
+    let tx = conn.transaction()?;
+    let found: Option<(i64, UserId)> = tx
+        .query_row("SELECT channel_id, user_id FROM messages WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((channel_id, author)) = found else { return Ok(Edited::NoMessage) };
+    // A message of a private channel without access is as unknown as a missing one (v0.9).
+    if !access.can_see(me, ChannelId(channel_id)) {
+        return Ok(Edited::NoMessage);
+    }
+    if author != me {
+        return Ok(Edited::NotMine);
+    }
+    let (images, clips): (i64, i64) = tx.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN duration_ms = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END), 0)
+         FROM attachments WHERE message_id = ? AND uploader_id = ?",
+        params![id, me],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let body = with_markers(caption, images.max(0) as usize, clips.max(0) as usize);
+    let now = now_ms();
+    if vox_proto::is_sealed(caption) {
+        tx.execute("UPDATE messages SET content = ?, edited_at_ms = ? WHERE id = ?", params![body, now, id])?;
+    } else {
+        let mut draft = Draft { access: Some(access.clone()), ..Draft::default() };
+        draft.mentions = named_users(&tx, me, ChannelId(channel_id), caption, &draft)?;
+        let resolved = resolve_channel(&tx, me, ChannelId(channel_id), caption, &draft, owner)?;
+        tx.execute(
+            "UPDATE messages SET content = ?, edited_at_ms = ?, mentions = ?, mention_everyone = ? WHERE id = ?",
+            params![body, now, mentions_column(&resolved.mentions), resolved.everyone as i64, id],
+        )?;
+    }
+    let Some(message) = db::get_full_message(&tx, id, owner)? else { return Ok(Edited::NoMessage) };
+    tx.commit()?;
+    Ok(Edited::Done(Box::new(message)))
+}
+
+/// Pin (`want: true`) or unpin a channel message: needs `DELETE_MESSAGES` in its channel, and at
+/// most [`PINS_MAX`] pinned messages per channel (`TooMany` past that). Idempotent.
+pub fn set_pin(
+    conn: &mut Connection,
+    id: i64,
+    me: UserId,
+    want: bool,
+    access: &std::sync::Arc<crate::access::Rules>,
+    owner: &str,
+) -> rusqlite::Result<Pinned> {
+    let tx = conn.transaction()?;
+    let found: Option<(i64, bool)> = tx
+        .query_row("SELECT channel_id, pinned FROM messages WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+        .optional()?;
+    let Some((channel_id, pinned)) = found.filter(|(ch, _)| access.can_see(me, ChannelId(*ch))) else {
+        return Ok(Pinned::NoMessage);
+    };
+    if !access.may(me, ChannelId(channel_id), vox_proto::perm::DELETE_MESSAGES) {
+        return Ok(Pinned::Forbidden);
+    }
+    if pinned == want {
+        let Some(message) = db::get_full_message(&tx, id, owner)? else { return Ok(Pinned::NoMessage) };
+        return Ok(Pinned::Unchanged(Box::new(message)));
+    }
+    if want {
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM messages WHERE channel_id = ? AND pinned = 1 AND id != ?", params![channel_id, id], |r| r.get(0))?;
+        if count >= PINS_MAX as i64 {
+            return Ok(Pinned::TooMany);
+        }
+    }
+    tx.execute("UPDATE messages SET pinned = ?, pinned_at_ms = ? WHERE id = ?", params![want as i64, want.then(now_ms), id])?;
+    let Some(message) = db::get_full_message(&tx, id, owner)? else { return Ok(Pinned::NoMessage) };
+    tx.commit()?;
+    Ok(Pinned::Changed(Box::new(message)))
+}
+
+/// `POST /api/messages/{id}/edit`: the author replaces the text of their own message (v2.1).
+pub async fn edit(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(id): Path<MessageId>,
+    body: Result<Json<EditMessageRequest>, JsonRejection>,
+) -> ApiResult<Message> {
+    let Json(req) = body?;
+    let caption = req.content.trim().to_string();
+    let n = caption.chars().count();
+    if n == 0 || n > crate::ws::MAX_CONTENT_CHARS {
+        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "message must be 1-4000 characters"));
+    }
+    if !s.allow_message(me.id) {
+        return Err(ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "rate limited: slow down"));
+    }
+    let (access, owner, mid) = (s.access.rules(), s.owner(), id.into_inner());
+    match s.db.call(move |c| edit_message(c, mid, me.id, &caption, &access, &owner)).await? {
+        Edited::NoMessage => Err(ApiErr::new(StatusCode::NOT_FOUND, "message not found")),
+        Edited::NotMine => Err(ApiErr::new(StatusCode::FORBIDDEN, "only the author can edit this message")),
+        Edited::Done(message) => {
+            s.send_channel(message.channel_id, &ServerEvent::MessageEdited { message: (*message).clone() });
+            Ok(Json(*message))
+        }
+    }
+}
+
+/// `POST /api/messages/{id}/pin`: pin (`pinned: true`) or unpin a channel message (v2.1).
+pub async fn pin(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(id): Path<MessageId>,
+    body: Result<Json<PinMessageRequest>, JsonRejection>,
+) -> ApiResult<Message> {
+    let Json(req) = body?;
+    let (access, owner, mid) = (s.access.rules(), s.owner(), id.into_inner());
+    match s.db.call(move |c| set_pin(c, mid, me.id, req.pinned, &access, &owner)).await? {
+        Pinned::NoMessage => Err(ApiErr::new(StatusCode::NOT_FOUND, "message not found")),
+        Pinned::Forbidden => Err(ApiErr::new(StatusCode::FORBIDDEN, "no permission: pin messages")),
+        Pinned::TooMany => Err(ApiErr::new(StatusCode::CONFLICT, ERR_TOO_MANY_PINS)),
+        Pinned::Unchanged(message) => Ok(Json(*message)),
+        Pinned::Changed(message) => {
+            s.send_channel(message.channel_id, &ServerEvent::MessagePinned { channel_id: message.channel_id, message_id: message.id, pinned: message.pinned });
+            Ok(Json(*message))
+        }
+    }
+}
+
+/// `GET /api/channels/{id}/pins`: the pinned messages of a text channel I may see, newest pin first.
+pub async fn pins(State(s): State<AppState>, AuthUser(me): AuthUser, Path(id): Path<ChannelId>) -> ApiResult<Vec<Message>> {
+    if !matches!(s.channel_for(me.id, id), Some(c) if c.kind == ChannelKind::Text) {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "unknown text channel"));
+    }
+    let (owner, ch) = (s.owner(), id.into_inner());
+    Ok(Json(s.db.call(move |c| db::pinned_messages(c, ch, &owner)).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +635,65 @@ mod tests {
         assert_eq!(parse_mentions("3,12"), vec![UserId(3), UserId(12)]);
         assert!(parse_mentions("").is_empty());
         assert_eq!(parse_mentions("4,x,5"), vec![UserId(4), UserId(5)]);
+    }
+
+    #[test]
+    fn edits_resolve_text_and_pins_cap_at_fifty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::Db::open(&dir.path().join("t.db")).unwrap();
+        db.call_now(|c| {
+            c.execute("INSERT INTO users (username, created_at_ms) VALUES ('a', 1), ('b', 2)", [])?;
+            let access = crate::access::Access::default();
+            let mut custom = HashMap::new();
+            custom.insert(UserId(2), vox_proto::perm::DELETE_MESSAGES);
+            access.set_perms(vox_proto::perm::DEFAULT_EVERYONE, custom);
+            let rules = access.rules();
+            let mut id = 0;
+            let mut add = |c: &Connection, author: i64, content: &str| -> rusqlite::Result<i64> {
+                id += 1;
+                c.execute(
+                    "INSERT INTO messages (id, channel_id, user_id, content, created_at_ms) VALUES (?, 1, ?, ?, ?)",
+                    params![id, author, content, id],
+                )?;
+                Ok(id)
+            };
+            let first = add(c, 1, "oi")?;
+            for i in 0..50 {
+                add(c, 2, &format!("m{i}"))?;
+            }
+            let sealed = add(c, 1, "kc1.old")?;
+
+            // Only the author edits, only a message that exists, and plain text gets its mentions resolved again.
+            assert!(matches!(edit_message(c, first, UserId(2), "minha?", &rules, "owner")?, Edited::NotMine));
+            assert!(matches!(edit_message(c, 999, UserId(1), "x", &rules, "owner")?, Edited::NoMessage));
+            let Edited::Done(m) = edit_message(c, first, UserId(1), "oi @b", &rules, "owner")? else { panic!("edit failed") };
+            assert_eq!((m.content.as_str(), m.mentions.clone(), m.edited_at_ms.is_some(), m.pinned), ("oi @b", vec![UserId(2)], true, false));
+            // A sealed text is opaque: content changes, mentions stay, mentions in the ciphertext are never resolved.
+            let Edited::Done(m) = edit_message(c, sealed, UserId(1), "kc1.new @b", &rules, "owner")? else { panic!("edit failed") };
+            assert_eq!((m.content.as_str(), m.mentions.is_empty(), m.edited_at_ms.is_some()), ("kc1.new @b", true, true));
+
+            // Pin needs DELETE_MESSAGES, is idempotent, and stops at 50 per channel.
+            assert!(matches!(set_pin(c, first, UserId(1), true, &rules, "owner")?, Pinned::Forbidden));
+            assert!(matches!(set_pin(c, 999, UserId(2), true, &rules, "owner")?, Pinned::NoMessage));
+            let Pinned::Changed(m) = set_pin(c, first, UserId(2), true, &rules, "owner")? else { panic!("pin failed") };
+            assert!(m.pinned);
+            assert!(matches!(set_pin(c, first, UserId(2), true, &rules, "owner")?, Pinned::Unchanged(_)));
+            for id in 2..=50 {
+                assert!(matches!(set_pin(c, id, UserId(2), true, &rules, "owner")?, Pinned::Changed(_)), "pin {id}");
+            }
+            assert_eq!(db::pinned_messages(c, 1, "owner")?.len(), PINS_MAX);
+            assert!(matches!(set_pin(c, 51, UserId(2), true, &rules, "owner")?, Pinned::TooMany));
+            // Unpinning frees a slot.
+            assert!(matches!(set_pin(c, first, UserId(2), false, &rules, "owner")?, Pinned::Changed(m) if !m.pinned));
+            assert_eq!(db::pinned_messages(c, 1, "owner")?.len(), PINS_MAX - 1);
+            assert!(matches!(set_pin(c, 51, UserId(2), true, &rules, "owner")?, Pinned::Changed(_)));
+            // Deleting a pinned message takes it off the list.
+            assert!(db::delete_message(c, 51)?);
+            let pins = db::pinned_messages(c, 1, "owner")?;
+            assert_eq!(pins.len(), PINS_MAX - 1);
+            assert!(pins.iter().all(|p| p.id != MessageId(51) && p.pinned));
+            Ok(())
+        })
+        .unwrap();
     }
 }

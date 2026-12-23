@@ -480,3 +480,75 @@ async fn a_v070_app_keeps_working() {
     let parsed: Vec<V070Message> = serde_json::from_value(Value::Array(raw)).unwrap();
     assert!(parsed.iter().any(|m| m.content == "resposta"));
 }
+
+// ---------------------------------------------------------------- edits and pins (v2.1)
+
+#[tokio::test]
+async fn edits_and_pins_follow_the_author_the_permission_and_the_list() {
+    let env = setup().await;
+    let (ana, bia) = (env.who("Ana").await, env.who("Bia").await);
+    let modo = env.moderator("Mod").await;
+    let ch = env.geral(&ana).await;
+    let voice: ChannelId = {
+        let chs: Vec<Channel> = env.get(&ana, "/api/channels").await;
+        chs.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id
+    };
+    let mut ws_ana = env.ws(&ana).await;
+    let mut ws_mod = env.ws(&modo).await;
+    let m = env.say(&ana, ch, json!({"content": "primeiro"})).await;
+    assert!(m.edited_at_ms.is_none() && !m.pinned);
+    let edit = format!("/api/messages/{}/edit", m.id);
+
+    // Only the author edits; the text is trimmed and the edit time stamped.
+    assert_eq!(env.post(&bia, &edit, json!({"content": "nao e minha"})).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(env.post(&ana, &edit, json!({"content": "   "})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.post(&ana, &edit, json!({"content": "x".repeat(4001)})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.post(&ana, "/api/messages/987654/edit", json!({"content": "e"})).await.status(), StatusCode::NOT_FOUND);
+    let r = env.post(&ana, &edit, json!({"content": "  primeiro editado  "})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let edited: Message = r.json().await.unwrap();
+    assert_eq!(edited.content, "primeiro editado");
+    assert!(edited.edited_at_ms.is_some(), "{edited:?}");
+    let ev = ws_ana.wait_for("edited", |e| matches!(e, ServerEvent::MessageEdited { message } if message.id == m.id)).await;
+    assert!(matches!(ev, ServerEvent::MessageEdited { message } if message.content == "primeiro editado" && message.edited_at_ms.is_some()));
+    let hist = env.history(&bia, ch).await;
+    assert_eq!(hist[0].content, "primeiro editado");
+    assert_eq!(hist[0].edited_at_ms, edited.edited_at_ms);
+
+    // Pinning needs DELETE_MESSAGES (Moderador has it, a member does not).
+    let pin = format!("/api/messages/{}/pin", m.id);
+    assert_eq!(env.post(&ana, &pin, json!({"pinned": true})).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(env.post(&modo, "/api/messages/987654/pin", json!({"pinned": true})).await.status(), StatusCode::NOT_FOUND);
+    let r = env.post(&modo, &pin, json!({"pinned": true})).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let pinned: Message = r.json().await.unwrap();
+    assert!(pinned.pinned);
+    ws_mod.wait_for("pin", |e| matches!(e, ServerEvent::MessagePinned { channel_id, message_id, pinned: true } if *channel_id == ch && *message_id == m.id)).await;
+    // Idempotent: pinning again answers the same and fires no new event.
+    let again: Message = env.post(&modo, &pin, json!({"pinned": true})).await.json().await.unwrap();
+    assert!(again.pinned);
+    // Newer pins come first.
+    let second = env.say(&bia, ch, json!({"content": "segundo"})).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(env.post(&modo, &format!("/api/messages/{}/pin", second.id), json!({"pinned": true})).await.status(), StatusCode::OK);
+    let pins: Vec<Message> = env.get(&bia, &format!("/api/channels/{ch}/pins")).await;
+    assert_eq!(pins.iter().map(|p| p.id).collect::<Vec<_>>(), vec![second.id, m.id]);
+    assert!(pins.iter().all(|p| p.pinned));
+    // Unknown or non-text channels: 404, the same as a channel I cannot see.
+    for bad in [987654, voice.into_inner()] {
+        let r = env.http.get(env.url(&format!("/api/channels/{bad}/pins"))).bearer_auth(&ana.token).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "pins of channel {bad}");
+    }
+    // Unpin: event, list and history updated.
+    let r = env.post(&modo, &pin, json!({"pinned": false})).await;
+    let unpinned: Message = r.json().await.unwrap();
+    assert!(!unpinned.pinned);
+    ws_mod.wait_for("unpin", |e| matches!(e, ServerEvent::MessagePinned { message_id, pinned: false, .. } if *message_id == m.id)).await;
+    let pins: Vec<Message> = env.get(&bia, &format!("/api/channels/{ch}/pins")).await;
+    assert_eq!(pins.iter().map(|p| p.id).collect::<Vec<_>>(), vec![second.id]);
+    // Deleting a pinned message takes it off the list.
+    let _ = env.post(&modo, &format!("/api/messages/{}/delete", second.id), json!({})).await;
+    assert!(env.get::<Vec<Message>>(&bia, &format!("/api/channels/{ch}/pins")).await.is_empty());
+    // The edit survives a later delete-and-repost cycle intact in history; the edited flag is per message.
+    assert_eq!(env.history(&bia, ch).await[0].content, "primeiro editado");
+}

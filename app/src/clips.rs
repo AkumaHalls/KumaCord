@@ -506,11 +506,15 @@ impl ClipsUi {
                                 );
                             }
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{} Clipe salvo", ph::RECORD))
-                                        .font(theme::semibold(15.0))
-                                        .color(theme::GIZ()),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui_kit::beta_tag(ui);
+                                    ui.label(
+                                        RichText::new(format!("{} Clipe salvo", ph::RECORD))
+                                            .font(theme::semibold(15.0))
+                                            .color(theme::GIZ()),
+                                    );
+                                });
                                 ui.label(
                                     RichText::new(clip_title(&t.clip))
                                         .size(13.0)

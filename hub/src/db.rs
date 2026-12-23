@@ -766,6 +766,41 @@ pub fn reorder_channels(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<
 
 // ---------------------------------------------------------------- messages
 
+/// The columns [`message_from_row`] reads, in order (`m` = `messages`, `u` = `users`).
+const MSG_SELECT: &str = "m.id, m.channel_id, m.content, m.created_at_ms, u.id, u.username, u.role, u.avatar_version, u.banner_version, u.display_name, u.badges,
+     m.mentions, m.mention_everyone, m.reply_to, u.avatar_animated, u.banner_animated, u.deleted, m.edited_at_ms, m.pinned";
+
+fn message_from_row(r: &rusqlite::Row, owner: &str) -> rusqlite::Result<Message> {
+    let mut m = Message {
+        id: r.get(0)?,
+        channel_id: r.get(1)?,
+        content: r.get(2)?,
+        created_at_ms: r.get(3)?,
+        author: display_user(
+            r.get(4)?,
+            r.get(5)?,
+            &r.get::<_, String>(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get::<_, i64>(10)?.max(0) as u64,
+            r.get::<_, i64>(14)? != 0,
+            r.get::<_, i64>(15)? != 0,
+            r.get::<_, i64>(16)? != 0,
+            owner,
+        ),
+        attachments: Vec::new(),
+        mentions: Vec::new(),
+        mention_everyone: false,
+        reply: None,
+        reactions: Vec::new(),
+        edited_at_ms: r.get(17)?,
+        pinned: r.get::<_, i64>(18)? != 0,
+    };
+    crate::chat::raw_fields(&mut m, &r.get::<_, String>(11)?, r.get::<_, i64>(12)? != 0, r.get(13)?);
+    Ok(m)
+}
+
 /// Store a channel message whose extras were already checked ([`crate::chat::resolve_channel`]).
 fn insert_message(conn: &Connection, channel_id: i64, user: &User, content: &str, extras: crate::chat::Resolved) -> rusqlite::Result<Message> {
     let now = now_ms();
@@ -788,6 +823,8 @@ fn insert_message(conn: &Connection, channel_id: i64, user: &User, content: &str
         mention_everyone: extras.everyone,
         reply: extras.reply,
         reactions: Vec::new(),
+        edited_at_ms: None,
+        pinned: false,
     })
 }
 
@@ -820,28 +857,44 @@ pub fn insert_message_with(
 
 /// Newest first; `before` is an exclusive message-id cursor. Authors carry their current role.
 pub fn list_messages(conn: &Connection, channel_id: i64, before: Option<i64>, limit: i64, owner: &str) -> rusqlite::Result<Vec<Message>> {
-    let mut st = conn.prepare(
-        "SELECT m.id, m.content, m.created_at_ms, u.id, u.username, u.role, u.avatar_version, u.banner_version, u.display_name, u.badges,
-                m.mentions, m.mention_everyone, m.reply_to, u.avatar_animated, u.banner_animated, u.deleted FROM messages m
+    let mut st = conn.prepare(&format!(
+        "SELECT {MSG_SELECT} FROM messages m
          JOIN users u ON u.id = m.user_id
          WHERE m.channel_id = ?1 AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3",
-    )?;
-    let rows = st.query_map(params![channel_id, before.unwrap_or(i64::MAX), limit], |r| {
-        let mut m = Message {
-            id: r.get(0)?,
-            channel_id: ChannelId(channel_id),
-            content: r.get(1)?,
-            created_at_ms: r.get(2)?,
-            author: display_user(r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, i64>(9)?.max(0) as u64, r.get::<_, i64>(13)? != 0, r.get::<_, i64>(14)? != 0, r.get::<_, i64>(15)? != 0, owner),
-            attachments: Vec::new(),
-            mentions: Vec::new(),
-            mention_everyone: false,
-            reply: None,
-            reactions: Vec::new(),
-        };
-        crate::chat::raw_fields(&mut m, &r.get::<_, String>(10)?, r.get::<_, i64>(11)? != 0, r.get(12)?);
-        Ok(m)
-    })?;
+    ))?;
+    let rows = st.query_map(params![channel_id, before.unwrap_or(i64::MAX), limit], |r| message_from_row(r, owner))?;
+    let mut msgs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::attachments::fill_messages(conn, &mut msgs)?;
+    crate::chat::fill_messages(conn, &mut msgs, owner)?;
+    Ok(msgs)
+}
+
+/// One channel message as history shows it (author with current role, attachments, quote and
+/// reactions), or `None` when it does not exist.
+pub fn get_full_message(conn: &Connection, id: i64, owner: &str) -> rusqlite::Result<Option<Message>> {
+    let Some(mut m) = conn
+        .query_row(
+            &format!("SELECT {MSG_SELECT} FROM messages m JOIN users u ON u.id = m.user_id WHERE m.id = ?"),
+            [id],
+            |r| message_from_row(r, owner),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    crate::attachments::fill_messages(conn, std::slice::from_mut(&mut m))?;
+    crate::chat::fill_messages(conn, std::slice::from_mut(&mut m), owner)?;
+    Ok(Some(m))
+}
+
+/// The pinned messages of a channel, newest pin first.
+pub fn pinned_messages(conn: &Connection, channel_id: i64, owner: &str) -> rusqlite::Result<Vec<Message>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {MSG_SELECT} FROM messages m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.channel_id = ?1 AND m.pinned = 1 ORDER BY m.pinned_at_ms DESC, m.id DESC",
+    ))?;
+    let rows = st.query_map([channel_id], |r| message_from_row(r, owner))?;
     let mut msgs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     crate::attachments::fill_messages(conn, &mut msgs)?;
     crate::chat::fill_messages(conn, &mut msgs, owner)?;

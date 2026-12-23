@@ -359,7 +359,9 @@ impl App {
         n.add_space(8.0);
         for p in group.pages() {
             let selected = self.settings_ui.page == *p;
-            let (rect, resp) = n.allocate_exact_size(Vec2::new(n.available_width(), 34.0), Sense::click());
+            let clips = *p == SettingsPage::Clips;
+            let row_h = if clips { 48.0 } else { 34.0 };
+            let (rect, resp) = n.allocate_exact_size(Vec2::new(n.available_width(), row_h), Sense::click());
             let fill = if selected {
                 theme::NAV_SELECIONADO()
             } else if resp.hovered() {
@@ -369,7 +371,24 @@ impl App {
             };
             n.painter().rect_filled(rect, CornerRadius::same(4), fill);
             let color = if selected { theme::GIZ() } else { theme::NEVOA_CLARA() };
-            n.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, p.title(), theme::body(16.0), color);
+            if clips {
+                // The clips page is in testing: the glowing "Beta" tag sits above its label.
+                let tag = Rect::from_min_size(
+                    Pos2::new(rect.left() + 10.0, rect.top() + 6.0),
+                    ui_kit::beta_tag_size(n.painter()),
+                );
+                let wave = ui_kit::beta_wave(&n);
+                ui_kit::paint_beta_tag(n.painter(), tag, wave);
+                n.painter().text(
+                    Pos2::new(rect.left() + 10.0, rect.bottom() - 12.0),
+                    Align2::LEFT_CENTER,
+                    p.title(),
+                    theme::body(16.0),
+                    color,
+                );
+            } else {
+                n.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, p.title(), theme::body(16.0), color);
+            }
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 self.settings_ui.page = *p;
@@ -382,7 +401,24 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui, content: Rect, ch: &mut Changes) -> bool {
         let page = self.settings_ui.page;
         let head = Rect::from_min_size(content.min, Vec2::new(content.width(), HEAD_H));
-        ui.painter().text(Pos2::new(head.left() + PAGE_PAD, head.center().y), Align2::LEFT_CENTER, page.title(), theme::semibold(20.0), theme::GIZ());
+        if page == SettingsPage::Clips {
+            // The clips page carries the glowing "Beta" tag above its title.
+            let tag = Rect::from_min_size(
+                Pos2::new(head.left() + PAGE_PAD, head.top() + 10.0),
+                ui_kit::beta_tag_size(ui.painter()),
+            );
+            let wave = ui_kit::beta_wave(ui);
+            ui_kit::paint_beta_tag(ui.painter(), tag, wave);
+            ui.painter().text(
+                Pos2::new(head.left() + PAGE_PAD, head.top() + 42.0),
+                Align2::LEFT_CENTER,
+                page.title(),
+                theme::semibold(20.0),
+                theme::GIZ(),
+            );
+        } else {
+            ui.painter().text(Pos2::new(head.left() + PAGE_PAD, head.center().y), Align2::LEFT_CENTER, page.title(), theme::semibold(20.0), theme::GIZ());
+        }
         let mut close = false;
         // The client's ESC hint and the round ✕, in the header's right corner.
         let x_rect = Rect::from_center_size(Pos2::new(head.right() - 36.0, head.center().y), Vec2::splat(36.0));

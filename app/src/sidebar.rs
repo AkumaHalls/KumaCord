@@ -428,18 +428,129 @@ fn sidebar_scroll(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -
 
 impl App {
     pub(super) fn left_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("server_head").resizable(false)
-            .frame(egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }))
-            .show(ui, |ui| self.server_header(ui));
+        // v2.2: the rail's DM view swaps the server header and room list for "Mensagens diretas"
+        // and its conversations — private chats never sit under the server's rooms.
+        let dm_view = self.dms.supported && self.dms.dm_home;
+        if dm_view {
+            egui::Panel::top("dm_head")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 }))
+                .show(ui, |ui| self.dm_header(ui));
+        } else {
+            egui::Panel::top("server_head")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }))
+                .show(ui, |ui| self.server_header(ui));
+        }
         egui::Panel::bottom("me_panel").resizable(false).frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin::symmetric(8, 8))).show(ui, |ui| self.me_panel(ui));
         if self.voice.channel.is_some() || self.voice.joining.is_some() || self.voice.error.is_some() {
             egui::Panel::bottom("voice_panel").resizable(false)
                 .frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin { left: 12, right: 8, top: 10, bottom: 8 }))
                 .show(ui, |ui| self.voice_panel(ui));
         }
+        // The local clips entry lives above the "você" panel and outside the room list, so it
+        // never reads as a channel or DM; the Beta tag sits above its film-strip icon.
+        egui::Panel::bottom("clips_entry").resizable(false)
+            .frame(egui::Frame::new().fill(theme::PAINEL()).inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 6 }))
+            .show(ui, |ui| self.clips_entry(ui));
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            sidebar_scroll(ui, |ui| self.channel_lists(ui));
+            sidebar_scroll(ui, |ui| {
+                if dm_view {
+                    self.sidebar_rows.clear();
+                    self.dm_sidebar(ui);
+                } else {
+                    self.channel_lists(ui);
+                }
+            });
         });
+    }
+
+    /// The server rail on the far left (v2.2, Discord's own): the "Mensagens diretas" button on
+    /// top (opens the DM view, with the unread badge) and, below a divider, this server's icon.
+    /// Only drawn when the hub has DMs (`dms.supported`): older hubs keep the plain sidebar.
+    pub(super) fn rail_panel(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        ui.add_space(10.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::click());
+        let selected = self.dms.dm_home;
+        let unread = self.dms.total_unread();
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let btn = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
+            if selected {
+                p.rect_filled(btn, theme::radius::ROW, theme::ABAJUR);
+            } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                p.rect_filled(btn, theme::radius::ROW, theme::NAV_HOVER());
+            }
+            if selected || resp.hovered() {
+                let h = if selected { 36.0 } else { 20.0 };
+                let mark = Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.center().y - h / 2.0), Vec2::new(4.0, h));
+                p.rect_filled(mark, egui::CornerRadius::same(2), theme::GIZ());
+            }
+            let icon_color = if selected {
+                Color32::WHITE
+            } else if resp.hovered() {
+                theme::GIZ()
+            } else {
+                theme::NEVOA()
+            };
+            p.text(rect.center(), Align2::CENTER_CENTER, ph::CHAT_CENTERED_TEXT, theme::body(22.0), icon_color);
+            if unread > 0 {
+                let g = p.layout_no_wrap(super::notify::count_text(unread), theme::semibold(10.0), Color32::WHITE);
+                let size = Vec2::new((g.size().x + 8.0).max(16.0), 16.0);
+                let badge = Rect::from_min_size(Pos2::new(btn.right() - size.x + 2.0, btn.bottom() - size.y + 2.0), size);
+                p.rect_filled(badge, theme::radius::PILL, theme::DANGER_IDLE);
+                p.galley(Pos2::new(badge.center().x - g.size().x / 2.0, badge.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            }
+        }
+        let hover = if unread > 0 { format!("Mensagens diretas — {unread} não lidas") } else { "Mensagens diretas".to_string() };
+        let resp = resp.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.open_dm_home();
+        }
+        ui.add_space(6.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(w, 2.0), Sense::hover());
+        if ui.is_rect_visible(sep) {
+            let line = Rect::from_min_max(Pos2::new(sep.left() + 16.0, sep.top()), Pos2::new(sep.right() - 16.0, sep.top() + 2.0));
+            ui.painter().rect_filled(line, egui::CornerRadius::same(1), theme::RISCO());
+        }
+        ui.add_space(6.0);
+        let (srect, sresp) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::click());
+        let server_selected = !self.dms.dm_home;
+        if ui.is_rect_visible(srect) {
+            let p = ui.painter();
+            let btn = Rect::from_center_size(srect.center(), Vec2::splat(44.0));
+            let fill = if server_selected {
+                theme::ABAJUR
+            } else if sresp.hovered() || sresp.is_pointer_button_down_on() {
+                theme::NAV_HOVER()
+            } else {
+                theme::NAV_SELECIONADO()
+            };
+            p.rect_filled(btn, theme::radius::ROW, fill);
+            if server_selected || sresp.hovered() {
+                let h = if server_selected { 36.0 } else { 20.0 };
+                let mark = Rect::from_min_size(Pos2::new(srect.left() + 2.0, srect.center().y - h / 2.0), Vec2::new(4.0, h));
+                p.rect_filled(mark, egui::CornerRadius::same(2), theme::GIZ());
+            }
+            let initial = self
+                .server_name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_else(|| ph::HASH.to_string());
+            let ink = if server_selected { Color32::WHITE } else { theme::GIZ() };
+            p.text(srect.center(), Align2::CENTER_CENTER, initial, theme::semibold(18.0), ink);
+        }
+        let sresp = sresp
+            .on_hover_text(format!("{} — canais do servidor", self.server_name))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if sresp.clicked() {
+            self.dms.dm_home = false;
+            self.dms.selected = None;
+            self.center = super::Center::Chat;
+        }
     }
 
     /// A section header of the list, in sentence case.
@@ -455,8 +566,6 @@ impl App {
     fn channel_lists(&mut self, ui: &mut egui::Ui) {
         self.sidebar_rows.clear();
         let open = self.open_in_center();
-        self.dm_sidebar(ui);
-        self.clips_sidebar_row(ui);
         // v1.2: only those who may reorder get a grabbable row; a member cannot reorder anyway.
         // An older hub has no structure endpoint, so its rows are not grabbable either — dragging
         // one would be refused with a 404 nobody can act on (the flag gates the whole feature, the

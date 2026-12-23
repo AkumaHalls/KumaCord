@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_clip_is_told_apart_from_an_image_and_an_old_app_sees_its_marker() {
-        let mut m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: with_markers("boa", 1, 1), created_at_ms: 4, attachments: vec![att(7), clip(8, 30_000)], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        let mut m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: with_markers("boa", 1, 1), created_at_ms: 4, attachments: vec![att(7), clip(8, 30_000)], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         assert_eq!(m.attachment_counts(), (1, 1));
         assert_eq!(m.caption(), "boa");
         assert_eq!(m.content, "boa\n[imagem]\n[clipe]");
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_message_without_images_is_byte_identical_to_before() {
-        let m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        let m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"id":1,"channel_id":2,"author":{"id":3,"username":"a"},"content":"oi","created_at_ms":4}"#);
     }
 
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn an_old_app_reads_the_caption_and_the_marker() {
-        let m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: with_attachment_marker("olha isso", 2), created_at_ms: 4, attachments: vec![att(7), att(8)], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        let m = Message { id: MessageId(1), channel_id: ChannelId(2), author: User::new(UserId(3), "a"), content: with_attachment_marker("olha isso", 2), created_at_ms: 4, attachments: vec![att(7), att(8)], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         let json = serde_json::to_string(&ServerEvent::MessageCreated { message: m.clone() }).unwrap();
         assert!(json.contains("\"attachments\":["));
         let V060ServerEvent::MessageCreated { message } = serde_json::from_str::<V060ServerEvent>(&json).unwrap();

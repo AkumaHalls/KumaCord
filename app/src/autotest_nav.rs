@@ -401,10 +401,16 @@ impl Auto {
                 self.nav_next(20, "the stage over the DM");
             }
             20 if self.nav_lingered(1.0) => {
-                if let Err(e) = Self::nav_only_highlighted(app, &Self::nav_label(app, self.nav.voice)) {
-                    return self.fail(&format!("stage after a DM: {e}"));
+                if app.open_in_center() != Open::Stage(self.nav.voice) {
+                    return self.fail(&format!("stage after a DM: {:?}", app.open_in_center()));
                 }
-                log("DMs follow the same rule");
+                // v2.2: the DM view is its own sidebar (rail button); the stage takes no highlight
+                // from it and the server's rooms stay off screen until the server icon is clicked.
+                let on: Vec<&str> = app.sidebar_rows.iter().filter(|d| d.selected).map(|d| d.label.as_str()).collect();
+                if !on.is_empty() {
+                    return self.fail(&format!("stage after a DM: highlighted rows {on:?}, expected none"));
+                }
+                log("DMs follow the same rule; the DM view keeps its list over the stage");
                 self.nav_cue(app, "navdone");
                 self.nav_next(21, "done");
             }

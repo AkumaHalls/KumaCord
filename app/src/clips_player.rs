@@ -285,6 +285,8 @@ impl ClipsPlayerUi {
                     ui.set_width(320.0);
                     ui.vertical_centered(|ui| {
                         ui.add_space(space::M);
+                        ui_kit::beta_tag(ui);
+                        ui.add_space(space::XS);
                         ui.spinner();
                         ui.add_space(space::S);
                         ui_kit::hint(ui, "Abrindo o clipe...");
@@ -617,17 +619,7 @@ impl Player {
 
     fn header(&mut self, ui: &mut egui::Ui, close: &mut bool) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(ph::FILM_STRIP)
-                    .font(theme::body(18.0))
-                    .color(theme::GIZ()),
-            );
-            ui.add_space(space::XS);
-            ui.label(
-                RichText::new("Clipes")
-                    .font(theme::semibold(16.0))
-                    .color(theme::GIZ()),
-            );
+            ui_kit::clips_lockup(ui, 18.0, 16.0);
             ui.add_space(space::M);
             let hint = self.meta.display_name();
             ui.add_sized(

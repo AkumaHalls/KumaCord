@@ -23,9 +23,9 @@
 
 | Feature | Status | Esforço | Nota |
 |---|---|---|---|
-| Markdown (negrito/itálico/spoiler/citação/`code`) | parcial | P | Tem o básico; spoiler e bloco de citação faltam |
-| **Editar mensagem** (com a tag "(editada)") | ❌ | P | PATCH da mensagem + evento + UI (um dos mais sentidos) |
-| **Fixar mensagem** (pin) | ❌ | P | endpoint + painel "Fixadas" + 📌 no menu |
+| Markdown (negrito/itálico/spoiler/citação/`code`) | ✅ | — | v2.1: spoiler `\|\|...\|\|` (placa escondida até o clique, estado no egui temp) e citação `> ` (linhas `> ` com barra contínua, recuo e tinta de citação; spans no `Palette`); parser puro em `app/src/markdown.rs`, pintura em `chat_extras.rs::message_text` — o básico (emoji colorido, links, menções) veio junto |
+| **Editar mensagem** (com a tag "(editada)") | ✅ | — | v2.1: `ServerFeatures::edit`/`ChatFeatures::edit`; hub com `POST /api/messages/{id}/edit` e `POST /api/dms/{id}/messages/{id}/edit` (só o autor, 1–4000 caracteres no DM, recriptografa se selado), evento `MessageEdited`/`DmMessageEdited`; UI com "Editar mensagem" no menu/hover, barra "Editando mensagem" com ✖, Enter salva (sem `/calladex`), Esc cancela, tag "(editada)" no header |
+| **Fixar mensagem** (pin) | ✅ | — | v2.1: `ServerFeatures::pin`/`ChatFeatures::pin`; `POST /api/messages/{id}/pin` (exige `DELETE_MESSAGES`) e `POST /api/dms/{id}/messages/{id}/pin`, `GET .../pins`, máximo 50 (`PINS_MAX`, 409), eventos `MessagePinned`/`DmMessagePinned`; botão 📌 no header abre o painel "Mensagens fixadas" (clique salta para a mensagem), "Fixar/Desafixar mensagem" no menu e no hover, 📌 nas fixadas |
 | Apagar a própria mensagem | ✅ | — | Canais e DMs |
 | Apagar mensagem de outro (moderação) | ✅ | — | Moderador+ |
 | Responder (quote) | ✅ | — | v0.8 |
@@ -43,7 +43,8 @@
 | Feature | Status | Esforço | Nota |
 |---|---|---|---|
 | DM 1:1 + chamada de voz/vídeo | ✅ | — | Completo |
-| **Remover conversa da lista** ("Fechar conversa") | ❌ | P | Flag `hidden` no hub, volta ao receber mensagem |
+| **Remover conversa da lista** ("Fechar conversa") | ✅ | — | v2.1: `ServerFeatures::dm_close`; `POST /api/dms/{id}/close` grava `lo_closed`/`hi_closed` (a lista do hub omite o lado fechado; nova mensagem ou abrir de novo zera); "Fechar conversa" no menu do header da DM (`context_menu.rs::Id::CloseDm`) |
+| **Excluir conversa (só a minha cópia)** | ✅ | — | v2.2: `ServerFeatures::dm_delete`; `POST /api/dms/{id}/delete` sobe `lo_cleared_id`/`hi_cleared_id` até o último id, zera a lista do meu lado e filtra histórico, fixadas, prévia e não lidas; a outra pessoa mantém tudo; "Excluir conversa..." no mesmo menu com confirmação (`context_menu.rs::Id::DeleteDm`) |
 | Bloquear pessoa | ✅ | — | v0.8 |
 | DM em grupo (3+) | ❌ | G | Protocolo novo (multi-participante) |
 
@@ -121,8 +122,8 @@
 ## Ordem proposta (pelos seus pedidos + impacto)
 
 1. ✅ **S4 cargos com permissões** (fechado na v1.8; falta só overwrite por canal)
-2. ❌ **Editar mensagem** + **fixar** (P, dos mais sentidos no dia a dia)
-3. ❌ **Remover conversa DM** (P — o gap que você sentiu hoje)
+2. ✅ **Editar mensagem** + **fixar** (v2.1)
+3. ✅ **Apagar conversa DM** ("Fechar conversa" v2.1; "Excluir conversa" v2.2)
 4. ❌ **Kick** + **timeout** (P, completam a moderação)
 5. ❌ **Tema Discord** (P visual)
 6. ❌ **Categorias de canais** (M, pedido explícito)

@@ -113,6 +113,54 @@ impl HubClient {
         self.dm_post::<_, OkResponse>("delete dm message", &format!("api/dms/{dm}/messages/{message}/delete"), &serde_json::json!({})).await.map(|_| ())
     }
 
+    /// `POST /api/dms/{id}/messages/{message_id}/edit` (v2.1): replace the text of my own line.
+    pub async fn dm_edit(&self, dm: DmId, message: DmMessageId, content: &str) -> Result<DmMessage> {
+        let body = vox_proto::DmEditRequest { content: content.to_string() };
+        self.dm_post("edit dm message", &format!("api/dms/{dm}/messages/{message}/edit"), &body).await
+    }
+
+    /// `POST /api/dms/{id}/messages/{message_id}/pin` (v2.1): pin or unpin a text line.
+    pub async fn dm_pin(&self, dm: DmId, message: DmMessageId, pinned: bool) -> Result<DmMessage> {
+        let body = vox_proto::DmPinRequest { pinned };
+        self.dm_post("pin dm message", &format!("api/dms/{dm}/messages/{message}/pin"), &body).await
+    }
+
+    /// `GET /api/dms/{id}/pins` (v2.1): the pinned text lines, newest pin first.
+    pub async fn dm_pins(&self, dm: DmId) -> Result<Vec<DmMessage>> {
+        let resp = self.auth(self.http.get(self.url(&format!("api/dms/{dm}/pins"))?))?.send().await.context("dm pins request")?;
+        checked("dm pins", resp).await
+    }
+
+    /// `POST /api/dms/{id}/close` (v2.1): hide the conversation from my list until a new line
+    /// arrives or I open it again.
+    pub async fn dm_close(&self, dm: DmId) -> Result<()> {
+        self.dm_post::<_, OkResponse>("close dm", &format!("api/dms/{dm}/close"), &serde_json::json!({})).await.map(|_| ())
+    }
+
+    /// `POST /api/dms/{id}/delete` (v2.2): erase the conversation on my side only (history, pins,
+    /// preview) and take it off my list until a new line arrives or I open it again.
+    pub async fn dm_delete(&self, dm: DmId) -> Result<()> {
+        self.dm_post::<_, OkResponse>("delete dm", &format!("api/dms/{dm}/delete"), &serde_json::json!({})).await.map(|_| ())
+    }
+
+    /// `POST /api/messages/{id}/edit` (v2.1): replace the text of my own channel message.
+    pub async fn edit_message(&self, message: vox_proto::MessageId, content: &str) -> Result<ChatMessage> {
+        let body = vox_proto::EditMessageRequest { content: content.to_string() };
+        self.dm_post("edit message", &format!("api/messages/{message}/edit"), &body).await
+    }
+
+    /// `POST /api/messages/{id}/pin` (v2.1): pin or unpin a channel message.
+    pub async fn pin_message(&self, message: vox_proto::MessageId, pinned: bool) -> Result<ChatMessage> {
+        let body = vox_proto::PinMessageRequest { pinned };
+        self.dm_post("pin message", &format!("api/messages/{message}/pin"), &body).await
+    }
+
+    /// `GET /api/channels/{id}/pins` (v2.1): the pinned messages of a text channel, newest pin first.
+    pub async fn channel_pins(&self, channel: ChannelId) -> Result<Vec<ChatMessage>> {
+        let resp = self.auth(self.http.get(self.url(&format!("api/channels/{channel}/pins"))?))?.send().await.context("channel pins request")?;
+        checked("channel pins", resp).await
+    }
+
     /// `POST /api/dms/{id}/read`
     pub async fn dm_read(&self, dm: DmId, up_to: DmMessageId) -> Result<()> {
         self.dm_post::<_, OkResponse>("dm read", &format!("api/dms/{dm}/read"), &DmReadRequest { up_to }).await.map(|_| ())

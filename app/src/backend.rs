@@ -2030,9 +2030,40 @@ impl Controller {
             self.out.send(Ev::Admin { cmd, result });
             return;
         }
+        // v2.1: an edited message travels sealed like any other channel text; without the key the
+        // hub must refuse it instead of storing clear text (no silent downgrade).
+        let cmd = match cmd {
+            crate::roles::AdminCmd::EditMessage { channel, id, content } => match self.e2ee.seal_channel(channel, &content) {
+                Ok(sealed) => crate::roles::AdminCmd::EditMessage { channel, id, content: sealed },
+                Err(msg) => {
+                    self.out.send(Ev::Admin { cmd: crate::roles::AdminCmd::EditMessage { channel, id, content }, result: Err(msg) });
+                    return;
+                }
+            },
+            other => other,
+        };
         let out = self.out.clone();
+        let e2ee = self.e2ee.clone();
         tokio::spawn(async move {
-            let result = crate::roles::run_admin(&hub, &cmd).await;
+            // v2.1: an edit's answer and the pinned list come back with the stored text sealed
+            // like any send; open them here, where the hub key lives, before the UI sees them.
+            let result = crate::roles::run_admin(&hub, &cmd)
+                .await
+                .map(|reply| match reply {
+                    crate::roles::AdminReply::Message(mut m) => {
+                        let (images, clips) = vox_proto::attachment_counts(&m.attachments);
+                        m.content = e2ee.open_channel(m.channel_id, m.author.id, &m.content, images, clips);
+                        crate::roles::AdminReply::Message(m)
+                    }
+                    crate::roles::AdminReply::Pins(mut list) => {
+                        for m in &mut list {
+                            let (images, clips) = vox_proto::attachment_counts(&m.attachments);
+                            m.content = e2ee.open_channel(m.channel_id, m.author.id, &m.content, images, clips);
+                        }
+                        crate::roles::AdminReply::Pins(list)
+                    }
+                    other => other,
+                });
             out.send(Ev::Admin { cmd, result });
         });
     }
@@ -2226,6 +2257,20 @@ impl Controller {
                         }
                         message.content = self.e2ee.open_dm(message.dm_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
                         self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::DmMessageCreated { message })));
+                    }
+                    HubEvent::Server(ServerEvent::MessageEdited { mut message }) => {
+                        message.content = self.e2ee.open_channel(message.channel_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
+                        self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::MessageEdited { message })));
+                    }
+                    HubEvent::Server(ServerEvent::DmMessageEdited { mut message }) => {
+                        if vox_proto::is_announcement(&message.content) {
+                            return;
+                        }
+                        if Some(message.author.id) != self.e2ee.me() {
+                            self.e2ee.set_dm_peer(message.dm_id, message.author.id);
+                        }
+                        message.content = self.e2ee.open_dm(message.dm_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
+                        self.out.send(Ev::Hub(HubEvent::Server(ServerEvent::DmMessageEdited { message })));
                     }
                     HubEvent::Server(ServerEvent::CallInvite { ref call }) | HubEvent::Server(ServerEvent::CallAccepted { ref call }) => {
                         // A call can reach an app whose DM list was never loaded (a first contact,

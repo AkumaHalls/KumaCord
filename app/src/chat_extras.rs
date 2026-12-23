@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use vox_proto::{find_mention, Attachment, ChannelId, ChatFeatures, Reaction, ReplyRef, User, UserId, MENTIONS_MAX, MENTION_EVERYONE};
+use vox_proto::{find_mention, Attachment, ChannelId, ChatFeatures, DmMessage, Reaction, ReplyRef, User, UserId, MENTIONS_MAX, MENTION_EVERYONE};
 
 use super::App;
 use crate::backend::Cmd;
@@ -375,6 +375,10 @@ pub struct ChatUi {
     pub unread_ids: HashMap<ChannelId, Vec<(i64, bool)>>,
     /// "Apagar esta mensagem?" (v0.8.2).
     pub confirm_delete: Option<ConfirmDelete>,
+    /// v2.1: the message being edited in the composer (channels or DMs, one at a time).
+    pub editing: Option<EditDraft>,
+    /// v2.1: the "Fixadas" panel, while open (one chat at a time).
+    pub pins: Option<PinsPanel>,
     /// For the autotest: deletions asked of the hub, and the messages (target, id) whose menu and
     /// hover bar offered "Apagar mensagem" in the last frame drawn.
     pub deletes_sent: u32,
@@ -455,11 +459,14 @@ impl ChatUi {
         spans
     }
 
-    /// Drop what is kept about message `id` of `target` (deleted): its chips, a reply being
-    /// written to it, a jump / search for it, and the confirmation to delete it.
-    fn forget_message(&mut self, target: Target, id: i64) {
+    /// Drop what is kept about message `id` of `target` (deleted): its chips, a reply or edit
+    /// being written to it, a jump / search for it, and the confirmation to delete it.
+    pub(crate) fn forget_message(&mut self, target: Target, id: i64) {
         self.spans.remove(&(target, id));
         self.replying.retain(|t, r| !(*t == target && r.id == id));
+        if self.editing.as_ref().is_some_and(|e| e.target == target && e.id == id) {
+            self.editing = None;
+        }
         if self.jump.is_some_and(|j| j.target == target && j.id == id) {
             self.jump = None;
         }
@@ -475,10 +482,16 @@ impl ChatUi {
     }
 
     /// Drop everything kept about a conversation that no longer exists (a deleted channel).
-    fn forget_target(&mut self, target: Target) {
+    pub(crate) fn forget_target(&mut self, target: Target) {
         self.spans.retain(|(t, _), _| *t != target);
         self.replying.remove(&target);
         self.picks.remove(&target);
+        if self.editing.as_ref().is_some_and(|e| e.target == target) {
+            self.editing = None;
+        }
+        if self.pins.as_ref().is_some_and(|p| p.target == target) {
+            self.pins = None;
+        }
         if self.jump.is_some_and(|j| j.target == target) {
             self.jump = None;
         }
@@ -496,6 +509,28 @@ impl ChatUi {
         }
         if let Target::Channel(ch) = target {
             self.mention_unread.remove(&ch);
+        }
+    }
+
+    /// The "Fixadas" request for `target` failed: when its panel is still open it shows the
+    /// error (true); otherwise the caller shows a notice (false).
+    pub fn pins_failed(&mut self, target: Target, error: String) -> bool {
+        match self.pins.as_mut().filter(|p| p.target == target) {
+            Some(p) => {
+                p.loading = false;
+                p.error = Some(error);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The "Fixadas" answer for `target`: fills the panel while it is still open for it.
+    pub fn pins_loaded(&mut self, target: Target, items: Vec<PinItem>) {
+        if let Some(p) = self.pins.as_mut().filter(|p| p.target == target) {
+            p.items = items;
+            p.loading = false;
+            p.error = None;
         }
     }
 }
@@ -521,10 +556,43 @@ pub struct ConfirmDelete {
     pub excerpt: String,
 }
 
+/// One message being edited in the composer (v2.1): which one, the text it had (Esc puts it
+/// back) and whether the edit is already on its way to the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditDraft {
+    pub target: Target,
+    pub id: i64,
+    pub before: String,
+    pub sending: bool,
+}
+
+/// One row of the "Fixadas" panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinItem {
+    pub id: i64,
+    pub author: String,
+    pub excerpt: String,
+    /// When the message was written (epoch ms) — the panel's quiet time line.
+    pub at_ms: i64,
+}
+
+/// The "Fixadas" panel of one chat (the header's pin button opens it, v2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinsPanel {
+    pub target: Target,
+    pub items: Vec<PinItem>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 /// What the chat's drawing code asks for (done after the list is drawn, outside its borrows).
 #[derive(Debug, Clone)]
 pub enum Act {
     Reply(i64),
+    /// Start editing the message in the composer (v2.1).
+    Edit(i64),
+    /// Pin or unpin the message (v2.1).
+    Pin { id: i64, pinned: bool },
     React { id: i64, emoji: String, add: bool },
     Picker { id: i64, pos: egui::Pos2 },
     Jump { id: i64, deleted: bool },
@@ -542,11 +610,17 @@ pub struct MsgActions {
     pub delete: bool,
     /// It is my own message (the menu says "Apagar mensagem"; someone else's is "(moderação)").
     pub own: bool,
+    /// "Editar mensagem" is offered (my own text line, with edit on the hub, not blocked).
+    pub can_edit: bool,
+    /// "Fixar mensagem" / "Desafixar mensagem" is offered.
+    pub can_pin: bool,
+    /// The message is currently pinned.
+    pub pinned: bool,
 }
 
 impl MsgActions {
     pub fn any(&self) -> bool {
-        self.delete || (self.social && (self.features.replies || self.features.reactions))
+        self.delete || self.can_edit || self.can_pin || (self.social && (self.features.replies || self.features.reactions))
     }
 }
 
@@ -607,7 +681,9 @@ pub fn quote_line(ui: &mut egui::Ui, r: &ReplyRef) -> bool {
     resp.clicked()
 }
 
-/// The text of a message with its mention chips (plain emoji-aware text when it has none).
+/// The text of a message with its mention chips and the chat's Markdown (v2.1): quoted lines
+/// (`> `) get a bar on the left and the quote ink, and `||...||` stays hidden until clicked
+/// (plain emoji-aware text when it has no mentions).
 #[allow(clippy::too_many_arguments)]
 pub fn message_text(ui: &mut egui::Ui, chat: &mut ChatUi, textures: &mut crate::emoji::Textures, target: Target, id: i64, caption: &str, ids: &[UserId], everyone: bool, me: Option<UserId>) {
     let roles_here = matches!(target, Target::Channel(_)) && !chat.roles.is_empty();
@@ -616,70 +692,215 @@ pub fn message_text(ui: &mut egui::Ui, chat: &mut ChatUi, textures: &mut crate::
     } else {
         chat.chips(target, id, caption, ids, everyone)
     };
-    let mut offset = 0;
-    for line in caption.split('\n') {
-        let (start, end) = (offset, offset + line.len());
-        offset = end + 1;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            if spans.is_empty() {
-                // A `ui.label` (and `links::message`, which is built on it) draws an emoji with the
-                // font's monochrome glyph — that is the grey emoji that arrived in the rooms. The
-                // art goes through `rich_line`, which lays the PNG out as its own widget.
-                crate::emoji::rich_line(ui, textures, line, |ui: &mut egui::Ui, t: &str| { ui.add(egui::Label::new(t).selectable(true)); });
-                return;
+    const QUOTE_PREFIX: usize = 2; // "> "
+    let rows = super::markdown::rows(caption);
+    // Absolute byte offset in `caption` where each row's text begins (after any `"> "` prefix).
+    let mut starts = Vec::with_capacity(rows.len());
+    let mut at = 0;
+    for row in &rows {
+        let prefix = if row.quote { QUOTE_PREFIX } else { 0 };
+        let start = at + prefix;
+        starts.push(start);
+        at = start + row.text.len() + 1;
+    }
+    let chat: &ChatUi = chat;
+    let mut i = 0;
+    while i < rows.len() {
+        if rows[i].quote {
+            // Adjacent quoted lines share one frame and one continuous bar, like Discord's.
+            let first = i;
+            while i < rows.len() && rows[i].quote {
+                i += 1;
             }
-            let mut pos = start;
-            for s in spans.iter().filter(|s| s.range.start >= start && s.range.end <= end) {
-                text_part(ui, textures, &caption[pos..s.range.start]);
-                let label = &caption[s.range.clone()];
-                // v1.3: a role mention paints in the role's own colour (Discord's pill).
-                let role_color = match s.chip {
-                    Chip::Role(id) => chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, _, c)| *c),
-                    _ => None,
-                };
-                let (bg, fg) = match s.chip {
-                    Chip::User(u) if Some(u) == me => (crate::theme::CHIP_ME_BG(), crate::theme::CHIP_ME_TEXT()),
-                    Chip::Everyone => (crate::theme::CHIP_ME_BG(), crate::theme::CHIP_ME_TEXT()),
-                    Chip::User(_) => (crate::theme::CHIP_BG(), crate::theme::LINK()),
-                    Chip::Role(_) => {
-                        let c = role_color.unwrap_or(theme::NEVOA());
-                        (c.gamma_multiply(0.22), c)
+            let frame = egui::Frame::new()
+                .inner_margin(egui::Margin { left: 14, right: 0, top: 1, bottom: 1 })
+                .show(ui, |ui| {
+                    for k in first..i {
+                        text_line(ui, chat, textures, target, id, caption, starts[k], rows[k].text, &spans, me, true);
                     }
-                };
-                let chip = ui.label(RichText::new(label).font(crate::theme::semibold(14.0)).color(fg).background_color(bg));
-                // (The username is only looked up under the pointer.)
-                chip.on_hover_ui(|ui| {
-                    ui.label(match s.chip {
-                        Chip::User(u) => format!("@{}", chat.people.get(&u).map(|p| p.username.as_str()).unwrap_or("")),
-                        Chip::Everyone => "Menciona todo mundo".to_string(),
-                        Chip::Role(id) => {
-                            let name = chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, n, _)| n.as_str()).unwrap_or("cargo");
-                            format!("Cargo @{name}: avisa todo mundo que o tem")
-                        }
-                    });
                 });
-                pos = s.range.end;
-            }
-            text_part(ui, textures, &caption[pos..end]);
-        });
+            let r = frame.response.rect;
+            ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(4.0, r.height())), 0.0, theme::CITACAO_BARRA());
+        } else {
+            text_line(ui, chat, textures, target, id, caption, starts[i], rows[i].text, &spans, me, false);
+            i += 1;
+        }
     }
 }
 
-/// Plain text with clickable links, inside a wrapped row — emoji in their art, not the font's.
-fn text_part(ui: &mut egui::Ui, textures: &mut crate::emoji::Textures, text: &str) {
-    for seg in crate::links::segments(text) {
-        match seg {
-            crate::links::Segment::Text(t) => {
-                crate::emoji::rich_line(ui, textures, t, |ui: &mut egui::Ui, t: &str| { ui.add(egui::Label::new(t).selectable(true)); });
-            }
-            crate::links::Segment::Link { shown, url } => {
-                if ui.link(shown).on_hover_text(&url).clicked() {
-                    crate::links::open_url(&url);
-                }
+/// One line of a message inside a wrapped row: mention chips (from `spans`, absolute offsets
+/// in `caption`), `||spoiler||` plates and plain text with emoji and links.
+#[allow(clippy::too_many_arguments)]
+fn text_line(
+    ui: &mut egui::Ui,
+    chat: &ChatUi,
+    textures: &mut crate::emoji::Textures,
+    target: Target,
+    id: i64,
+    caption: &str,
+    line_start: usize,
+    line: &str,
+    spans: &[Span],
+    me: Option<UserId>,
+    quote: bool,
+) {
+    let line_end = line_start + line.len();
+    let chips: Vec<&Span> = if spans.is_empty() {
+        Vec::new()
+    } else {
+        spans.iter().filter(|s| s.range.start >= line_start && s.range.end <= line_end).collect()
+    };
+    // Spoiler content ranges (byte offsets in `line`); the `||` markers themselves are dropped.
+    let mut spoilers: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for piece in super::markdown::spans(line) {
+        match piece {
+            super::markdown::Span::Text(t) => at += t.len(),
+            super::markdown::Span::Spoiler(t) => {
+                let start = at + 2;
+                let end = start + t.len();
+                spoilers.push((start, end));
+                at = end + 2;
             }
         }
     }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut pos = 0;
+        let mut sp_i = 0;
+        let mut chip_i = 0;
+        while pos < line.len() {
+            while sp_i < spoilers.len() && spoilers[sp_i].0 < pos {
+                sp_i += 1;
+            }
+            while chip_i < chips.len() && chips[chip_i].range.start - line_start < pos {
+                chip_i += 1;
+            }
+            let next_spoiler = spoilers.get(sp_i).copied();
+            let next_chip = chips.get(chip_i).map(|s| s.range.start - line_start);
+            let spoil = match next_spoiler {
+                Some((start, end)) if next_chip.is_none_or(|c| start <= c) => Some((start, end)),
+                _ => None,
+            };
+            if let Some((start, end)) = spoil {
+                // A mention inside a spoiler is hidden (or shown as plain text) with it: the
+                // spoiler covers the chip's whole range.
+                if pos < start {
+                    text_chunk(ui, textures, &line[pos..start], quote);
+                }
+                spoiler_span(ui, textures, target, id, line_start + start, &line[start..end], quote);
+                while chip_i < chips.len() && chips[chip_i].range.end - line_start <= end {
+                    chip_i += 1;
+                }
+                pos = end;
+                sp_i += 1;
+            } else if let Some(&s) = chips.get(chip_i) {
+                let c = s.range.start - line_start;
+                if pos < c {
+                    text_chunk(ui, textures, &line[pos..c], quote);
+                }
+                mention_chip(ui, chat, caption, s, me);
+                pos = s.range.end - line_start;
+                chip_i += 1;
+            } else {
+                text_chunk(ui, textures, &line[pos..], quote);
+                pos = line.len();
+            }
+        }
+    });
+}
+
+/// One `@mention` chip (person, role or everybody) with its pill colours and hover name.
+fn mention_chip(ui: &mut egui::Ui, chat: &ChatUi, caption: &str, s: &Span, me: Option<UserId>) {
+    let label = &caption[s.range.clone()];
+    // v1.3: a role mention paints in the role's own colour (Discord's pill).
+    let role_color = match s.chip {
+        Chip::Role(id) => chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, _, c)| *c),
+        _ => None,
+    };
+    let (bg, fg) = match s.chip {
+        Chip::User(u) if Some(u) == me => (theme::CHIP_ME_BG(), theme::CHIP_ME_TEXT()),
+        Chip::Everyone => (theme::CHIP_ME_BG(), theme::CHIP_ME_TEXT()),
+        Chip::User(_) => (theme::CHIP_BG(), theme::LINK()),
+        Chip::Role(_) => {
+            let c = role_color.unwrap_or(theme::NEVOA());
+            (c.gamma_multiply(0.22), c)
+        }
+    };
+    let chip = ui.label(RichText::new(label).font(theme::semibold(14.0)).color(fg).background_color(bg));
+    // (The username is only looked up under the pointer.)
+    chip.on_hover_ui(|ui| {
+        ui.label(match s.chip {
+            Chip::User(u) => format!("@{}", chat.people.get(&u).map(|p| p.username.as_str()).unwrap_or("")),
+            Chip::Everyone => "Menciona todo mundo".to_string(),
+            Chip::Role(id) => {
+                let name = chat.roles.iter().find(|(r, _, _)| *r == id).map(|(_, n, _)| n.as_str()).unwrap_or("cargo");
+                format!("Cargo @{name}: avisa todo mundo que o tem")
+            }
+        });
+    });
+}
+
+/// Plain text with clickable links inside a wrapped row — emoji in their art, not the font's.
+/// Quoted lines use the quote ink; everything else keeps the chat's body colour.
+fn text_chunk(ui: &mut egui::Ui, textures: &mut crate::emoji::Textures, text: &str, quote: bool) {
+    if text.is_empty() {
+        return;
+    }
+    let color = if quote { Some(theme::CITACAO_TEXTO()) } else { None };
+    crate::emoji::rich_line(ui, textures, text, move |ui: &mut egui::Ui, t: &str| {
+        let text = match color {
+            Some(c) => RichText::new(t).color(c),
+            None => RichText::new(t),
+        };
+        ui.add(egui::Label::new(text).selectable(true));
+    });
+}
+
+/// A `||spoiler||`: hidden as a solid plate the size of its own text until clicked. The reveal
+/// is remembered in egui's memory for this message and position, and the text then draws like
+/// the rest of the line (emoji in their art, links clickable).
+#[allow(clippy::too_many_arguments)]
+fn spoiler_span(ui: &mut egui::Ui, textures: &mut crate::emoji::Textures, target: Target, id: i64, at: usize, text: &str, quote: bool) {
+    let key = egui::Id::new(("spoiler", target, id, at, text));
+    if ui.ctx().data(|d| d.get_temp::<bool>(key).unwrap_or(false)) {
+        text_chunk(ui, textures, text, quote);
+        return;
+    }
+    let pad = egui::vec2(6.0, 2.0);
+    // Reserve the text's own size (wrapped to what is left of the row) so revealing moves nothing.
+    let wrap = (ui.available_width() - 2.0 * pad.x).max(24.0);
+    let galley = ui.painter().layout(text.to_string(), theme::body(14.0), Color32::TRANSPARENT, wrap);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, egui::Sense::click());
+    ui.painter().rect_filled(rect, theme::radius::TAG, theme::CITACAO_BARRA());
+    if resp.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(key, true));
+        ui.ctx().request_repaint();
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clique para mostrar");
+}
+
+/// Longest excerpt a "Fixadas" row shows, in characters (the row wraps to about two lines).
+const PIN_EXCERPT_MAX: usize = 80;
+
+/// One-line preview of a pinned line's text for the "Fixadas" panel: whitespace (line breaks
+/// included) collapses to single spaces and long text is cut at `PIN_EXCERPT_MAX` chars with an
+/// ellipsis. A line that is only attachments names what it carries.
+fn pin_excerpt(text: &str, images: usize, clips: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return match (images, clips) {
+            (0, 0) => "(sem texto)".into(),
+            (_, 0) => "[imagem]".into(),
+            (0, _) => "[clipe]".into(),
+            _ => "[imagem] [clipe]".into(),
+        };
+    }
+    if flat.chars().count() <= PIN_EXCERPT_MAX {
+        return flat;
+    }
+    let cut: String = flat.chars().take(PIN_EXCERPT_MAX).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// The reaction chips under a message ("👍 3", highlighted when I am in it).
@@ -737,12 +958,12 @@ pub fn reaction_pill(ui: &mut egui::Ui, textures: &mut crate::emoji::Textures, e
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The small bar at the top right of a hovered message: reply, react and delete (when allowed),
-/// as icon buttons.
+/// The small bar at the top right of a hovered message: reply, react, edit, pin and delete
+/// (when allowed), as icon buttons.
 pub fn hover_bar(ui: &mut egui::Ui, row: egui::Rect, a: MsgActions, id: i64, acts: &mut Vec<Act>) {
     use crate::ui_kit::{icon_button, IconState};
     let (reply, react) = (a.social && a.features.replies, a.social && a.features.reactions);
-    let n = reply as usize + react as usize + a.delete as usize;
+    let n = reply as usize + react as usize + a.delete as usize + a.can_edit as usize + a.can_pin as usize;
     if n == 0 {
         return;
     }
@@ -775,6 +996,12 @@ pub fn hover_bar(ui: &mut egui::Ui, row: egui::Rect, a: MsgActions, id: i64, act
         if reply && icon_button(ui, ph::ARROW_BEND_UP_LEFT, "Responder", IconState::Normal).clicked() {
             acts.push(Act::Reply(id));
         }
+        if a.can_pin && icon_button(ui, ph::PUSH_PIN, if a.pinned { "Desafixar mensagem" } else { "Fixar mensagem" }, if a.pinned { IconState::On } else { IconState::Normal }).clicked() {
+            acts.push(Act::Pin { id, pinned: !a.pinned });
+        }
+        if a.can_edit && icon_button(ui, ph::PENCIL_SIMPLE, "Editar mensagem", IconState::Normal).clicked() {
+            acts.push(Act::Edit(id));
+        }
     });
 }
 
@@ -782,12 +1009,20 @@ fn delete_hover(own: bool) -> &'static str {
     if own { "Apagar mensagem (Shift+clique: sem confirmar)" } else { "Apagar mensagem (moderação; Shift+clique: sem confirmar)" }
 }
 
-/// A message's right-click menu: Responder, Adicionar reação, Copiar texto, Apagar mensagem (as
-/// allowed).
+/// A message's right-click menu: Responder, Editar, Fixar, Adicionar reação, Copiar texto,
+/// Apagar mensagem (as allowed).
 pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, content: &str, acts: &mut Vec<Act>) {
     use crate::ui_kit::menu_row;
     if a.social && a.features.replies && menu_row(ui, ph::ARROW_BEND_UP_LEFT, "Responder", false).clicked() {
         acts.push(Act::Reply(id));
+        ui.close();
+    }
+    if a.can_edit && menu_row(ui, ph::PENCIL_SIMPLE, "Editar mensagem", false).clicked() {
+        acts.push(Act::Edit(id));
+        ui.close();
+    }
+    if a.can_pin && menu_row(ui, ph::PUSH_PIN, if a.pinned { "Desafixar mensagem" } else { "Fixar mensagem" }, false).clicked() {
+        acts.push(Act::Pin { id, pinned: !a.pinned });
         ui.close();
     }
     if a.social && a.features.reactions && menu_row(ui, ph::SMILEY, "Adicionar reação", false).clicked() {
@@ -795,7 +1030,7 @@ pub fn menu_items(ui: &mut egui::Ui, a: MsgActions, id: i64, content: &str, acts
         acts.push(Act::Picker { id, pos });
         ui.close();
     }
-    if a.social && (a.features.replies || a.features.reactions) {
+    if (a.social && (a.features.replies || a.features.reactions)) || a.can_edit || a.can_pin {
         crate::ui_kit::menu_separator(ui);
     }
     // Discord's "Copiar texto": the line as it was written, with no formatting.
@@ -921,7 +1156,15 @@ impl App {
     /// replies to it quote "mensagem apagada".
     pub(crate) fn forget_message(&mut self, target: Target, id: i64, attachments: &[Attachment]) {
         self.forget_images(attachments);
+        let was_editing = self.chatx.editing.as_ref().is_some_and(|e| e.target == target && e.id == id);
         self.chatx.forget_message(target, id);
+        if was_editing {
+            // The line being edited is gone: the composer does not keep its text.
+            match target {
+                Target::Channel(_) => self.input.clear(),
+                Target::Dm(_) => self.dms.input.clear(),
+            }
+        }
         if let Target::Channel(ch) = target {
             if let Some(list) = self.chatx.unread_ids.get_mut(&ch) {
                 if let Some(i) = list.iter().position(|(m, _)| *m == id) {
@@ -1039,6 +1282,8 @@ impl App {
         }
         let Some(author) = self.reply_target_message(target, id) else { return };
         let ping = Some(author.id) != self.my_id();
+        // Replying and editing share the composer: one at a time.
+        self.cancel_edit(target);
         self.chatx.replying.insert(target, ReplyDraft { id, author, ping });
         match target {
             Target::Channel(_) => self.focus_input = true,
@@ -1048,6 +1293,286 @@ impl App {
 
     pub fn cancel_reply(&mut self, target: Target) {
         self.chatx.replying.remove(&target);
+    }
+
+    /// The text of message `id` in `target`, when loaded (what "Editar mensagem" loads).
+    fn edit_caption(&self, target: Target, id: i64) -> Option<String> {
+        match target {
+            Target::Channel(ch) => self.logs.get(&ch)?.msgs.iter().find(|m| m.id == vox_proto::MessageId(id)).map(|m| m.caption().to_string()),
+            Target::Dm(dm) => self.dms.logs.get(&dm)?.msgs.iter().find(|m| m.id == vox_proto::DmMessageId(id)).map(|m| m.caption().to_string()),
+        }
+    }
+
+    /// "Editar mensagem" (v2.1): the composer takes the message's text (my draft before it is kept
+    /// for Esc) and Enter saves the edit instead of sending a new line.
+    pub fn start_edit(&mut self, target: Target, id: i64) {
+        if !self.chatx.features.edit {
+            return;
+        }
+        let Some(caption) = self.edit_caption(target, id) else { return };
+        if self.chatx.editing.as_ref().is_some_and(|e| e.target == target && e.id == id) {
+            match target {
+                Target::Channel(_) => self.focus_input = true,
+                Target::Dm(_) => self.dms.focus_input = true,
+            }
+            return;
+        }
+        // (One edit at a time: a draft in the other composer goes back to what it was.)
+        if let Some(other) = self.chatx.editing.as_ref().map(|e| e.target).filter(|t| *t != target) {
+            self.cancel_edit(other);
+        }
+        self.cancel_reply(target);
+        let before = match target {
+            Target::Channel(_) => std::mem::replace(&mut self.input, caption),
+            Target::Dm(_) => std::mem::replace(&mut self.dms.input, caption),
+        };
+        self.chatx.editing = Some(EditDraft { target, id, before, sending: false });
+        match target {
+            Target::Channel(_) => self.focus_input = true,
+            Target::Dm(_) => self.dms.focus_input = true,
+        }
+    }
+
+    /// Leave edit mode (Esc / ✖): the composer gets back what was typed before the edit started.
+    pub fn cancel_edit(&mut self, target: Target) {
+        let Some(e) = self.chatx.editing.as_ref().filter(|e| e.target == target).cloned() else { return };
+        self.chatx.editing = None;
+        if e.sending {
+            return;
+        }
+        match target {
+            Target::Channel(_) => self.input = e.before,
+            Target::Dm(_) => self.dms.input = e.before,
+        }
+    }
+
+    /// Another chat was opened: an edit started in the previous composer is dropped (its own
+    /// input goes back to what it held before the edit).
+    pub fn cancel_edit_elsewhere(&mut self, keep: Target) {
+        if let Some(other) = self.chatx.editing.as_ref().map(|e| e.target).filter(|t| *t != keep) {
+            self.cancel_edit(other);
+        }
+    }
+
+    /// Enter / "Enviar" while editing (v2.1): saves the edit instead of sending a new message.
+    /// Returns true when edit mode took the Enter (the caller must not send a new line).
+    pub fn send_edit(&mut self, target: Target) -> bool {
+        let Some(e) = self.chatx.editing.as_ref().filter(|e| e.target == target).cloned() else { return false };
+        if e.sending {
+            return true;
+        }
+        let text = match target {
+            Target::Channel(_) => self.input.trim().to_string(),
+            Target::Dm(_) => self.dms.input.trim().to_string(),
+        };
+        if text.is_empty() {
+            // (An edit needs text; an empty box would not send a new line either.)
+            return true;
+        }
+        if self.edit_caption(target, e.id).is_some_and(|c| c.trim() == text) {
+            // Unchanged: no request, just leave edit mode.
+            self.finish_edit(target, e.id);
+            return true;
+        }
+        if let Some(d) = self.chatx.editing.as_mut().filter(|d| d.target == target) {
+            d.sending = true;
+        }
+        match target {
+            Target::Channel(ch) => self.admin(crate::roles::AdminCmd::EditMessage { channel: ch, id: vox_proto::MessageId(e.id), content: text }),
+            Target::Dm(dm) => self.backend.send(Cmd::Dm(super::dms::DmCmd::Edit { dm, id: vox_proto::DmMessageId(e.id), content: text })),
+        }
+        true
+    }
+
+    /// The hub confirmed the edit of `id` in `target` (or the line was deleted): leave edit mode
+    /// and clear the composer when it is the one holding the edit.
+    pub(crate) fn finish_edit(&mut self, target: Target, id: i64) {
+        if self.chatx.editing.as_ref().is_some_and(|e| e.target == target && e.id == id) {
+            self.chatx.editing = None;
+            match target {
+                Target::Channel(_) => self.input.clear(),
+                Target::Dm(_) => self.dms.input.clear(),
+            }
+        }
+    }
+
+    /// The edit of `id` in `target` was refused: the composer stays in edit mode (ready to retry
+    /// with one Enter, no double send) and the reason shows as a notice.
+    pub(crate) fn edit_failed(&mut self, target: Target, id: i64, err: String) {
+        if let Some(e) = self.chatx.editing.as_mut().filter(|e| e.target == target && e.id == id) {
+            e.sending = false;
+        }
+        self.notice = Some(err);
+    }
+
+    /// Pin or unpin a message (v2.1). The hub's broadcast marks the line and reloads an open
+    /// "Fixadas" panel; a refusal comes back as a notice.
+    pub fn pin_message(&mut self, target: Target, id: i64, pinned: bool) {
+        if !self.chatx.features.pin {
+            return;
+        }
+        match target {
+            Target::Channel(_) => self.admin(crate::roles::AdminCmd::PinMessage { id: vox_proto::MessageId(id), pinned }),
+            Target::Dm(dm) => self.backend.send(Cmd::Dm(super::dms::DmCmd::Pin { dm, id: vox_proto::DmMessageId(id), pinned })),
+        }
+    }
+
+    /// The header's pin button: opens or closes the "Fixadas" panel of `target`.
+    pub fn toggle_pins(&mut self, target: Target) {
+        if self.chatx.pins.as_ref().is_some_and(|p| p.target == target) {
+            self.chatx.pins = None;
+            return;
+        }
+        self.chatx.pins = Some(PinsPanel { target, items: Vec::new(), loading: true, error: None });
+        self.request_pins(target);
+    }
+
+    /// Reload the "Fixadas" panel when it is open for `target` (a pin changed on the hub).
+    pub(crate) fn refresh_pins(&mut self, target: Target) {
+        let reload = match self.chatx.pins.as_mut().filter(|p| p.target == target) {
+            Some(p) => {
+                p.loading = true;
+                p.error = None;
+                true
+            }
+            None => false,
+        };
+        if reload {
+            self.request_pins(target);
+        }
+    }
+
+    fn request_pins(&mut self, target: Target) {
+        match target {
+            Target::Channel(ch) => self.admin(crate::roles::AdminCmd::ChannelPins { channel: ch }),
+            Target::Dm(dm) => self.backend.send(Cmd::Dm(super::dms::DmCmd::Pins(dm))),
+        }
+    }
+
+    /// The "Fixadas" panel's rows for a channel list from the hub (already opened by the backend).
+    pub(crate) fn channel_pin_items(&self, list: &[vox_proto::Message]) -> Vec<PinItem> {
+        list.iter()
+            .map(|m| {
+                let (images, clips) = vox_proto::attachment_counts(&m.attachments);
+                let text = vox_proto::strip_markers(&m.content, images, clips);
+                PinItem {
+                    id: m.id.into_inner(),
+                    author: m.author.shown_name().to_string(),
+                    excerpt: pin_excerpt(text, images, clips),
+                    at_ms: m.created_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// The same for a DM's pinned lines (the backend already opened them with `open_page`).
+    pub(super) fn dm_pin_items(&self, list: &[DmMessage]) -> Vec<PinItem> {
+        list.iter()
+            .map(|m| {
+                let (images, clips) = vox_proto::attachment_counts(&m.attachments);
+                let text = vox_proto::strip_markers(&m.content, images, clips);
+                PinItem {
+                    id: m.id.into_inner(),
+                    author: m.author.shown_name().to_string(),
+                    excerpt: pin_excerpt(text, images, clips),
+                    at_ms: m.created_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// "Editando mensagem" over the composer (with ✖), like the reply bar.
+    pub(super) fn edit_bar(&mut self, ui: &mut egui::Ui, target: Target) {
+        let Some(e) = self.chatx.editing.as_ref().filter(|e| e.target == target) else { return };
+        let sending = e.sending;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{}  Editando mensagem", ph::PENCIL_SIMPLE)).font(crate::theme::body(12.5)).color(crate::theme::NEVOA()));
+            if sending {
+                ui.label(RichText::new("enviando...").font(crate::theme::body(12.0)).color(crate::theme::NEVOA()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::ui_kit::icon_button(ui, ph::X, "Cancelar a edição (Esc)", crate::ui_kit::IconState::Normal).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel && !sending {
+            self.cancel_edit(target);
+        }
+    }
+
+    /// The "Fixadas" panel of the chat on screen (drawn over everything, like the reaction picker).
+    pub(super) fn pins_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.chatx.pins.as_ref().map(|p| p.target) else { return };
+        if self.chat_target_on_screen() != Some(target) {
+            self.chatx.pins = None;
+            return;
+        }
+        let (now, offset) = (super::now_ms(), super::local_offset_min());
+        let (mut close, mut jump) = (false, None);
+        egui::Window::new("Mensagens fixadas")
+            .id(egui::Id::new("pins_panel"))
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 60.0])
+            .frame(crate::ui_kit::dialog_frame(&ctx.global_style()))
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  Mensagens fixadas", ph::PUSH_PIN)).font(theme::semibold(14.0)).color(theme::GIZ()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui_kit::icon_button(ui, ph::X, "Fechar", crate::ui_kit::IconState::Normal).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                let Some(p) = self.chatx.pins.as_ref() else { return };
+                if let Some(e) = &p.error {
+                    crate::ui_kit::result_text(ui, false, e);
+                    return;
+                }
+                if p.loading && p.items.is_empty() {
+                    ui.label(RichText::new("Carregando...").font(theme::body(13.0)).color(theme::NEVOA()));
+                    return;
+                }
+                if p.items.is_empty() {
+                    ui.label(RichText::new("Nenhuma mensagem fixada ainda.").font(theme::body(13.0)).color(theme::NEVOA()));
+                    return;
+                }
+                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for item in &p.items {
+                        let r = egui::Frame::new()
+                            .fill(theme::NOITE())
+                            .corner_radius(theme::radius::ROW)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&item.author).font(theme::semibold(12.5)).color(theme::GIZ()));
+                                    ui.label(RichText::new(super::format_time(item.at_ms, now, offset)).font(theme::body(11.0)).color(theme::NEVOA()));
+                                });
+                                ui.add(egui::Label::new(RichText::new(&item.excerpt).font(theme::body(13.0)).color(theme::TEXTO())).wrap());
+                            });
+                        let resp = ui
+                            .interact(r.response.rect, ui.id().with(("pin_row", item.id)), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Ir para a mensagem");
+                        if resp.clicked() {
+                            jump = Some(item.id);
+                        }
+                    }
+                });
+            });
+        if let Some(id) = jump {
+            self.jump_to(target, id, false);
+        }
+        if close {
+            self.chatx.pins = None;
+        }
     }
 
     /// What a message about to be sent to `target` carries (the reply draft is used up).
@@ -1186,6 +1711,8 @@ impl App {
         for a in acts {
             match a {
                 Act::Reply(id) => self.start_reply(target, id),
+                Act::Edit(id) => self.start_edit(target, id),
+                Act::Pin { id, pinned } => self.pin_message(target, id, pinned),
                 Act::React { id, emoji, add } => self.react(target, id, &emoji, add),
                 Act::Picker { id, pos } => self.chatx.picker = Some(Picker { target, id, pos, opened: self.chatx.frame }),
                 Act::Jump { id, deleted } => self.jump_to(target, id, deleted),
@@ -1328,9 +1855,13 @@ impl App {
         } else {
             None
         };
-        // Esc with no list: drop the reply being written.
-        if list.is_none() && self.chatx.replying.contains_key(&target) && ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.cancel_reply(target);
+        // Esc with no list: drop the edit (and put the draft back) or, with none, the reply.
+        if list.is_none() && ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.chatx.editing.as_ref().is_some_and(|e| e.target == target) {
+                self.cancel_edit(target);
+            } else {
+                self.cancel_reply(target);
+            }
         }
         let open = list.is_some();
         let filter = egui::EventFilter { tab: open, vertical_arrows: open, horizontal_arrows: false, escape: open };

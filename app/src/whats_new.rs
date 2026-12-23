@@ -25,9 +25,15 @@ use crate::ui_kit::{self, Kind};
 
 /// Width of the modal. Discord's changelog is a comfortable single column, not a dialog.
 const WIDTH: f32 = 620.0;
-/// Height of the painted hero at the top. Kept short so the four cards and the notes fit the
-/// 660 px window without a scrollbar; smaller windows still scroll.
-const HERO_H: f32 = 164.0;
+/// Height of the painted hero at the top.
+const HERO_H: f32 = 152.0;
+/// The left/right inset of the hero, the body and the footer.
+const PAD_X: f32 = 24.0;
+/// The icon gutter: a card tile or a note check, then the text column starts at `TEXT_X`.
+/// Card titles, card text, the section caption and the notes all share that one left edge.
+const TILE: f32 = 38.0;
+const GAP: f32 = 12.0;
+const TEXT_X: f32 = TILE + GAP;
 
 /// The compiled-in content of this release.
 const ASSET: &str = include_str!("../assets/whats_new.json");
@@ -169,7 +175,7 @@ pub fn show(ctx: &egui::Context, state: &mut WhatsNewUi) -> bool {
     let release = &state.release;
     let version = release.version.clone();
     let date = release.date.as_deref().and_then(date_pt_br);
-    let body_max = (ctx.content_rect().height() - HERO_H - 104.0).max(150.0);
+    let body_max = (ctx.content_rect().height() - HERO_H - 112.0).max(150.0);
     let mut close = false;
     let frame = egui::Frame::new()
         .fill(theme::PAREDE())
@@ -184,9 +190,9 @@ pub fn show(ctx: &egui::Context, state: &mut WhatsNewUi) -> bool {
             hero(ui, release, &mut close);
             egui::Frame::new()
                 .inner_margin(Margin {
-                    left: 24,
-                    right: 24,
-                    top: 16,
+                    left: PAD_X as i8,
+                    right: PAD_X as i8,
+                    top: 14,
                     bottom: 4,
                 })
                 .show(ui, |ui| {
@@ -195,33 +201,44 @@ pub fn show(ctx: &egui::Context, state: &mut WhatsNewUi) -> bool {
                         .max_height(body_max)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            for card in &release.cards {
+                            // Exact vertical rhythm: the gaps below are the whole gap.
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, card) in release.cards.iter().enumerate() {
                                 card_row(ui, card);
+                                if i + 1 < release.cards.len() {
+                                    ui.add_space(14.0);
+                                }
                             }
                             if !release.notes.is_empty() {
                                 if !release.cards.is_empty() {
-                                    ui.add_space(space::S);
+                                    ui.add_space(16.0);
                                 }
-                                ui.label(
-                                    RichText::new("Também nesta versão")
-                                        .font(theme::semibold(12.5))
-                                        .color(theme::NEVOA()),
-                                );
-                                ui.add_space(space::S);
-                                for note in &release.notes {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(TEXT_X);
+                                    ui.label(
+                                        RichText::new("Também nesta versão")
+                                            .font(theme::semibold(12.5))
+                                            .color(theme::NEVOA()),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                for (i, note) in release.notes.iter().enumerate() {
                                     note_row(ui, note);
+                                    if i + 1 < release.notes.len() {
+                                        ui.add_space(6.0);
+                                    }
                                 }
                             }
-                            ui.add_space(space::S);
+                            ui.add_space(2.0);
                         });
                 });
             ui.separator();
             egui::Frame::new()
                 .inner_margin(Margin {
-                    left: 24,
-                    right: 24,
+                    left: PAD_X as i8,
+                    right: PAD_X as i8,
                     top: 8,
-                    bottom: 16,
+                    bottom: 14,
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -301,13 +318,13 @@ fn hero(ui: &mut egui::Ui, release: &Release, close: &mut bool) {
     if x.on_hover_text("Fechar (Esc)").clicked() {
         *close = true;
     }
-    let inner = rect.shrink2(Vec2::new(24.0, 18.0));
+    let inner = rect.shrink2(Vec2::new(PAD_X, 15.0));
     let mut hero_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::top_down(Align::Min)),
     );
-    hero_ui.set_width((inner.width() - 110.0).max(220.0));
+    hero_ui.set_width((inner.width() - 108.0).max(220.0));
     hero_ui.spacing_mut().item_spacing.y = 3.0;
     if !release.hero.badge.trim().is_empty() {
         let (badge_rect, _) = hero_ui.allocate_exact_size(Vec2::new(70.0, 18.0), Sense::hover());
@@ -341,13 +358,15 @@ fn hero(ui: &mut egui::Ui, release: &Release, close: &mut bool) {
     );
 }
 
-/// One card of the list: a neutral tile with the icon, a title and the explanation.
+/// One card of the list: a neutral tile with the icon in the gutter, a title and the
+/// explanation in the shared text column.
 fn card_row(ui: &mut egui::Ui, card: &Card) {
+    let text_w = (ui.available_width() - TEXT_X).max(120.0);
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        let (tile, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = GAP;
+        let (tile, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
         ui.painter()
-            .rect_filled(tile, CornerRadius::same(9), theme::NOITE());
+            .rect_filled(tile, CornerRadius::same(10), theme::NOITE());
         ui.painter().text(
             tile.center(),
             Align2::CENTER_CENTER,
@@ -356,43 +375,51 @@ fn card_row(ui: &mut egui::Ui, card: &Card) {
             theme::GIZ(),
         );
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new(&card.title)
-                    .font(theme::semibold(13.5))
-                    .color(theme::GIZ()),
+            ui.set_width(text_w);
+            ui.set_max_width(text_w);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&card.title)
+                        .font(theme::semibold(14.0))
+                        .color(theme::GIZ()),
+                )
+                .wrap(),
             );
             ui.add(
                 egui::Label::new(
                     RichText::new(&card.text)
-                        .font(theme::body(12.5))
-                        .color(theme::NEVOA()),
+                        .font(theme::body(13.0))
+                        .color(theme::NEVOA_CLARA()),
                 )
                 .wrap(),
             );
         });
     });
-    ui.add_space(space::L);
 }
 
+/// One line of "Também nesta versão": the check sits in the icon gutter, the text on the
+/// same column as the card copy.
 fn note_row(ui: &mut egui::Ui, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = space::M;
-        ui.label(
-            RichText::new(ph::CHECK)
-                .font(theme::body(13.0))
-                .color(theme::ABAJUR),
+        ui.spacing_mut().item_spacing.x = GAP;
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(TILE, 17.0), Sense::hover());
+        ui.painter().text(
+            slot.center(),
+            Align2::CENTER_CENTER,
+            ph::CHECK,
+            theme::body(13.0),
+            theme::ABAJUR,
         );
         ui.add(
             egui::Label::new(
                 RichText::new(text)
-                    .font(theme::body(12.5))
+                    .font(theme::body(13.0))
                     .color(theme::TEXTO()),
             )
             .wrap(),
         );
     });
-    ui.add_space(space::S);
 }
 
 fn icon_of(name: &str) -> &'static str {
@@ -401,6 +428,7 @@ fn icon_of(name: &str) -> &'static str {
         "scissors" => ph::SCISSORS,
         "sparkle" => ph::SPARKLE,
         "paper-plane-right" => ph::PAPER_PLANE_RIGHT,
+        "chat-centered-text" => ph::CHAT_CENTERED_TEXT,
         "star" => ph::STAR,
         "upload" => ph::UPLOAD_SIMPLE,
         "play" => ph::PLAY,
@@ -517,6 +545,158 @@ impl crate::app::App {
 mod tests {
     use super::*;
 
+    /// The redesigned modal: the hero copy is inset by `PAD_X`; card titles, card text, the
+    /// "Também nesta versão" caption and the notes all share one left edge (`PAD_X + TEXT_X`),
+    /// every line stays inside the right padding and the whole content (cards, notes and the
+    /// footer button) fits the 1060x660 window without scrolling.
+    #[test]
+    fn the_modal_layout_aligns_the_text_column_and_fits_the_window() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1060.0, 660.0));
+        let mut state = WhatsNewUi::default();
+        state.show(env!("CARGO_PKG_VERSION"), None, true);
+        let mut texts: Vec<(String, Rect)> = Vec::new();
+        let mut hero_bg: Option<Rect> = None;
+        for pass in 0..6 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(pass as f64 * 0.5),
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(ui.ctx(), &mut state);
+                },
+            );
+            out.textures_delta.clear();
+            if pass == 5 {
+                fn walk(
+                    shape: &egui::epaint::Shape,
+                    out: &mut Vec<(String, Rect)>,
+                    hero_bg: &mut Option<Rect>,
+                ) {
+                    match shape {
+                        egui::epaint::Shape::Vec(v) => {
+                            for s in v {
+                                walk(s, out, hero_bg);
+                            }
+                        }
+                        egui::epaint::Shape::Text(t) => {
+                            out.push((
+                                t.galley.text().to_owned(),
+                                Rect::from_min_size(t.pos, t.galley.rect.size()),
+                            ));
+                        }
+                        egui::epaint::Shape::Rect(r)
+                            if r.fill == theme::ABAJUR && r.rect.width() > WIDTH - 10.0 =>
+                        {
+                            *hero_bg = Some(r.rect);
+                        }
+                        _ => {}
+                    }
+                }
+                for cs in &out.shapes {
+                    walk(&cs.shape, &mut texts, &mut hero_bg);
+                }
+            }
+        }
+        let find = |needle: &str| -> Rect {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("o texto {needle:?} não foi pintado"))
+        };
+        let left = screen.center().x - WIDTH / 2.0;
+        let text_x = left + PAD_X + TEXT_X;
+        let right = left + WIDTH - PAD_X;
+        assert!(
+            state.release.cards.len() >= 4 && !state.release.notes.is_empty(),
+            "o asset precisa trazer a release completa"
+        );
+        for card in &state.release.cards {
+            let title = find(&card.title);
+            let body = find(&card.text);
+            assert!(
+                (title.left() - text_x).abs() < 0.5,
+                "título do card {:?} em x={} (esperado {text_x})",
+                card.title,
+                title.left()
+            );
+            assert!(
+                (body.left() - text_x).abs() < 0.5,
+                "texto do card {:?} em x={} (esperado {text_x})",
+                card.title,
+                body.left()
+            );
+            assert!(
+                body.right() <= right + 0.5,
+                "texto do card {:?} passa da margem: {}",
+                card.title,
+                body.right()
+            );
+        }
+        let caption = find("Também nesta versão");
+        assert!(
+            (caption.left() - text_x).abs() < 0.5,
+            "legenda em x={} (esperado {text_x})",
+            caption.left()
+        );
+        for note in &state.release.notes {
+            let r = find(note);
+            assert!(
+                (r.left() - text_x).abs() < 0.5,
+                "nota {:?} em x={} (esperado {text_x})",
+                note,
+                r.left()
+            );
+            assert!(r.right() <= right + 0.5, "nota {:?} passa da margem: {}", note, r.right());
+        }
+        let hero = find(&state.release.hero.title);
+        assert!(
+            (hero.left() - (left + PAD_X)).abs() < 0.5,
+            "título do hero em x={}",
+            hero.left()
+        );
+        let hero_rect = hero_bg.expect("fundo do hero não foi pintado");
+        assert!(
+            (hero_rect.left() - left).abs() < 0.5 && (hero_rect.width() - WIDTH).abs() < 0.5,
+            "fundo do hero fora do modal: {hero_rect:?}"
+        );
+        assert!(
+            hero.bottom() <= hero_rect.bottom() - 8.0,
+            "título do hero encosta na borda: {hero:?} em {hero_rect:?}"
+        );
+        let start = find("Começar");
+        assert!(start.right() <= right + 0.5, "botão Começar passa da margem: {}", start.right());
+        assert!(start.bottom() <= screen.bottom() - 8.0, "botão Começar fora da janela: {:?}", start);
+        let last_note = state.release.notes.last().map(|n| find(n)).unwrap();
+        assert!(
+            last_note.bottom() + 20.0 <= start.top(),
+            "as notas encostam no rodapé: {} vs {}",
+            last_note.bottom(),
+            start.top()
+        );
+        let hero_text = find(&state.release.hero.text);
+        assert!(hero_text.right() <= right + 0.5, "texto do hero passa da margem: {}", hero_text.right());
+        assert!(
+            hero_text.bottom() <= hero_rect.bottom() - 8.0,
+            "texto do hero cortado: base {} vs base do hero {} (título {:?})",
+            hero_text.bottom(),
+            hero_rect.bottom(),
+            hero
+        );
+        let footer = find(&format!(
+            "Versão {} · {}",
+            env!("CARGO_PKG_VERSION"),
+            date_pt_br(state.release.date.as_deref().unwrap()).unwrap()
+        ));
+        assert!((footer.left() - (left + PAD_X)).abs() < 0.5, "rodapé em x={}", footer.left());
+        assert!(footer.bottom() <= screen.bottom() - 8.0, "rodapé fora da janela: {:?}", footer);
+    }
+
     #[test]
     fn first_install_records_the_version_without_a_screen() {
         let (ui, stamp) = WhatsNewUi::at_startup(None, "2.0.0", false);
@@ -558,6 +738,15 @@ mod tests {
         }));
         assert!(release.hero.title.to_lowercase().contains("cli"));
         assert!(!release.notes.is_empty());
+        assert_eq!(release.version, "2.0.0", "the running version always wins over the asset's");
+    }
+
+    #[test]
+    fn the_asset_version_matches_the_running_build() {
+        let asset: Release = serde_json::from_str(ASSET).unwrap();
+        assert_eq!(asset.version, env!("CARGO_PKG_VERSION"), "bump whats_new.json together with Cargo.toml");
+        assert!(asset.date.is_some());
+        assert!(asset.cards.len() >= 4);
     }
 
     #[test]

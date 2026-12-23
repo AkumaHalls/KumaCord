@@ -1,6 +1,7 @@
 //! The clips gallery: the local folder, drawn like Discord's Clips page.
 //!
-//! The sidebar's "Clipes" row opens this view in the center. Everything comes from
+//! The local clips gallery entry opens this view in the center from the sidebar's bottom
+//! card (above the "você" panel, outside the room list). Everything comes from
 //! `vox_client_core::clips::Library` through the backend (`Cmd::ClipsList` and the mutations),
 //! so the UI thread never walks the folder: it shows what the last scan answered, keeps the
 //! thumbnails in a texture cache and sends the edits (favorite, title, delete) back. Opening a
@@ -12,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Vec2,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use vox_capture::clips::ClipMethod;
@@ -496,17 +498,7 @@ impl ClipsLibraryUi {
 
     fn header(&mut self, ui: &mut egui::Ui, dir: Option<&Path>) {
         ui.horizontal_centered(|ui| {
-            ui.label(
-                RichText::new(ph::FILM_STRIP)
-                    .font(theme::body(20.0))
-                    .color(theme::GIZ()),
-            );
-            ui.add_space(space::XS);
-            ui.label(
-                RichText::new("Clipes")
-                    .font(theme::semibold(16.0))
-                    .color(theme::GIZ()),
-            );
+            ui_kit::clips_lockup(ui, 18.0, 15.5);
             if !self.entries.is_empty() {
                 ui.add_space(space::M);
                 ui.label(
@@ -720,8 +712,9 @@ impl ClipsLibraryUi {
         let enabled = settings.enabled;
         let hotkey = settings.hotkey_label();
         let length = settings.length_label();
-        ui.add_space(70.0);
+        ui.add_space(42.0);
         ui.vertical_centered(|ui| {
+            ui_kit::beta_tag(ui);
             ui.label(RichText::new(ph::FILM_STRIP).font(theme::body(48.0)).color(theme::NEVOA()));
             ui.add_space(space::M);
             ui.label(RichText::new("Nenhum clipe ainda").font(theme::semibold(18.0)).color(theme::GIZ()));
@@ -761,6 +754,7 @@ impl ClipsLibraryUi {
                 .show(ui, |ui| {
                     ui.set_width(560.0);
                     ui.vertical_centered(|ui| {
+                        ui_kit::beta_tag(ui);
                         ui.label(RichText::new(ph::FILM_STRIP).font(theme::body(46.0)).color(theme::ABAJUR));
                         ui.add_space(space::M);
                         ui.label(RichText::new("Salve seus melhores momentos").font(theme::semibold(24.0)).color(theme::GIZ()));
@@ -1185,7 +1179,7 @@ impl ClipsLibraryUi {
                 ui.set_width(460.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    ui_kit::dialog_title(ui, "Compartilhar clipe");
+                    ui_kit::clips_dialog_title(ui, "Compartilhar clipe");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui_kit::icon_button(ui, ph::X, "Fechar", ui_kit::IconState::Normal)
                             .clicked()
@@ -1434,7 +1428,7 @@ impl ClipsLibraryUi {
             .show(ctx, |ui| {
                 ui.set_width(340.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui_kit::dialog_title(ui, "Renomear clipe");
+                ui_kit::clips_dialog_title(ui, "Renomear clipe");
                 ui.add_space(space::S);
                 ui_kit::field_label(ui, "Nome");
                 let field = ui.add_sized(
@@ -1680,25 +1674,70 @@ pub fn civil(ms: u64) -> (i64, u32, u32) {
 }
 
 impl crate::app::App {
-    /// The sidebar's "Clipes" row, under the direct messages (the place Discord gives it).
-    pub(super) fn clips_sidebar_row(&mut self, ui: &mut egui::Ui) {
+    /// The local clips entry: a compact card above the "você" panel and outside the room list.
+    /// The glowing "Beta" tag sits above the film-strip icon; the card shows selection and focus.
+    pub(super) fn clips_entry(&mut self, ui: &mut egui::Ui) {
         let selected = self.center == crate::app::Center::Clips;
-        ui.add_space(space::XS);
-        let (row, _) = ui_kit::sidebar_row(
-            ui,
-            ui_kit::Row {
-                icon: ph::FILM_STRIP,
-                name: "Clipes",
-                label: "Clipes",
-                selected,
-                unread: false,
-                count: 0,
-                mentions: 0,
-                hover: Some("Os clipes salvos neste computador"),
-                id: Some(egui::Id::new("sidebar_clips")),
-            },
-        );
-        if row.clicked() && !selected {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let fill = if selected {
+                theme::ROW_SELECTED()
+            } else if resp.hovered() {
+                theme::ROW_HOVER()
+            } else {
+                theme::CHAT()
+            };
+            let edge = if selected { theme::ABAJUR } else { theme::RISCO() };
+            let p = ui.painter_at(rect);
+            let r = CornerRadius::same(theme::radius::CARD);
+            p.rect_filled(rect, r, fill);
+            p.rect_stroke(rect, r, Stroke::new(stroke::HAIRLINE, edge), egui::StrokeKind::Inside);
+            if resp.has_focus() {
+                p.rect_stroke(rect, r, Stroke::new(stroke::FOCUS, theme::GIZ()), egui::StrokeKind::Inside);
+            }
+            let icon_x = rect.left() + 27.0;
+            let lit = if selected || resp.hovered() { theme::GIZ() } else { theme::NEVOA_CLARA() };
+            p.text(
+                Pos2::new(icon_x, rect.top() + 37.0),
+                Align2::CENTER_CENTER,
+                ph::FILM_STRIP,
+                theme::body(20.0),
+                lit,
+            );
+            // The tag's visual rect: its halo (at most `BETA_GLOW`) stays inside the card, which
+            // is this painter's clipping rect; the badge sits above the film strip.
+            let tag = Rect::from_center_size(Pos2::new(icon_x, rect.top() + 16.0), ui_kit::beta_tag_size(&p));
+            let wave = ui_kit::beta_wave(ui);
+            ui_kit::paint_beta_tag(&p, tag, wave);
+            let text_x = rect.left() + 58.0;
+            p.text(
+                Pos2::new(text_x, rect.center().y - 8.5),
+                Align2::LEFT_CENTER,
+                "Clipes",
+                theme::semibold(14.5),
+                theme::GIZ(),
+            );
+            p.text(
+                Pos2::new(text_x, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                "Neste computador",
+                theme::body(11.5),
+                theme::NEVOA(),
+            );
+            let arrow = if selected || resp.hovered() { theme::GIZ() } else { theme::NEVOA() };
+            p.text(
+                Pos2::new(rect.right() - 13.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                ph::CARET_RIGHT,
+                theme::body(14.0),
+                arrow,
+            );
+        }
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, "Clipes"));
+        let resp = resp
+            .on_hover_text("Os clipes salvos neste computador (recurso em testes: Beta)")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() && !selected {
             self.center = crate::app::Center::Clips;
             self.clips_lib.request_scan();
         }

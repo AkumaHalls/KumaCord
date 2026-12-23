@@ -59,6 +59,10 @@ pub const REPLY_EXCERPT_MAX_CHARS: usize = 120;
 
 /// `409` answer: the message already has [`REACTIONS_MAX_PER_MESSAGE`] distinct emoji.
 pub const ERR_TOO_MANY_REACTIONS: &str = "too many reactions";
+/// Most pinned messages a channel or a DM can carry (v2.1).
+pub const PINS_MAX: usize = 50;
+/// `409` answer: the channel (or DM) already has [`PINS_MAX`] pinned messages.
+pub const ERR_TOO_MANY_PINS: &str = "too many pins";
 
 /// What the hub's chat knows beyond plain messages ([`crate::ServerEvent::Ready`]'s `chat`;
 /// absent from older hubs).
@@ -73,11 +77,19 @@ pub struct ChatFeatures {
     /// channel). Absent from the JSON when false; older apps ignore it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub private_channels: bool,
+    /// v2.1: editing my own messages (`POST /api/messages/{id}/edit` and the DM route,
+    /// [`crate::ServerEvent::MessageEdited`]). Absent from the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub edit: bool,
+    /// v2.1: pinning messages (`POST /api/messages/{id}/pin`, `GET /api/channels/{id}/pins` and
+    /// the DM routes, [`crate::ServerEvent::MessagePinned`]). Absent from the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pin: bool,
 }
 
 impl ChatFeatures {
     /// Everything this version knows.
-    pub const ALL: ChatFeatures = ChatFeatures { mentions: true, replies: true, reactions: true, private_channels: true };
+    pub const ALL: ChatFeatures = ChatFeatures { mentions: true, replies: true, reactions: true, private_channels: true, edit: true, pin: true };
 }
 
 /// The message a reply answers, as shown above it.
@@ -375,13 +387,15 @@ mod tests {
             mention_everyone: false,
             reply: None,
             reactions: vec![],
+            edited_at_ms: None,
+            pinned: false,
         }
     }
 
     #[test]
     fn a_plain_message_is_byte_identical_to_v070() {
         assert_eq!(serde_json::to_string(&msg()).unwrap(), r#"{"id":9,"channel_id":2,"author":{"id":3,"username":"Tati"},"content":"@Joao olha","created_at_ms":4}"#);
-        let line = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![] };
+        let line = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         assert_eq!(serde_json::to_string(&line).unwrap(), r#"{"id":1,"dm_id":2,"author":{"id":3,"username":"a"},"content":"oi","created_at_ms":4}"#);
         assert_eq!(
             serde_json::to_string(&crate::ClientEvent::SendMessage { channel_id: ChannelId(1), content: "oi".into(), mentions: vec![], reply_to: None, reply_mention: false, mention_everyone: false }).unwrap(),
@@ -450,7 +464,7 @@ mod tests {
         assert!(message.mentions_me(UserId(5)) && message.mentions_me(UserId(7)), "@todos reaches everybody");
         assert!(!message.mentions_me(UserId(3)), "never my own message");
         // A DM reply reads as a plain line in the old app.
-        let line = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: Some(ReplyRef::gone(MessageId(7))), reactions: vec![] };
+        let line = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: Some(ReplyRef::gone(MessageId(7))), reactions: vec![], edited_at_ms: None, pinned: false };
         let json = serde_json::to_string(&ServerEvent::DmMessageCreated { message: line }).unwrap();
         assert!(json.contains(r#""reply":{"id":7,"deleted":true}"#), "{json}");
         assert!(matches!(serde_json::from_str::<v070::ServerEvent>(&json), Ok(v070::ServerEvent::DmMessageCreated { .. })));
@@ -470,8 +484,41 @@ mod tests {
         // `Ready` with the feature flags still parses in the old shape.
         let ready = ServerEvent::Ready { user: User::new(UserId(1), "a"), channels: vec![], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None };
         let json = serde_json::to_string(&ready).unwrap();
-        assert!(json.contains(r#""chat":{"mentions":true,"replies":true,"reactions":true,"private_channels":true}"#), "{json}");
+        assert!(json.contains(r#""chat":{"mentions":true,"replies":true,"reactions":true,"private_channels":true,"edit":true,"pin":true}"#), "{json}");
         assert!(matches!(serde_json::from_str::<v070::ServerEvent>(&json), Ok(v070::ServerEvent::Ready { .. })));
+    }
+
+    #[test]
+    fn edits_pins_and_the_v21_events_round_trip() {
+        let mut m = msg();
+        m.edited_at_ms = Some(9);
+        m.pinned = true;
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""edited_at_ms":9"#) && json.contains(r#""pinned":true"#), "{json}");
+        // An old app skips the unknown fields; the shape still parses.
+        let old: v070::Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.content, "@Joao olha");
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), m);
+        let ev = ServerEvent::MessageEdited { message: m.clone() };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.starts_with(r#"{"type":"message_edited","message":"#), "{json}");
+        assert!(serde_json::from_str::<v070::ServerEvent>(&json).is_err());
+        assert!(matches!(serde_json::from_str::<ServerEvent>(&json), Ok(ServerEvent::MessageEdited { message }) if message == m));
+        let ev = ServerEvent::MessagePinned { channel_id: ChannelId(1), message_id: MessageId(2), pinned: true };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"message_pinned","channel_id":1,"message_id":2,"pinned":true}"#);
+        assert!(serde_json::from_str::<v070::ServerEvent>(&json).is_err());
+        assert!(matches!(serde_json::from_str::<ServerEvent>(&json), Ok(ServerEvent::MessagePinned { channel_id: ChannelId(1), message_id: MessageId(2), pinned: true })));
+        // The feature flags: absent from an older hub and off by default.
+        let f: ChatFeatures = serde_json::from_str(r#"{"mentions":true,"replies":true,"reactions":true}"#).unwrap();
+        assert!(!f.edit && !f.pin && f.mentions);
+        let all = serde_json::to_string(&ChatFeatures::ALL).unwrap();
+        assert!(all.contains(r#""edit":true,"pin":true"#), "{all}");
+        assert_eq!(serde_json::from_str::<ChatFeatures>(&all).unwrap(), ChatFeatures::ALL);
+        // The requests.
+        assert_eq!(serde_json::to_string(&crate::EditMessageRequest { content: "oi".into() }).unwrap(), r#"{"content":"oi"}"#);
+        assert_eq!(serde_json::to_string(&crate::PinMessageRequest { pinned: true }).unwrap(), r#"{"pinned":true}"#);
+        assert_eq!(serde_json::from_str::<crate::PinMessageRequest>("{}").unwrap(), crate::PinMessageRequest { pinned: false });
     }
 
     #[test]

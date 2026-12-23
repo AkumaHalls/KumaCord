@@ -3,7 +3,7 @@
 //! member list on the right), a DM, or the call stage, alone or with a text channel docked beside
 //! it. The center header carries the mode buttons. A child module of `app`.
 
-use eframe::egui::{self, Align, Layout, Margin, RichText};
+use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Sense, Vec2};
 use vox_proto::ChannelKind;
 
 use super::{App, Center, JOIN_UI_LIMIT_SECS};
@@ -76,6 +76,15 @@ impl App {
         }
         self.toast_bar(ui);
         self.banners(ui);
+        // v2.2: the server rail (Discord's leftmost column): "Mensagens diretas" on top, the
+        // server below. Older hubs without DMs keep the plain sidebar.
+        if self.dms.supported {
+            egui::Panel::left("rail")
+                .resizable(false)
+                .exact_size(64.0)
+                .frame(egui::Frame::new().fill(theme::NOITE()))
+                .show(ui, |ui| self.rail_panel(ui));
+        }
         egui::Panel::left("left")
             .default_size(248.0)
             .size_range(200.0..=380.0)
@@ -97,6 +106,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.reaction_picker(&ctx);
         self.delete_message_window(&ctx);
+        self.pins_window(&ctx);
     }
 
     /// "Conexão perdida" and the dismissable notice, across the top (the kit's notice colours and
@@ -170,6 +180,7 @@ impl App {
         let open = self.open_in_center();
         match open {
             Open::Dm(dm) => self.dm_center(ui, dm),
+            Open::DmHome => self.dm_home_center(ui),
             Open::Text(ch) => {
                 let channel = self.channels.iter().find(|c| c.id == ch).cloned();
                 egui::Panel::top("center_head").resizable(false).exact_size(HEADER_H).frame(header_frame()).show(ui, |ui| {
@@ -187,6 +198,10 @@ impl App {
                         if ui_kit::icon_button(ui, ph::USERS, hover, if shown { IconState::On } else { IconState::Normal }).clicked() {
                             self.settings.layout.show_members = !shown;
                             self.save_settings();
+                        }
+                        let pins_here = self.chatx.pins.as_ref().is_some_and(|p| p.target == crate::chat_images::Target::Channel(ch));
+                        if ui_kit::icon_button(ui, ph::PUSH_PIN, "Mensagens fixadas", if pins_here { IconState::On } else { IconState::Normal }).clicked() {
+                            self.toggle_pins(crate::chat_images::Target::Channel(ch));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
@@ -238,6 +253,97 @@ impl App {
                 });
             }
         }
+    }
+
+    /// The "Mensagens diretas" home (the rail's DM button with no conversation picked): a header
+    /// with "Nova mensagem", and in the body the recent conversations as clickable rows (or the
+    /// quiet hint when the list is empty). Discord's `/channels/@me` idea, without its search.
+    fn dm_home_center(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("center_head").resizable(false).exact_size(HEADER_H).frame(header_frame()).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                self.mode_buttons(ui);
+                ui.add_space(6.0);
+                if ui_kit::button(ui, ui_kit::Kind::Secondary, Some(ph::PLUS), "Nova mensagem").clicked() {
+                    self.open_dm_picker();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    header_title(ui, ph::ENVELOPE_SIMPLE, "Mensagens diretas");
+                });
+            });
+        });
+        let Some(me) = self.my_id() else { return };
+        let convs = self.dms.convs.clone();
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CHAT())).show(ui, |ui| {
+            let w = (ui.available_width() - 48.0).clamp(220.0, 460.0);
+            ui.add_space(26.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(ph::CHAT_CIRCLE).font(theme::body(40.0)).color(theme::NEVOA()));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Mensagens diretas").font(theme::display(theme::size::TITLE)).color(theme::GIZ()));
+                ui.add_space(2.0);
+                ui.label(RichText::new("Conversas privadas entre você e outra pessoa.").font(theme::body(13.0)).color(theme::NEVOA()));
+                ui.add_space(10.0);
+                if ui_kit::button(ui, ui_kit::Kind::Primary, Some(ph::PLUS), "Nova mensagem").clicked() {
+                    self.open_dm_picker();
+                }
+            });
+            if convs.is_empty() {
+                return;
+            }
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Conversas recentes").font(theme::semibold(12.0)).color(theme::NEVOA()));
+            });
+            ui.add_space(6.0);
+            let mut pick = None;
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for c in &convs {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                if resp.hovered() || resp.is_pointer_button_down_on() {
+                                    p.rect_filled(rect, theme::radius::ROW, theme::ROW_HOVER());
+                                }
+                                let ctx = ui.ctx().clone();
+                                crate::avatars::draw_avatar(&mut self.avatars.store, &p, &ctx, egui::pos2(rect.left() + 24.0, rect.center().y), 17.0, &c.peer, crate::avatars::Surface::Chat);
+                                let tx = rect.left() + 50.0;
+                                let show_count = c.unread > 0 && !c.blocked;
+                                let count_w = show_count.then(|| super::notify::pill_width(p.layout_no_wrap(super::notify::count_text(c.unread), theme::semibold(11.0), Color32::WHITE).size().x));
+                                let layout = super::notify::row_layout(rect, tx, count_w, false, 0.0);
+                                let lw = layout.name.width().max(1.0);
+                                let mut name = c.peer.shown_name().to_string();
+                                if c.blocked {
+                                    name.push_str(" (bloqueado)");
+                                }
+                                let strong = c.unread > 0 && !c.blocked || resp.hovered();
+                                let name_color = if strong { theme::GIZ() } else { theme::NEVOA_CLARA() };
+                                let name_font = if c.unread > 0 && !c.blocked { theme::semibold(14.0) } else { theme::body(14.0) };
+                                let preview_color = if strong { theme::TEXTO() } else { theme::NEVOA() };
+                                for (text, font, color, dy) in [
+                                    (name, name_font, name_color, 9.0),
+                                    (super::dms::preview_text(c, me), theme::body(12.0), preview_color, 30.0),
+                                ] {
+                                    let g = super::notify::fit_name(&p, &text, font, color, lw);
+                                    p.with_clip_rect(layout.name.intersect(p.clip_rect())).galley(egui::pos2(tx, rect.top() + dy), g, color);
+                                }
+                                super::notify::paint_badges(&p, &layout, c.unread);
+                            }
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                pick = Some(c.id);
+                            }
+                        }
+                    });
+                });
+            });
+            if let Some(dm) = pick {
+                self.select_dm(dm);
+            }
+        });
     }
 
     /// A DM in the center: its header (the person, the call buttons, the options), the note about

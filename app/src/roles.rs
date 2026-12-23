@@ -229,6 +229,12 @@ pub enum AdminCmd {
     Move { user: UserId, channel: ChannelId },
     StopStream { user: UserId },
     DeleteMessage { id: MessageId },
+    /// v2.1: edit a message of my own (the content is sealed on the way out, like a send).
+    EditMessage { channel: ChannelId, id: MessageId, content: String },
+    /// v2.1: pin or unpin a channel message (`DELETE_MESSAGES`; the hub answers `too many pins`).
+    PinMessage { id: MessageId, pinned: bool },
+    /// v2.1: the channel's pinned messages, newest pin first.
+    ChannelPins { channel: ChannelId },
     ListUsers,
     SetRole { user: UserId, role: Role },
     /// v1.1: replace the member's manual badge grants (the whole mask at once).
@@ -306,6 +312,10 @@ pub enum AdminReply {
     CustomRole(CustomRole),
     /// v1.3: the freshly uploaded custom emoji (with its id).
     Emoji(vox_proto::CustomEmoji),
+    /// v2.1: the message the hub edited or pinned (content still sealed on the wire).
+    Message(vox_proto::Message),
+    /// v2.1: the channel's pinned messages (content still sealed on the wire).
+    Pins(Vec<vox_proto::Message>),
 }
 
 /// v1.3: the editor's draft as the wire request (the id lives in the URL).
@@ -330,6 +340,9 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::Move { user, channel } => hub.mod_move(user, channel).await.map(|_| AdminReply::Done),
         C::StopStream { user } => hub.mod_stop_stream(user).await.map(|_| AdminReply::Done),
         C::DeleteMessage { id } => hub.delete_message(id).await.map(|_| AdminReply::Done),
+        C::EditMessage { id, content, .. } => hub.edit_message(id, &content).await.map(AdminReply::Message),
+        C::PinMessage { id, pinned } => hub.pin_message(id, pinned).await.map(AdminReply::Message),
+        C::ChannelPins { channel } => hub.channel_pins(channel).await.map(AdminReply::Pins),
         C::ListUsers => hub.admin_users().await.map(AdminReply::Users),
         C::SetRole { user, role } => hub.set_role(user, role).await.map(|_| AdminReply::Done),
         C::SetBadges { user, flags } => hub.set_badges(user, flags).await.map(|_| AdminReply::Done),
@@ -425,6 +438,20 @@ pub fn admin_error(e: &anyhow::Error) -> String {
         "O nome da categoria precisa ter de 1 a 32 caracteres.".into()
     } else if l.contains("o nome do cargo precisa") {
         "O nome do cargo precisa ter de 1 a 24 caracteres.".into()
+    } else if l.contains("too many pins") {
+        format!("Este canal já tem {} mensagens fixadas. Desafixe uma para fixar outra.", vox_proto::PINS_MAX)
+    } else if l.contains("only the author can edit this message") || l.contains("only your own messages") {
+        "Você só pode editar as suas próprias mensagens.".into()
+    } else if l.contains("only text messages can be edited") {
+        "Só dá para editar mensagens de texto.".into()
+    } else if l.contains("message not found") {
+        "Essa mensagem não existe mais (talvez tenha sido apagada).".into()
+    } else if l.contains("message must be 1-") {
+        "A mensagem precisa ter de 1 a 4000 caracteres.".into()
+    } else if l.contains("no permission: pin messages") {
+        "Seu cargo não permite fixar mensagens.".into()
+    } else if l.contains("http 403") && l.contains(&format!(": {}", vox_proto::ERR_DM_BLOCKED)) {
+        "Não dá: um de vocês bloqueou o outro.".into()
     } else if l.contains("http 403") {
         "Seu cargo não permite isso.".into()
     } else if l.contains("http 404") || l.contains("http 405") {
@@ -847,6 +874,20 @@ impl App {
                 // v1.1: categories changed - update the sidebar categories.
                 self.categories = categories;
             }
+            ServerEvent::MessageEdited { message } => {
+                // v2.1: the edit replaces the line under the same id (order and counters stay).
+                // The chip cache is keyed by the text fingerprint, so its chips rebuild alone.
+                if let Some(slot) = self.logs.get_mut(&message.channel_id).and_then(|log| log.msgs.iter_mut().find(|m| m.id == message.id)) {
+                    *slot = message;
+                }
+            }
+            ServerEvent::MessagePinned { channel_id, message_id, pinned } => {
+                if let Some(m) = self.logs.get_mut(&channel_id).and_then(|log| log.msgs.iter_mut().find(|m| m.id == message_id)) {
+                    m.pinned = pinned;
+                }
+                // An open "Fixadas" panel reloads from the hub (the pin order lives there).
+                self.refresh_pins(crate::chat_images::Target::Channel(channel_id));
+            }
             ServerEvent::Moderated { action, by } => self.on_moderated(action, &by),
             _ => {}
         }
@@ -943,6 +984,16 @@ impl App {
             }
             // v1.3: the emoji form owns its errors (they sit under the fields that caused them).
             AdminCmd::UploadEmoji { .. } | AdminCmd::RenameEmoji { .. } => self.roles.emoji_msg = Some(err),
+            // v2.1: edit and pin answer in the chat's notice (the server window may be open on
+            // another tab); a pins panel open for the channel shows its own error.
+            AdminCmd::EditMessage { channel, id, .. } => self.edit_failed(crate::chat_images::Target::Channel(channel), id.into_inner(), err),
+            AdminCmd::PinMessage { .. } => self.notice = Some(err),
+            AdminCmd::ChannelPins { channel } => {
+                let shown = self.chatx.pins_failed(crate::chat_images::Target::Channel(channel), err.clone());
+                if !shown {
+                    self.notice = Some(err);
+                }
+            }
             _ if self.roles.server_open => self.roles.server_error = Some(err),
             _ => self.notice = Some(err),
         }
@@ -970,6 +1021,22 @@ impl App {
                     self.settings.set_server_personal(&server, &me.username, req.new.is_some());
                     self.save_settings();
                 }
+            }
+            (AdminCmd::EditMessage { channel, id, .. }, AdminReply::Message(m)) => {
+                // The HTTP answer arrives already opened by the backend (the hub keeps it sealed
+                // like a send), so it can replace the line in the log as it is.
+                if let Some(slot) = self.logs.get_mut(&m.channel_id).and_then(|log| log.msgs.iter_mut().find(|x| x.id == m.id)) {
+                    *slot = m;
+                }
+                self.finish_edit(crate::chat_images::Target::Channel(channel), id.into_inner());
+            }
+            (AdminCmd::PinMessage { .. }, AdminReply::Message(_)) => {
+                // The channel's `MessagePinned` broadcast (sent to everybody, me included) is
+                // what marks the line and reloads an open "Fixadas" panel.
+            }
+            (AdminCmd::ChannelPins { channel }, AdminReply::Pins(list)) => {
+                let items = self.channel_pin_items(&list);
+                self.chatx.pins_loaded(crate::chat_images::Target::Channel(channel), items);
             }
             (_, AdminReply::Users(mut list)) => {
                 list.sort_by(|a, b| b.user.role.cmp(&a.user.role).then_with(|| a.user.username.to_lowercase().cmp(&b.user.username.to_lowercase())));
@@ -2892,6 +2959,8 @@ mod tests {
         assert!(admin_error(&e("set password failed: HTTP 401 Unauthorized: wrong personal password")).contains("senha atual"));
         assert!(admin_error(&e("delete channel failed: HTTP 409 Conflict: the last text channel cannot be deleted")).contains("último canal"));
         assert!(admin_error(&e("members failed: HTTP 404 Not Found: ")).contains("versão antiga"));
+        assert!(admin_error(&e("edit message failed: HTTP 403: blocked")).contains("um de vocês bloqueou"));
+        assert!(!admin_error(&e("edit message failed: connection blocked by the firewall")).contains("bloqueou"));
     }
 
     /// The report that started this: a refused create-category (HTTP 400 "Bad Request") fell into

@@ -765,15 +765,20 @@ fn walk(data: &[u8]) -> Result<Vec<TopBox<'_>>> {
             }
             n => (n, 8usize),
         };
-        if size < header || i + size > data.len() {
+        // `size` can be a 64-bit largesize: add it checked so a hostile value cannot wrap
+        // past the bounds test (a 24-byte clip used to panic here with panic = "abort").
+        let Some(end) = i.checked_add(size) else {
+            return bad("box out of bounds");
+        };
+        if size < header || end > data.len() {
             return bad("box out of bounds");
         }
         out.push(TopBox {
             offset: i,
             kind,
-            payload: &data[i + header..i + size],
+            payload: &data[i + header..end],
         });
-        i += size;
+        i = end;
     }
     if i != data.len() {
         return bad("trailing bytes after the last box");
@@ -1115,6 +1120,14 @@ mod tests {
     fn walker_refuses_truncated_and_out_of_bounds() {
         assert!(walk(&[0, 0, 0, 100, b'f', b't', b'y', b'p']).is_err());
         assert!(walk(&[0, 0, 0, 4, b'f', b't', b'y', b'p']).is_err());
+        // A 24-byte clip: a `free` box followed by a largesize box whose size wraps around
+        // when added to its offset (0xFFFFFFFFFFFFFFF8 + 8 == 0).
+        let hostile = [
+            0, 0, 0, 8, b'f', b'r', b'e', b'e', 0, 0, 0, 1, b'f', b'r', b'e', b'e', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xf8,
+        ];
+        assert!(matches!(walk(&hostile), Err(Mp4Error::Bad(ref m)) if m == "box out of bounds"));
+        assert!(read_meta_bytes(&hostile).is_none());
     }
 
     #[test]

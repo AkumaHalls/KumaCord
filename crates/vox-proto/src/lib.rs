@@ -771,25 +771,12 @@ pub struct EditMessageRequest {
     pub content: String,
 }
 
-/// `POST /api/messages/{id}/pin` (v1.1): pin a message.
+/// `POST /api/messages/{id}/pin` (v1.1; v2.1: implemented, and reused by the DM route):
+/// pin (`pinned: true`) or unpin a message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinMessageRequest {
     #[serde(default)]
     pub pinned: bool,
-}
-
-/// `POST /api/messages/{id}/unpin` (v1.1): unpin a message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnpinMessageRequest {
-    #[serde(default)]
-    pub unpinned: bool,
-}
-
-/// `DELETE /api/dms/{dm_id}/messages/{message_id}` (v1.1): delete a DM message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteDMMessageRequest {
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 /// One ban as the admin list tells it (part of [`MemberInfo`], v1.1).
@@ -1209,6 +1196,12 @@ pub struct Message {
     /// Emoji reactions, in the order they were first used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
+    /// When the message was last edited (v2.1): absent when never edited, ignored by older apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<i64>,
+    /// Pinned in its channel (v2.1): absent when not pinned, ignored by older apps.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
 }
 
 /// `POST /api/voice/{channel_id}/join` -> [`VoiceJoinResponse`]
@@ -1338,12 +1331,19 @@ pub struct ServerFeatures {
     /// sidebar's drag-and-drop).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub structure_reorder: bool,
+    /// v2.1: `POST /api/dms/{id}/close` hides a conversation from my list until a new line arrives.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dm_close: bool,
+    /// v2.2: `POST /api/dms/{id}/delete` erases the conversation on my side (history, pins and
+    /// preview) and takes it off my list until a new line arrives; the other side keeps theirs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dm_delete: bool,
 }
 
 impl ServerFeatures {
     /// Everything this version knows.
     pub const ALL: ServerFeatures =
-        ServerFeatures { activity: true, channel_extras: true, structure_reorder: true };
+        ServerFeatures { activity: true, channel_extras: true, structure_reorder: true, dm_close: true, dm_delete: true };
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1460,6 +1460,17 @@ pub enum ServerEvent {
     ReactionChanged { channel_id: ChannelId, message_id: MessageId, emoji: String, user_id: UserId, added: bool },
     /// The same on a DM line: only to the two people of the conversation.
     DmReactionChanged { dm_id: DmId, message_id: DmMessageId, emoji: String, user_id: UserId, added: bool },
+    // ---- edits and pins (v2.1), no protocol bump (older clients log and skip them)
+    /// The author edited a channel message: the message as it is now (with the new content and
+    /// `edited_at_ms`). To everybody who may see the channel.
+    MessageEdited { message: Message },
+    /// `message_id` of `channel_id` was pinned (`pinned: true`) or unpinned. To everybody who may
+    /// see the channel.
+    MessagePinned { channel_id: ChannelId, message_id: MessageId, pinned: bool },
+    /// The author edited a DM line: the line as it is now. Only to the two people.
+    DmMessageEdited { message: DmMessage },
+    /// A DM line was pinned or unpinned. Only to the two people.
+    DmMessagePinned { dm_id: DmId, message_id: DmMessageId, pinned: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,10 +1599,10 @@ mod tests {
     /// what a plain derive would do, and would cost the app its `Ready`).
     #[test]
     fn a_partial_features_object_reads_the_missing_flags_as_off() {
-        assert_eq!(serde_json::to_string(&ServerFeatures::ALL).unwrap(), r#"{"activity":true,"channel_extras":true,"structure_reorder":true}"#);
+        assert_eq!(serde_json::to_string(&ServerFeatures::ALL).unwrap(), r#"{"activity":true,"channel_extras":true,"structure_reorder":true,"dm_close":true,"dm_delete":true}"#);
         assert_eq!(serde_json::to_string(&ServerFeatures { activity: true, ..Default::default() }).unwrap(), r#"{"activity":true}"#);
         assert_eq!(serde_json::to_string(&ServerFeatures::default()).unwrap(), "{}", "nothing set: nothing sent");
-        assert_eq!(serde_json::from_str::<ServerFeatures>(r#"{"activity":true}"#).unwrap(), ServerFeatures { activity: true, channel_extras: false, structure_reorder: false });
+        assert_eq!(serde_json::from_str::<ServerFeatures>(r#"{"activity":true}"#).unwrap(), ServerFeatures { activity: true, ..Default::default() });
         assert_eq!(serde_json::from_str::<ServerFeatures>("{}").unwrap(), ServerFeatures::default());
         // ...and inside the event an older hub's `Ready` does not carry: absent means "no features".
         let ready = ServerEvent::Ready {
@@ -1836,7 +1847,7 @@ mod tests {
             emojis: None,
         };
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&serde_json::to_string(&ready).unwrap()), Ok(v041::ServerEvent::Ready { .. })));
-        let msg = Message { id: MessageId(1), channel_id: ChannelId(1), author: admin.clone(), content: "oi".into(), created_at_ms: 5, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        let msg = Message { id: MessageId(1), channel_id: ChannelId(1), author: admin.clone(), content: "oi".into(), created_at_ms: 5, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         let json = serde_json::to_string(&ServerEvent::MessageCreated { message: msg }).unwrap();
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&json), Ok(v041::ServerEvent::MessageCreated { .. })));
         let resp = LoginResponse { token: "t".into(), user: admin, server_name: "s".into(), device_token: Some("d".into()) };
@@ -1971,7 +1982,7 @@ mod tests {
         let m = VoiceMember { user: u.clone(), channel_id: Some(ChannelId(3)), muted: false, deafened: false, streaming: false, watching: vec![], camera: false, server_muted: false, audio_only: false };
         let json = serde_json::to_string(&ServerEvent::VoiceStateChanged { member: m }).unwrap();
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&json), Ok(v041::ServerEvent::VoiceStateChanged { .. })));
-        let msg = Message { id: MessageId(1), channel_id: ChannelId(2), author: u.clone(), content: "oi".into(), created_at_ms: 3, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![] };
+        let msg = Message { id: MessageId(1), channel_id: ChannelId(2), author: u.clone(), content: "oi".into(), created_at_ms: 3, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         let json = serde_json::to_string(&ServerEvent::MessageCreated { message: msg }).unwrap();
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&json), Ok(v041::ServerEvent::MessageCreated { .. })));
         // `UserUpdated` (the broadcast of a change) is unknown to a v0.4.1 client, which skips it.
@@ -2232,7 +2243,7 @@ mod tests {
         let new: ChatFeatures = serde_json::from_str(&old).unwrap();
         assert!(!new.private_channels && new.mentions);
         // Off: the v0.8 JSON exactly.
-        assert_eq!(serde_json::to_string(&ChatFeatures { private_channels: false, ..ChatFeatures::ALL }).unwrap(), old);
+        assert_eq!(serde_json::to_string(&ChatFeatures { private_channels: false, edit: false, pin: false, ..ChatFeatures::ALL }).unwrap(), old);
     }
 
     #[test]

@@ -17,6 +17,17 @@
 //!   longer than [`DM_MESSAGE_MAX_CHARS`], `403` [`ERR_DM_BLOCKED`], `429` too fast: the same
 //!   ~5 messages per second as the channels, shared with them)
 //! - `POST /api/dms/{id}/messages/{message_id}/delete` -> `OkResponse` (only my own messages)
+//! - `POST /api/dms/{id}/messages/{message_id}/edit` [`DmEditRequest`] -> [`DmMessage`] (v2.1: only
+//!   my own text lines)
+//! - `POST /api/dms/{id}/messages/{message_id}/pin`  [`DmPinRequest`] -> [`DmMessage`] (v2.1: either
+//!   of the two; at most [`crate::chat::PINS_MAX`])
+//! - `GET  /api/dms/{id}/pins`               -> `Vec<DmMessage>`, pinned lines, newest first
+//! - `POST /api/dms/{id}/close`              -> `OkResponse`: hide the conversation from my list
+//!   until a new line arrives or I open it again
+//! - `POST /api/dms/{id}/delete`             -> `OkResponse` (v2.2): erase the conversation on my
+//!   side only — every line up to now leaves my history, pins, preview and unread count, and the
+//!   conversation leaves my list until a new line arrives or I open it again; the other person
+//!   keeps the whole conversation
 //! - `POST /api/dms/{id}/read`               [`DmReadRequest`] -> `OkResponse`
 //! - `POST /api/dms/blocks/{user_id}`        [`DmBlockRequest`] -> `OkResponse`: a blocked person
 //!   can neither message nor call me (and I cannot message them until I unblock)
@@ -167,6 +178,12 @@ pub struct DmMessage {
     /// Emoji reactions (v0.8): absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<crate::Reaction>,
+    /// When the line was last edited (v2.1): absent when never edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<i64>,
+    /// Pinned in its conversation (v2.1): absent when not pinned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -186,6 +203,19 @@ pub struct DmSendRequest {
     /// A line of this conversation this one answers (v0.8; absent when none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<DmMessageId>,
+}
+
+/// `POST /api/dms/{id}/messages/{message_id}/edit`: replace the text of my own line (v2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmEditRequest {
+    pub content: String,
+}
+
+/// `POST /api/dms/{id}/messages/{message_id}/pin`: pin or unpin a line of the conversation (v2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmPinRequest {
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// `POST /api/dms/{id}/read`: everything up to (and including) this message is read.
@@ -282,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_text_message_has_no_kind_and_unknown_kinds_are_tolerated() {
-        let m = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![] };
+        let m = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(json, r#"{"id":1,"dm_id":2,"author":{"id":3,"username":"a"},"content":"oi","created_at_ms":4}"#);
         assert_eq!(serde_json::from_str::<DmMessage>(&json).unwrap(), m);
@@ -308,6 +338,27 @@ mod tests {
         assert_eq!(serde_json::from_str::<CallEndReason>(r#""exploded""#).unwrap(), CallEndReason::Other);
     }
 
+    #[test]
+    fn edits_and_pins_round_trip_and_old_apps_skip_them() {
+        let mut m = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
+        m.edited_at_ms = Some(9);
+        m.pinned = true;
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""edited_at_ms":9"#) && json.contains(r#""pinned":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<DmMessage>(&json).unwrap(), m);
+        let ev = crate::ServerEvent::DmMessageEdited { message: m.clone() };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.starts_with(r#"{"type":"dm_message_edited","message":"#), "{json}");
+        assert!(serde_json::from_str::<crate::ServerEvent>(&json).is_ok());
+        let ev = crate::ServerEvent::DmMessagePinned { dm_id: DmId(2), message_id: DmMessageId(1), pinned: false };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"dm_message_pinned","dm_id":2,"message_id":1,"pinned":false}"#);
+        assert!(serde_json::from_str::<v052::ServerEvent>(&json).is_err());
+        assert_eq!(serde_json::to_string(&DmEditRequest { content: "oi".into() }).unwrap(), r#"{"content":"oi"}"#);
+        assert_eq!(serde_json::to_string(&DmPinRequest { pinned: true }).unwrap(), r#"{"pinned":true}"#);
+        assert_eq!(serde_json::from_str::<DmPinRequest>("{}").unwrap(), DmPinRequest { pinned: false });
+    }
+
     /// The events a v0.5.2 app understands (a subset is enough: an unknown tag fails to parse).
     mod v052 {
         use crate::{Message, UserId};
@@ -325,7 +376,7 @@ mod tests {
     #[test]
     fn the_new_events_are_skipped_by_a_v052_app_and_read_by_a_new_one() {
         use crate::ServerEvent;
-        let msg = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![] };
+        let msg = DmMessage { id: DmMessageId(1), dm_id: DmId(2), author: User::new(UserId(3), "a"), content: "oi".into(), created_at_ms: 4, kind: DmMessageKind::Text, call_secs: 0, attachments: vec![], reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
         let call = DmCall { id: CallId(1), dm_id: DmId(2), caller: User::new(UserId(3), "a"), callee: User::new(UserId(4), "b"), state: CallState::Active, started_at_ms: 3 };
         for ev in [
             ServerEvent::DmMessageCreated { message: msg },

@@ -103,6 +103,10 @@ pub enum Id {
     // DMs
     Block,
     Unblock,
+    /// v2.1: "Fechar conversa" (DM header's menu) — off "Mensagens diretas" until somebody writes.
+    CloseDm,
+    /// v2.2: "Excluir conversa" (DM header's menu) — erases my side's history and asks first.
+    DeleteDm,
     // My own entry
     Presence,
     MuteMic,
@@ -135,6 +139,10 @@ pub struct Facts {
     /// This hub has profile cards (presence, status, "Editar perfil").
     pub profile_ok: bool,
     pub dms_ok: bool,
+    /// v2.1: this hub can close a conversation out of "Mensagens diretas" (`dm_close`).
+    pub dm_close_ok: bool,
+    /// v2.2: this hub can erase a conversation on my side (`dm_delete`).
+    pub dm_delete_ok: bool,
     /// I am in a private call with this person right now.
     pub in_call_with: bool,
     pub blocked: bool,
@@ -347,9 +355,17 @@ fn person_sections(f: &Facts) -> Vec<(Sec, Vec<Row>)> {
         secs.push((Sec::Moderation, vec![Row::Label("Moderação"), off(Id::ModStopStream, NEED_MOD)]));
     }
 
-    // 6. Block (DMs).
+    // 6. Block (DMs). The DM header's own menu also offers "Fechar conversa" (v2.1) and
+    // "Excluir conversa" (v2.2).
     if f.dms_ok {
-        secs.push((Sec::Block, vec![item(if f.blocked { Id::Unblock } else { Id::Block })]));
+        let mut b = vec![item(if f.blocked { Id::Unblock } else { Id::Block })];
+        if f.origin == Origin::Dm && f.dm_close_ok {
+            b.push(item(Id::CloseDm));
+        }
+        if f.origin == Origin::Dm && f.dm_delete_ok {
+            b.push(item(Id::DeleteDm));
+        }
+        secs.push((Sec::Block, b));
     }
     // 7. The id, like Discord's dev-mode item, for everyone.
     secs.push((Sec::Profile, vec![item(Id::CopyId)]));
@@ -424,6 +440,8 @@ pub enum Confirm {
     Disconnect(User),
     SetRole { user: User, role: Role },
     Clear { user: User, what: ModClearProfileRequest, has_bio: bool, has_status: bool, has_name: bool },
+    /// v2.2: "Excluir conversa" erases my side only, so it asks before doing it.
+    DeleteDm(User),
 }
 
 /// What a click on the menu asks for.
@@ -567,6 +585,8 @@ impl App {
             hub_up: self.hub_up,
             profile_ok: self.profile.supported != Some(false),
             dms_ok: !me && !(self.dms.listed && !self.dms.supported),
+            dm_close_ok: self.chatx.server_features.dm_close,
+            dm_delete_ok: self.chatx.server_features.dm_delete,
             in_call_with: self.in_dm_call() && self.dms.voice_dm.and_then(|d| self.dms.conv(d)).is_some_and(|c| c.peer.id == user.id),
             blocked: self.dms.is_blocked(user.id),
             same_room,
@@ -716,6 +736,8 @@ impl App {
             Id::DeleteAccount => plain(ui, ph::TRASH, "Excluir conta...", true),
             Id::Block => plain(ui, ph::PROHIBIT, "Bloquear", true),
             Id::Unblock => plain(ui, ph::CHECK, "Desbloquear", false),
+            Id::CloseDm => plain(ui, ph::X, "Fechar conversa", false),
+            Id::DeleteDm => plain(ui, ph::TRASH, "Excluir conversa...", true),
             Id::MuteMic => plain(ui, ph::MICROPHONE, if f.my_muted { "Desmutar" } else { "Mutar" }, false),
             Id::Deafen => plain(ui, ph::HEADPHONES, if f.my_deafened { "Ouvir de novo" } else { "Ensurdecer" }, false),
             Id::CameraToggle => plain(ui, ph::VIDEO_CAMERA, if f.my_cam_on { "Desligar câmera" } else { "Ligar câmera" }, false),
@@ -923,6 +945,8 @@ impl App {
                 Id::DeleteAccount => self.roles.confirm_delete_account = Some(user.clone()),
                 Id::Block => self.block_user(user, true),
                 Id::Unblock => self.block_user(user, false),
+                Id::CloseDm => self.close_dm(user.id),
+                Id::DeleteDm => self.cmenu.confirm = Some(Confirm::DeleteDm(user.clone())),
                 Id::MuteMic => self.toggle_mute(),
                 Id::Deafen => self.toggle_deafen(),
                 Id::CameraToggle => self.toggle_camera(),
@@ -988,6 +1012,13 @@ impl App {
                 "Fica no registro de moderação.",
                 Kind::Danger,
             ),
+            Confirm::DeleteDm(u) => (
+                "Excluir conversa",
+                "Excluir",
+                format!("Excluir a conversa com {}?", u.shown_name()),
+                "As mensagens e as fixadas somem só para você; a outra pessoa continua com a conversa dela. Não dá para desfazer.",
+                Kind::Danger,
+            ),
         };
         let empty = matches!(&confirm, Confirm::Clear { what, .. } if what.is_empty());
         let answer = ui_kit::confirm(ctx, "menu_confirm", title, yes, kind, !empty, |ui| {
@@ -1020,6 +1051,7 @@ impl App {
                     self.backend.send(Cmd::Profile(ProfileCmd::ModClear { user: user.id, what }));
                 }
             }
+            Confirm::DeleteDm(u) => self.delete_dm(u.id),
         }
     }
 
@@ -1502,6 +1534,46 @@ mod tests {
         // A hub without DMs: no message, call or block — but the mention and the id stay.
         let n = Facts { dms_ok: false, ..f };
         assert_eq!(ids(&rows(&n)), vec![Id::ViewProfile, Id::Mention, Id::CopyUsername, Id::CopyId]);
+    }
+
+    #[test]
+    fn close_dm_is_offered_only_from_the_dm_header_and_when_the_hub_has_it() {
+        let f = base();
+        assert!(!has(&f, Id::CloseDm), "off in every menu without the DM header");
+        let dm = Facts { origin: Origin::Dm, dm_close_ok: true, ..f.clone() };
+        assert!(has(&dm, Id::CloseDm));
+        let r = ids(&rows(&dm));
+        assert!(r.iter().position(|i| *i == Id::Block).unwrap() < r.iter().position(|i| *i == Id::CloseDm).unwrap());
+        // Another origin (member list, chat header, profile card) does not close the conversation.
+        for origin in [Origin::Sidebar, Origin::Online, Origin::Tile, Origin::Chat, Origin::Popout] {
+            assert!(!has(&Facts { origin, ..dm.clone() }, Id::CloseDm), "{origin:?}");
+        }
+        // A hub without `dm_close`: no row even in the DM header.
+        assert!(!has(&Facts { dm_close_ok: false, ..dm }, Id::CloseDm));
+        // A blocked conversation can still be closed.
+        assert!(has(&Facts { blocked: true, ..Facts { origin: Origin::Dm, dm_close_ok: true, ..f } }, Id::CloseDm));
+    }
+
+    #[test]
+    fn delete_dm_is_offered_only_from_the_dm_header_and_when_the_hub_has_it() {
+        let f = base();
+        assert!(!has(&f, Id::DeleteDm), "off in every menu without the DM header");
+        let dm = Facts { origin: Origin::Dm, dm_delete_ok: true, ..f.clone() };
+        assert!(has(&dm, Id::DeleteDm));
+        let r = ids(&rows(&dm));
+        assert!(r.iter().position(|i| *i == Id::Block).unwrap() < r.iter().position(|i| *i == Id::DeleteDm).unwrap());
+        // Another origin (member list, chat header, profile card) does not delete the conversation.
+        for origin in [Origin::Sidebar, Origin::Online, Origin::Tile, Origin::Chat, Origin::Popout] {
+            assert!(!has(&Facts { origin, ..dm.clone() }, Id::DeleteDm), "{origin:?}");
+        }
+        // A hub without `dm_delete`: no row even in the DM header.
+        assert!(!has(&Facts { dm_delete_ok: false, ..dm }, Id::DeleteDm));
+        // A blocked conversation can still be erased on my side.
+        assert!(has(&Facts { blocked: true, ..Facts { origin: Origin::Dm, dm_delete_ok: true, ..f.clone() } }, Id::DeleteDm));
+        // Both DM rows coexist, "Excluir conversa" after "Fechar conversa".
+        let both = Facts { origin: Origin::Dm, dm_close_ok: true, dm_delete_ok: true, ..f };
+        let r = ids(&rows(&both));
+        assert!(r.iter().position(|i| *i == Id::CloseDm).unwrap() < r.iter().position(|i| *i == Id::DeleteDm).unwrap());
     }
 
     #[test]
