@@ -48,7 +48,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::audio::device::{new_voice_apm, AudioIo, MicConfig, MicSink, MicTap, PlaybackConfig};
-use crate::audio::{AlertKind, AudioPrefs, Mixer, NoiseControl, SourceId, UserAudio, VoiceGate, MIX_CHANNELS, MIX_RATE};
+use crate::audio::{AlertKind, AudioPrefs, Mixer, NoiseControl, SoundTag, SourceId, UserAudio, VoiceGate, MIX_CHANNELS, MIX_RATE};
 use crate::audio::sine::SineGenerator;
 use crate::golive::publish::{paced, ProducerThread};
 use crate::golive::camera::{camera_failure_pt, ActiveCamera, CameraOptions, CameraPublication, PreviewFactory};
@@ -1027,10 +1027,38 @@ impl VoiceSession {
     /// false when the clip was not queued: deafened, no open output device, or too many clips at
     /// once.
     pub fn play_sound(&self, clip: &crate::soundboard::SoundPcm) -> bool {
+        self.play_sound_by(clip, crate::audio::NO_TAG)
+    }
+
+    /// [`VoiceSession::play_sound`] for a sound `by` played (their user id), so
+    /// [`VoiceSession::stop_sounds`] can stop it.
+    pub fn play_sound_by(&self, clip: &crate::soundboard::SoundPcm, by: SoundTag) -> bool {
         if self.is_deafened() || !(self.has_playback() || self.inner.headless) {
             return false;
         }
-        self.inner.mixer.play_sound(clip.samples.clone(), clip.channels)
+        self.inner.mixer.play_sound_by(clip.samples.clone(), clip.channels, by)
+    }
+
+    /// Stop (5 ms fade) the soundboard clips `by` played, or all of them (`None`). Returns how
+    /// many were playing.
+    pub fn stop_sounds(&self, by: Option<SoundTag>) -> usize {
+        self.inner.mixer.stop_sounds(by)
+    }
+
+    /// Stop (5 ms fade) only the newest playing copy of `clip` that `by` started (a play the hub
+    /// refused; an older sound of theirs goes on). Returns whether one was playing.
+    pub fn stop_clip(&self, clip: &crate::soundboard::SoundPcm, by: SoundTag) -> bool {
+        self.inner.mixer.stop_clip(&clip.samples, by)
+    }
+
+    /// How much longer the soundboard clips `by` started play here (`None`: none is playing).
+    pub fn sound_left(&self, by: SoundTag) -> Option<std::time::Duration> {
+        self.inner.mixer.sound_left(by)
+    }
+
+    /// Stop the local previews ("Ouvir só aqui") still playing.
+    pub fn stop_previews(&self) -> usize {
+        self.inner.mixer.stop_previews()
     }
 
     /// Hear a clip locally without the room (the "preview" button): like an alert it is not
@@ -1039,7 +1067,7 @@ impl VoiceSession {
         if !(self.has_playback() || self.inner.headless) {
             return false;
         }
-        self.inner.mixer.play_ui(clip.to_stereo(), gain)
+        self.inner.mixer.play_preview(clip.to_stereo(), gain)
     }
 
     /// The soundboard's volume (1.0 = the clip's own level) and personal mute; changes apply to

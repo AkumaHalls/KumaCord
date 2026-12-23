@@ -1305,6 +1305,11 @@ pub enum ClientEvent {
     /// variant with `Error { "invalid event" }`; a client never sends it then, because the
     /// soundboard is hidden when `GET /api/sounds` is `404`.
     PlaySound { sound_id: SoundId },
+    /// v1.1 (no protocol bump): stop the sounds I played, for my voice channel. Only sent to a
+    /// hub whose `SoundPlayed` events carry `stoppable: true` (an older hub would answer the
+    /// unknown variant with `Error { "invalid event" }`). The hub relays it as
+    /// [`ServerEvent::SoundStopped`], at most once per play.
+    StopSound,
 }
 
 /// The exact error text a v0.2.0/v0.2.1 hub sends for an event it cannot parse. A client that
@@ -1418,7 +1423,18 @@ pub enum ServerEvent {
     // ---- soundboard, no protocol bump (older clients log and skip events they do not know)
     /// Someone played a sound in the voice channel `channel_id`: only that channel's members get
     /// this (the player too). Each client plays the clip locally.
-    SoundPlayed { sound_id: SoundId, by: User, channel_id: ChannelId },
+    SoundPlayed {
+        sound_id: SoundId,
+        by: User,
+        channel_id: ChannelId,
+        /// v1.1: this hub relays [`ClientEvent::StopSound`] (absent / false: an older hub; the
+        /// player can then only stop the sound for itself).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stoppable: bool,
+    },
+    /// v1.1: `by` stopped the sounds they played in the voice channel `channel_id` (only that
+    /// channel's members get this, the player too). Older clients log and skip it.
+    SoundStopped { by: UserId, channel_id: ChannelId },
     /// The soundboard changed (upload, rename, delete): the full new list, to everybody.
     SoundsChanged { sounds: Vec<Sound> },
     // ---- direct messages and private calls (see `dm.rs`), no protocol bump. Every one of these
@@ -1638,6 +1654,29 @@ mod tests {
         // Old client events are still understood.
         let old = serde_json::to_string(&v020::ClientEvent::Ping { nonce: 3 }).unwrap();
         assert!(matches!(serde_json::from_str::<ClientEvent>(&old), Ok(ClientEvent::Ping { nonce: 3 })));
+    }
+
+    #[test]
+    fn stop_sound_wire_shape_and_old_shapes() {
+        let stop = serde_json::to_string(&ClientEvent::StopSound).unwrap();
+        assert_eq!(stop, r#"{"type":"stop_sound"}"#);
+        assert!(matches!(serde_json::from_str::<ClientEvent>(&stop), Ok(ClientEvent::StopSound)));
+        // An old hub's enum has no such variant: it answers `Error { "invalid event" }`.
+        assert!(serde_json::from_str::<v020::ClientEvent>(&stop).is_err());
+        // A play without `stoppable` (an older hub) reads as false, and false is skipped on the wire.
+        let id = SoundId("3".into());
+        let old_play = r#"{"type":"sound_played","sound_id":"3","by":{"id":1,"username":"u1"},"channel_id":2}"#;
+        assert_eq!(serde_json::to_string(&ServerEvent::SoundPlayed { sound_id: id.clone(), by: user(1), channel_id: ChannelId(2), stoppable: false }).unwrap(), old_play);
+        assert!(matches!(serde_json::from_str::<ServerEvent>(old_play), Ok(ServerEvent::SoundPlayed { stoppable: false, .. })));
+        let new_play = serde_json::to_string(&ServerEvent::SoundPlayed { sound_id: id, by: user(1), channel_id: ChannelId(2), stoppable: true }).unwrap();
+        assert_eq!(new_play, r#"{"type":"sound_played","sound_id":"3","by":{"id":1,"username":"u1"},"channel_id":2,"stoppable":true}"#);
+        assert!(matches!(serde_json::from_str::<ServerEvent>(&new_play), Ok(ServerEvent::SoundPlayed { stoppable: true, .. })));
+        // v1.1 `SoundStopped`: v1.0 clients log and skip it.
+        let stopped = serde_json::to_string(&ServerEvent::SoundStopped { by: UserId(1), channel_id: ChannelId(2) }).unwrap();
+        assert_eq!(stopped, r#"{"type":"sound_stopped","by":1,"channel_id":2}"#);
+        assert!(matches!(serde_json::from_str::<ServerEvent>(&stopped), Ok(ServerEvent::SoundStopped { by: UserId(1), channel_id: ChannelId(2) })));
+        assert!(serde_json::from_str::<v041::ServerEvent>(&stopped).is_err());
+        assert!(serde_json::from_str::<v041::ServerEvent>(&new_play).is_err(), "old client has no SoundPlayed at all");
     }
 
     /// The wire types exactly as v0.3.0 had them (`watching`, but no `camera`).

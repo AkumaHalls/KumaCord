@@ -2161,7 +2161,7 @@ impl App {
                 ServerEvent::Pong { .. } => {}
                 ServerEvent::Error { error } => self.notice = Some(crate::soundboard::server_error_text(&error)),
                 // The soundboard is handled by the backend, which reports it as `Ev::Sound`.
-                ServerEvent::SoundPlayed { .. } | ServerEvent::SoundsChanged { .. } => {}
+                ServerEvent::SoundPlayed { .. } | ServerEvent::SoundStopped { .. } | ServerEvent::SoundsChanged { .. } => {}
                 // Item 12: deleted messages, channel changes, roles, moderation.
                 ev @ (ServerEvent::MessageDeleted { .. }
                 | ServerEvent::MessageEdited { .. }

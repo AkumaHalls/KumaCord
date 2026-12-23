@@ -2229,6 +2229,7 @@ impl Controller {
                         // (`Account::must_set_password`): the hub checks permissions against
                         // Membro in that state, so the app must not try to turn encryption on.
                         self.e2ee_admin = user.role.can_admin() && !account.as_ref().is_some_and(|a| a.must_set_password);
+                        let ready_user = user.clone();
                         self.out.send(Ev::Hub(ev));
                         // The hub forgot our voice state across the reconnect: announce it again.
                         self.push_voice_state();
@@ -2239,7 +2240,7 @@ impl Controller {
                         self.out.send(Ev::ViewersSupported(true));
                         self.push_watch_state(true);
                         self.watch_heal = !self.watch_set.is_empty();
-                        self.sounds_on_ready();
+                        self.sounds_on_ready(ready_user);
                         // v1.9: publish our key and pull the encryption state of this server.
                         self.e2ee_sync();
                     }
@@ -2284,7 +2285,8 @@ impl Controller {
                         self.out.send(Ev::Hub(ev));
                     }
                     HubEvent::Server(ServerEvent::SoundsChanged { sounds }) => self.sounds_changed(sounds),
-                    HubEvent::Server(ServerEvent::SoundPlayed { sound_id, by, channel_id }) => self.sound_played(sound_id, by, channel_id),
+                    HubEvent::Server(ServerEvent::SoundPlayed { sound_id, by, channel_id, stoppable }) => self.sound_played(sound_id, by, channel_id, stoppable),
+                    HubEvent::Server(ServerEvent::SoundStopped { by, channel_id }) => self.sound_stopped(by, channel_id),
                     HubEvent::Server(ServerEvent::Error { error })
                         if error == WATCH_STATE_REJECTED
                             && self.watch_sent_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) =>
@@ -2296,6 +2298,10 @@ impl Controller {
                         self.out.send(Ev::ViewersSupported(false));
                     }
                     other => {
+                        // The hub refused our play: the clip started at the click stops (v1.1).
+                        if matches!(&other, HubEvent::Server(ServerEvent::Error { error }) if crate::soundboard::is_play_refusal(error)) {
+                            self.sound_refused();
+                        }
                         let heal = self.watch_heal
                             && matches!(&other, HubEvent::Server(ServerEvent::VoiceStateChanged { member })
                                 if member.streaming && member.channel_id == self.voice_channel && self.watch_set.contains(&member.user.id));
@@ -2335,6 +2341,7 @@ impl Controller {
                         }
                     }
                     VoiceEvent::Disconnected { .. } => {
+                        self.sounds_voice_left();
                         self.clear_watch_set();
                         self.streaming = false;
                         self.camera = false;
@@ -2606,6 +2613,7 @@ impl Controller {
             self.cancel_join();
         }
         self.voice_gen += 1;
+        self.sounds_voice_left();
         if let Some(c) = &self.clips {
             c.detach_voice();
         }

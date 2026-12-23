@@ -18,7 +18,7 @@ pub mod voicefx;
 #[cfg(test)]
 mod voicefx_eval;
 
-pub use mixer::{Gain, Mixer, SourceCtl, SourceId, MAX_GAIN, MIX_10MS, MIX_CHANNELS, MIX_RATE};
+pub use mixer::{Gain, Mixer, SoundTag, SourceCtl, SourceId, MAX_GAIN, MIX_10MS, MIX_CHANNELS, MIX_RATE, NO_TAG};
 pub use device::MicTap;
 pub use alerts::AlertKind;
 pub use prefs::{AudioPrefs, UserAudio};
