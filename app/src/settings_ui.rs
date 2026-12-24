@@ -34,7 +34,7 @@ use crate::forms::{self, note, note_colored, row};
 use crate::settings::{AutoDeleteSettings, ClipResolution, Preset};
 use crate::theme::{self, ph, size, space, stroke};
 use crate::ui_kit::{self, IconState, Kind, Size};
-use crate::{meter, ptt};
+use crate::meter;
 use crate::settings::clip_hotkey_conflicts;
 
 /// The sections of the settings window, in the order of the client's own list. The icon rail
@@ -51,6 +51,7 @@ pub enum SettingsPage {
     Accessibility,
     Language,
     Voice,
+    Keybinds,
     Video,
     Chat,
     Notifications,
@@ -97,7 +98,7 @@ impl SettingsGroup {
         match self {
             SettingsGroup::Account => &[SettingsPage::Account, SettingsPage::Profiles, SettingsPage::Privacy, SettingsPage::Devices, SettingsPage::Encryption],
             SettingsGroup::App => &[SettingsPage::Appearance, SettingsPage::Accessibility, SettingsPage::Language, SettingsPage::Clips],
-            SettingsGroup::Voice => &[SettingsPage::Voice, SettingsPage::Video],
+            SettingsGroup::Voice => &[SettingsPage::Voice, SettingsPage::Keybinds, SettingsPage::Video],
             SettingsGroup::Text => &[SettingsPage::Chat, SettingsPage::Notifications],
             SettingsGroup::Advanced => &[SettingsPage::Advanced, SettingsPage::About],
         }
@@ -105,7 +106,7 @@ impl SettingsGroup {
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 15] = [
+    pub const ALL: [SettingsPage; 16] = [
         SettingsPage::Account,
         SettingsPage::Profiles,
         SettingsPage::Privacy,
@@ -115,6 +116,7 @@ impl SettingsPage {
         SettingsPage::Accessibility,
         SettingsPage::Language,
         SettingsPage::Voice,
+        SettingsPage::Keybinds,
         SettingsPage::Video,
         SettingsPage::Chat,
         SettingsPage::Notifications,
@@ -134,6 +136,7 @@ impl SettingsPage {
             SettingsPage::Accessibility => "Acessibilidade",
             SettingsPage::Language => "Idioma",
             SettingsPage::Voice => "Voz",
+            SettingsPage::Keybinds => "Atalhos",
             SettingsPage::Video => "Vídeo",
             SettingsPage::Chat => "Texto e imagens",
             SettingsPage::Notifications => "Notificações",
@@ -164,6 +167,7 @@ impl SettingsPage {
             SettingsPage::Accessibility => "acessibilidade",
             SettingsPage::Language => "idioma",
             SettingsPage::Voice => "voz",
+            SettingsPage::Keybinds => "atalhos",
             SettingsPage::Video => "video",
             SettingsPage::Chat => "texto",
             SettingsPage::Notifications => "notificacoes",
@@ -274,7 +278,7 @@ impl App {
             close |= self.settings_page(ui, content, &mut ch);
         });
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if escape && !self.settings_ui.capturing_key && !self.settings_ui.capturing_clip_key && !egui::Popup::is_any_open(ctx) {
+        if escape && !self.settings_ui.capturing_key && !self.settings_ui.capturing_clip_key && !self.keys.capture_just_ended() && !egui::Popup::is_any_open(ctx) {
             close = true;
         }
         self.apply_settings_changes(ch, devices_before, close);
@@ -452,6 +456,7 @@ impl App {
                     SettingsPage::Accessibility => self.page_accessibility(ui, ch),
                     SettingsPage::Language => self.page_language(ui),
                     SettingsPage::Voice => self.page_voice(ui, ch),
+                    SettingsPage::Keybinds => ch.ptt |= self.page_keybinds(ui),
                     SettingsPage::Video => self.page_video(ui, ch),
                     SettingsPage::Chat => self.page_chat(ui, ch),
                     SettingsPage::Notifications => self.page_notifications(ui, ch),
@@ -498,14 +503,8 @@ impl App {
             self.stop_mic_test();
             self.settings_ui.mic_test_error = None;
             self.settings_ui.open = false;
-            if self.settings_ui.capturing_key {
-                self.settings_ui.capturing_key = false;
-                ptt::cancel_capture();
-                ptt_changed = true;
-            }
-            if self.settings_ui.capturing_clip_key {
-                self.settings_ui.capturing_clip_key = false;
-                ptt::cancel_capture();
+            if self.settings_ui.capturing_key || self.settings_ui.capturing_clip_key || self.keys.capture.is_some() {
+                self.keybinds_settings_closed();
                 ptt_changed = true;
             }
         }
@@ -1022,7 +1021,7 @@ impl App {
                 ch.gate = true;
             }
         });
-        if self.settings.ptt_enabled && self.settings.ptt_vk != 0 {
+        if self.ptt_active() {
             note(ui, "Com push-to-talk ligado, a tecla decide e a sensibilidade não é usada.", false);
         }
     }
@@ -1061,7 +1060,7 @@ impl App {
                 let mut off = false;
                 ui_kit::switch(ui, &mut off, "Usar push-to-talk (tecla global)");
             });
-            note(ui, format!("Push-to-talk: {}. Use o botão do microfone ou a detecção de voz.", crate::platform::SOON_MAC.to_lowercase()), false);
+            note(ui, format!("Push-to-talk: {}. Use o botão do microfone ou a detecção de voz.", crate::platform::SOON_MAC_LC), false);
             if self.settings.ptt_enabled {
                 // (A file from Windows: without the key the microphone would never open.)
                 self.settings.ptt_enabled = false;
@@ -1070,30 +1069,19 @@ impl App {
             return;
         }
         ch.ptt |= toggle(ui, "Push-to-talk", &mut self.settings.ptt_enabled, Some("Usar push-to-talk (tecla global)"));
+        let keys = self.ptt_keys_text();
+        let mut goto = false;
         row(ui, "Tecla", |ui| {
-            let key = if self.settings_ui.capturing_key {
-                "pressione uma tecla...".to_string()
-            } else if self.settings.ptt_name.is_empty() {
-                "(nenhuma)".to_string()
-            } else {
-                self.settings.ptt_name.clone()
-            };
-            ui_kit::pill(ui, &key, if self.settings_ui.capturing_key { theme::MOVEL_HOVER() } else { theme::MOVEL() }, theme::GIZ());
-            if !self.settings_ui.capturing_key && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Alterar").clicked() {
-                self.settings_ui.capturing_key = true;
-                self.sync_ptt_hook();
-                ptt::begin_capture();
-            }
-            if self.settings_ui.capturing_key && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Cancelar").clicked() {
-                self.settings_ui.capturing_key = false;
-                ptt::cancel_capture();
-                ch.ptt = true;
-            }
+            ui_kit::pill(ui, &keys, theme::MOVEL(), theme::GIZ());
+            goto = ui_kit::button_sized(ui, Kind::Secondary, Size::Small, Some(ph::KEYBOARD), "Escolher em Atalhos").clicked();
         });
-        if self.settings.ptt_enabled && self.settings.ptt_vk == 0 {
-            note_colored(ui, "Escolha uma tecla para o push-to-talk funcionar.", false, theme::AVISO());
+        if goto {
+            self.settings_ui.page = SettingsPage::Keybinds;
+        }
+        if self.settings.ptt_enabled && !crate::keybinds::has_ptt(&self.settings.keybinds) {
+            note_colored(ui, "Escolha uma tecla em Atalhos (\"Falar (push-to-talk)\") para o push-to-talk funcionar.", true, theme::AVISO());
         } else {
-            note(ui, "Funciona com o KumaCord em segundo plano (no jogo, por exemplo).", false);
+            note(ui, "Funciona com o KumaCord em segundo plano (no jogo, por exemplo). A tecla fica em Atalhos, com os outros atalhos.", true);
         }
     }
 
@@ -1242,7 +1230,6 @@ impl App {
     /// comes from `settings.clips`; the folder and the keybind go through the backend.
     fn page_clips(&mut self, ui: &mut egui::Ui, ch: &mut Changes) {
         let capturing = self.settings_ui.capturing_clip_key;
-        let ptt_busy = self.settings.ptt_enabled && self.settings.ptt_vk != 0;
         forms::group(ui, "Clipes");
         ch.save |= toggle(
             ui,
@@ -1421,16 +1408,18 @@ impl App {
             ui_kit::pill(ui, &key, if capturing { theme::MOVEL_HOVER() } else { theme::MOVEL() }, theme::GIZ());
             if !capturing && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Alterar").clicked() {
                 self.settings_ui.capturing_clip_key = true;
-                self.sync_ptt_hook();
-                ptt::begin_capture();
+                self.settings_ui.capturing_key = false;
+                self.keys.capture = None;
+                self.sync_keybinds();
+                crate::keybinds::begin_capture();
             }
             if capturing && ui_kit::button_sized(ui, Kind::Secondary, Size::Small, None, "Cancelar").clicked() {
                 self.settings_ui.capturing_clip_key = false;
-                ptt::cancel_capture();
-                self.sync_ptt_hook();
+                crate::keybinds::cancel_capture();
+                self.sync_keybinds();
             }
         });
-        if clip_hotkey_conflicts(self.settings.clips.hotkey_vk, ptt_busy, self.settings.ptt_vk) {
+        if clip_hotkey_conflicts(&self.settings.keybinds, self.settings.clips.hotkey_vk) {
             note_colored(ui, "Esta tecla é a do push-to-talk. Escolha outra para salvar clipes.", false, theme::AVISO());
         } else {
             note(ui, "Funciona com o jogo na frente (Alt + uma tecla).", false);

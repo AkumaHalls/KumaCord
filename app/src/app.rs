@@ -4,7 +4,6 @@
 //! ...); `--autotest` drives those same methods (see `autotest.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, RichText};
@@ -20,7 +19,6 @@ use crate::call::{watch_allowed, watch_limit_text, CallUi, VideoUi, WATCH_PENDIN
 use crate::backend::{Backend, Cmd, Ev, Repaint, VoiceOpts};
 use crate::meter::MeterWatch;
 use crate::previews::{self, PreviewStore};
-use crate::ptt::{self, PttHook, PttMsg};
 use crate::settings::{Preset, Settings, UserAudioPref};
 use crate::theme::ph;
 
@@ -65,6 +63,9 @@ mod home;
 #[path = "settings_ui.rs"]
 pub mod settings_ui;
 pub(crate) use settings_ui::{set_log_dir, SettingsPage};
+/// "Atalhos de teclado" (v1.1): a página, o hook e o que cada atalho faz.
+#[path = "keybinds_ui.rs"]
+pub(super) mod keybinds_ui;
 /// The Go Live source picker window (v1.0, phase 3a).
 #[path = "golive_ui.rs"]
 mod golive_ui;
@@ -410,9 +411,8 @@ pub struct App {
     pub repaint: Repaint,
     pub settings: Settings,
     pub persist: bool,
-    ptt_hook: Option<PttHook>,
-    ptt_tx: std_mpsc::Sender<PttMsg>,
-    ptt_rx: std_mpsc::Receiver<PttMsg>,
+    /// v1.1: keyboard shortcuts — the hook's lifecycle, the bindings page and capture.
+    pub keys: keybinds_ui::KeysUi,
 
     pub screen: Screen,
     pub form: ConnectForm,
@@ -572,7 +572,6 @@ pub struct App {
 
 impl App {
     pub fn new(backend: Backend, repaint: Repaint, mut settings: Settings, persist: bool, auto: Option<Auto>) -> Self {
-        let (ptt_tx, ptt_rx) = std_mpsc::channel();
         // v1.1.9: the field is not an address anymore. Only a pasted invite (or the fixed home)
         // belongs there; an old server address in the settings stays out of the launcher.
         let saved_server = settings.server.clone();
@@ -624,9 +623,7 @@ impl App {
             repaint,
             settings,
             persist,
-            ptt_hook: None,
-            ptt_tx,
-            ptt_rx,
+            keys: Default::default(),
             screen: Screen::Connect,
             form,
             server_name: String::new(),
@@ -723,7 +720,7 @@ impl App {
         }
         app.apply_gate_config();
         app.init_video_encoders();
-        app.sync_ptt_hook();
+        app.keybinds_init();
         // The boot update check (silent; a failure is nothing). Real runs only:
         // an autotest must not touch the network or a live feed.
         if app.persist {
@@ -1209,7 +1206,7 @@ impl App {
     }
 
     pub fn ptt_active(&self) -> bool {
-        self.settings.ptt_enabled && self.settings.ptt_vk != 0
+        self.settings.ptt_enabled && crate::platform::global_ptt() && crate::keybinds::has_ptt(&self.settings.keybinds)
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1617,29 +1614,6 @@ impl App {
             self.settings_ui.noise_fell_back = true;
             self.save_settings();
             self.notice = Some(format!("{ICON_WARN} {NOISE_FALLBACK_TEXT}"));
-        }
-        while let Ok(msg) = self.ptt_rx.try_recv() {
-            if let PttMsg::Captured { vk, name } = msg {
-                if self.settings_ui.capturing_clip_key {
-                    self.settings_ui.capturing_clip_key = false;
-                    self.sync_ptt_hook();
-                    // A clip key that is also the push-to-talk key would eat the call's key.
-                    if crate::settings::clip_hotkey_conflicts(vk, self.ptt_active(), self.settings.ptt_vk) {
-                        self.notice = Some(format!("{} Esta tecla é a do push-to-talk; escolha outra para os clipes.", ICON_WARN));
-                    } else {
-                        self.settings.clips.hotkey_vk = vk;
-                        self.settings.clips.hotkey_name = name;
-                        self.save_settings();
-                    }
-                    continue;
-                }
-                self.settings.ptt_vk = vk;
-                self.settings.ptt_name = name;
-                self.settings_ui.capturing_key = false;
-                ptt::set_key(vk);
-                self.sync_ptt_hook();
-                self.save_settings();
-            }
         }
     }
 
@@ -2444,36 +2418,8 @@ impl App {
         }
     }
 
-    /// The hook runs only while push-to-talk is on (or a key is being captured).
-    pub fn sync_ptt_hook(&mut self) {
-        let want = self.ptt_active() || self.settings_ui.capturing_key || self.settings_ui.capturing_clip_key;
-        if want && self.ptt_hook.is_none() {
-            let tx = self.backend.tx.clone();
-            let ptt_tx = self.ptt_tx.clone();
-            let repaint = self.repaint.clone();
-            self.ptt_hook = PttHook::start(move |m| match m {
-                PttMsg::Down => {
-                    let _ = tx.send(Cmd::PttKey(true));
-                }
-                PttMsg::Up => {
-                    let _ = tx.send(Cmd::PttKey(false));
-                }
-                captured => {
-                    let _ = ptt_tx.send(captured);
-                    repaint.wake();
-                }
-            });
-            if self.ptt_hook.is_none() {
-                tracing::warn!("cannot install the push-to-talk keyboard hook");
-            }
-        } else if !want {
-            self.ptt_hook = None;
-        }
-        ptt::set_key(if self.ptt_active() { self.settings.ptt_vk } else { 0 });
-    }
-
     fn ptt_settings_changed(&mut self) {
-        self.sync_ptt_hook();
+        self.sync_keybinds();
         if self.voice.channel.is_some() {
             let on = self.ptt_active();
             self.backend.send(Cmd::SetPtt(on));
@@ -2614,6 +2560,7 @@ impl eframe::App for App {
         }
         crate::repaint_watch::frame(ctx);
         self.pump_events();
+        self.keybinds_pump();
         self.avatars.store.begin_frame(std::time::Instant::now());
         self.images.store.begin_frame(std::time::Instant::now());
         self.images_tick(ctx);
@@ -2651,6 +2598,7 @@ impl eframe::App for App {
             }
         }
         self.video.want.clear();
+        self.keybinds_frame(ui.ctx());
         // macOS: the new video frames go into their textures before anything is drawn.
         #[cfg(target_os = "macos")]
         self.mac_video_upload(ui.ctx(), frame);
@@ -2709,7 +2657,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.ptt_hook = None;
+        self.keybinds_exit();
         self.clips_player.close();
         self.notify_on_exit();
         self.drop_video();

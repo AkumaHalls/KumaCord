@@ -377,8 +377,8 @@ egui_phosphor::subset! {
             // (clips: the gallery's row, the favorite star on the cards; the player's pause.)
             FILM_STRIP, STAR, PAUSE,
             // (v1.4: the settings navigation: appearance, accessibility, language, devices and the
-            // two account actions.)
-            DEVICES, KEY, PAINT_BRUSH, PERSON_ARMS_SPREAD, SIGN_OUT, TRANSLATE,
+            // two account actions; v1.1: Atalhos, the keyboard icon of its page.)
+            DEVICES, KEY, KEYBOARD, PAINT_BRUSH, PERSON_ARMS_SPREAD, SIGN_OUT, TRANSLATE,
         };
     }
 }

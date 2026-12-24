@@ -198,9 +198,12 @@ impl AutoDeleteSettings {
 }
 
 /// `Alt+<key>` is the clips keybind (Discord's default); push-to-talk needs the bare key, so a
-/// clip key equal to the PTT key would fight it.
-pub fn clip_hotkey_conflicts(vk: u32, ptt_enabled: bool, ptt_vk: u32) -> bool {
-    ptt_enabled && vk != 0 && vk == ptt_vk
+/// clip key equal to the push-to-talk key (bare or Alt+key) would fight it in the same hook.
+pub fn clip_hotkey_conflicts(binds: &[crate::keybinds::Keybind], vk: u32) -> bool {
+    vk != 0
+        && binds.iter().any(|k| {
+            k.action.is_ptt() && k.key.is_set() && k.key.vk == vk && (k.key.mods == 0 || k.key.mods == crate::keybinds::MOD_ALT)
+        })
 }
 
 /// Local clips (Discord's Clips): off until the user accepts the invitation. Everything is
@@ -362,6 +365,11 @@ pub struct Settings {
     pub ptt_enabled: bool,
     pub ptt_vk: u32,
     pub ptt_name: String,
+    /// "Atalhos de teclado" (v1.1): mute, deafen, push-to-talk, leave, Go Live, a sound. Older
+    /// files have none (their push-to-talk key is adopted from `ptt_vk`); an entry this version
+    /// does not understand is skipped, never the whole file.
+    #[serde(default, deserialize_with = "crate::keybinds::de_list")]
+    pub keybinds: Vec<crate::keybinds::Keybind>,
     /// Input sensitivity ("Sensibilidade de entrada"): automatic or manual voice-activity gate.
     pub input_gate: GateConfig,
     /// "Supressão de ruído": Padrão (WebRTC), IA leve (RNNoise, the default) or IA máxima
@@ -481,6 +489,7 @@ impl Default for Settings {
             ptt_enabled: false,
             ptt_vk: 0,
             ptt_name: String::new(),
+            keybinds: Vec::new(),
             input_gate: GateConfig::default(),
             noise_suppression: NoiseLevel::default(),
             voice_fx: VoiceFxConfig::default(),
@@ -1040,10 +1049,43 @@ mod tests {
         assert_eq!(policy.max_age_days, Some(14));
         assert_eq!(policy.scope, vox_client_core::clips::PruneScope::Automatic);
 
-        // Alt+C while push-to-talk owns C: refused.
-        assert!(clip_hotkey_conflicts(0x43, true, 0x43));
-        assert!(!clip_hotkey_conflicts(0x43, false, 0x43));
-        assert!(!clip_hotkey_conflicts(0x43, true, 0x56));
+        // Alt+C while push-to-talk owns C (bare or Alt+C): refused.
+        use crate::keybinds::{Action, Combo, Keybind, MOD_ALT, MOD_CTRL};
+        let ptt = |vk, mods| vec![Keybind { action: Action::PushToTalk, key: Combo::new(vk, mods), key_name: String::new() }];
+        assert!(clip_hotkey_conflicts(&ptt(0x43, 0), 0x43));
+        assert!(clip_hotkey_conflicts(&ptt(0x43, MOD_ALT), 0x43));
+        assert!(!clip_hotkey_conflicts(&ptt(0x43, MOD_CTRL), 0x43));
+        assert!(!clip_hotkey_conflicts(&ptt(0x56, 0), 0x43));
+        assert!(!clip_hotkey_conflicts(&ptt(0, 0), 0));
+        assert!(!clip_hotkey_conflicts(&[], 0x43));
+        let mute = vec![Keybind { action: Action::ToggleMute, key: Combo::new(0x43, 0), key_name: String::new() }];
+        assert!(!clip_hotkey_conflicts(&mute, 0x43), "another action on the key does not clash with the clip key");
+    }
+
+    /// v1.1 shortcuts: an old file (push-to-talk key only) loads with no bindings and its key in
+    /// `ptt_vk`; the bindings survive the file; an older app's reader ignores the new field.
+    #[test]
+    fn shortcuts_load_from_old_files_and_survive_the_file() {
+        use crate::keybinds::{Action, Combo, Keybind, MOD_CTRL};
+        let old: Settings = serde_json::from_str(r#"{"server":"h","ptt_enabled":true,"ptt_vk":86,"ptt_name":"V"}"#).unwrap();
+        assert!(old.keybinds.is_empty());
+        assert_eq!(old.ptt_vk, 86);
+        let mut s = Settings { ptt_enabled: true, ..Default::default() };
+        s.keybinds.push(Keybind { action: Action::ToggleMute, key: Combo::new(0x4D, MOD_CTRL), key_name: "M".into() });
+        s.keybinds.push(Keybind { action: Action::PushToTalk, key: Combo::new(0x56, 0), key_name: "V".into() });
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.keybinds, s.keybinds);
+        // What an app without the field sees: the same file, read by a struct that does not know it.
+        #[derive(serde::Deserialize)]
+        struct OldApp {
+            ptt_enabled: bool,
+        }
+        assert!(serde_json::from_str::<OldApp>(&text).unwrap().ptt_enabled);
+        // A broken shortcut list does not cost the rest of the settings.
+        let bad: Settings = serde_json::from_str(r#"{"username":"ana","keybinds":[{"action":{"kind":"from_the_future"}}]}"#).unwrap();
+        assert_eq!(bad.username, "ana");
+        assert!(bad.keybinds.is_empty());
     }
 
     /// The five in-game integrations are on by default and follow their own switches; the master

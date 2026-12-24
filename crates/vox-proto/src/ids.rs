@@ -631,6 +631,12 @@ impl SoundId {
     }
 }
 
+impl Default for SoundId {
+    fn default() -> Self {
+        Self(String::new())
+    }
+}
+
 impl From<String> for SoundId {
     fn from(name: String) -> Self {
         Self(name)
