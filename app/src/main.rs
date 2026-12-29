@@ -44,6 +44,7 @@ mod settings;
 mod soundboard;
 mod soundtrim;
 mod sources;
+mod stream_cards;
 mod theme;
 mod tray;
 mod ui_kit;

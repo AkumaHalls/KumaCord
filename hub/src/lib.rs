@@ -32,6 +32,7 @@ pub mod profile;
 pub mod serve;
 pub mod sounds;
 pub mod state;
+pub mod stream_preview;
 pub mod util;
 pub mod video;
 pub mod voice_guard;

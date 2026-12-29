@@ -1133,6 +1133,16 @@ impl App {
             &mut self.settings.show_self_preview,
             Some("Desligado: sua transmissão não mostra imagem para você (só \"Ao vivo\" e quantas pessoas assistem) e a captura libera a memória da prévia, na RAM e na GPU. Quem assiste não muda."),
         );
+        row(ui, "Prévia para os outros", |ui| {
+            if ui
+                .checkbox(&mut self.settings.share_hover_preview, "Prévia da minha transmissão ao passar o mouse")
+                .on_hover_text("Quem passar o mouse sobre a sua transmissão vê uma imagem pequena do que você transmite, atualizada de tempos em tempos, e o nome do app ou jogo. Desligado: nenhuma imagem sai do seu computador e a que estiver no servidor é apagada.")
+                .changed()
+            {
+                self.backend.send(Cmd::StreamPreviewUpload(self.settings.share_hover_preview));
+                ch.save = true;
+            }
+        });
         forms::divider(ui);
         forms::group(ui, "Assistir transmissões");
         if toggle(ui, "Janela", &mut self.settings.stream_popout, Some("Desligado: a transmissão aparece dentro do KumaCord, na chamada.")) {

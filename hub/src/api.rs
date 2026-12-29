@@ -94,6 +94,9 @@ pub fn router(state: AppState) -> Router {
         // profile pictures
         .route("/api/me/avatar", put(avatar::put_avatar).delete(avatar::delete_avatar).layer(DefaultBodyLimit::max(AVATAR_MAX_UPLOAD_BYTES)))
         .route("/api/users/{id}/avatar", get(avatar::get_avatar))
+        // Go Live hover previews (v1.1, `stream_preview.rs`)
+        .route("/api/me/stream-preview", put(crate::stream_preview::put).delete(crate::stream_preview::delete).layer(DefaultBodyLimit::max(STREAM_PREVIEW_MAX_BODY)))
+        .route("/api/users/{id}/stream-preview", get(crate::stream_preview::get))
         .route("/api/mod/users/{id}/remove-avatar", post(avatar::remove_avatar))
         // profile banners (`banner.rs`)
         .route("/api/me/banner", put(banner::put_banner).delete(banner::delete_banner).layer(DefaultBodyLimit::max(BANNER_MAX_UPLOAD_BYTES)))

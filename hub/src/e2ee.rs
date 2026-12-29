@@ -28,6 +28,24 @@ use crate::util::now_ms;
 /// `server_meta` key that says the hub key exists.
 pub const META_ENABLED: &str = "e2ee";
 
+/// Whether the server's end-to-end encryption is on (`server_meta['e2ee'] = "1"`). On a database
+/// error, assume it is on: a clear picture is never kept by accident.
+pub async fn enabled(s: &AppState) -> bool {
+    s.db
+        .call(|c| {
+            match c.query_row("SELECT value FROM server_meta WHERE key = ?1", [META_ENABLED], |r| r.get::<_, String>(0)) {
+                Ok(v) => Ok(v == "1"),
+                // Genuinely off: the row does not exist. Any other query error (corruption, disk
+                // full) propagates, so the `unwrap_or(true)` below fails CLOSED — on an E2EE server
+                // a clear picture is never kept by accident.
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .unwrap_or(true)
+}
+
 /// `server_meta` key with the generation of that key: a random number drawn when encryption was
 /// turned on. It is not derived from the key (the hub never sees the key): it only lets a client
 /// that kept a key from an older life of this hub notice that the key it holds is dead.

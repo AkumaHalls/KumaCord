@@ -53,7 +53,7 @@ use crate::audio::sine::SineGenerator;
 use crate::golive::publish::{paced, ProducerThread};
 use crate::golive::camera::{camera_failure_pt, ActiveCamera, CameraOptions, CameraPublication, PreviewFactory};
 use crate::golive::encoders;
-use crate::golive::{AUDIO_ONLY_TRACK_NAME, ActiveShare, ShareOptions, SharePreview, SharePublication, ShareSource, SwitchReport, SwitchRequest, TileStyle, VideoPath, Viewer, ViewerNotice, ViewerStream, SELF_SHARE_KEY};
+use crate::golive::{AUDIO_ONLY_TRACK_NAME, ActiveShare, ShareOptions, SharePreview, SharePublication, ShareSnapshots, ShareSource, SwitchReport, SwitchRequest, TileStyle, VideoPath, Viewer, ViewerNotice, ViewerStream, SELF_SHARE_KEY};
 use livekit::webrtc::audio_frame::AudioFrame;
 use crate::stats::{Direction, EncodedFeedback, StreamCounters, StreamEntry};
 
@@ -502,6 +502,10 @@ struct Inner {
     share_preview_cfg: Mutex<vox_capture::PreviewConfig>,
     /// Frames of our own Go Live preview (stats).
     share_preview_counters: Arc<StreamCounters>,
+    /// Hover preview snapshot tap (v1.1): set while our Go Live preview is open.
+    share_snapshots: Mutex<Option<ShareSnapshots>>,
+    /// The room's media is end-to-end encrypted (v1.9): the conversation key was given at connect.
+    e2ee: bool,
     /// Camera tiles are on screen (call view shown, app not minimized).
     cams_visible: AtomicBool,
     /// People whose camera I chose to hide ("Ocultar câmera para mim"): paused at the SFU like
@@ -639,6 +643,8 @@ impl VoiceSession {
             self_view_counters: Arc::new(StreamCounters::default()),
             share_preview_cfg: Mutex::new(vox_capture::PreviewConfig::default()),
             share_preview_counters: Arc::new(StreamCounters::default()),
+            share_snapshots: Mutex::new(None),
+            e2ee: cfg.e2ee_key.is_some(),
             cams_visible: AtomicBool::new(true),
             cams_hidden: Mutex::new(Default::default()),
             remote_cams: Mutex::new(HashMap::new()),
@@ -1231,6 +1237,18 @@ impl VoiceSession {
         info!(on = cfg.on, fps = cfg.fps, max = format!("{}x{}", cfg.max_width, cfg.max_height), "share preview settings");
     }
 
+    /// Whether this room's media is end-to-end encrypted (v1.9: the conversation key was given
+    /// at connect). Hover previews stay inside the encryption in such a room.
+    pub fn is_e2ee(&self) -> bool {
+        self.inner.e2ee
+    }
+
+    /// The running share's snapshot tap for hover previews (v1.1). Present while our Go Live
+    /// preview tile is open (the native viewer); `None` means there is no capture tap to ask.
+    pub fn share_snapshots(&self) -> Option<ShareSnapshots> {
+        self.inner.share_snapshots.lock().clone()
+    }
+
     /// Turn our camera on (replaces a running one, e.g. another device or quality). Independent
     /// of Go Live. The error is Portuguese, ready to show. While the camera tiles are visible,
     /// the self-view (viewer tile [`SELF_CAMERA_KEY`], mirrored) gets small preview frames.
@@ -1808,10 +1826,13 @@ impl Inner {
             Ok(v) if v.is_native() => v.open_tile(SELF_SHARE_KEY, TileStyle { mirror: false, fill: false }, self.viewer_tx.clone()),
             _ => return None,
         };
-        Some(SharePreview::new(stream, self.share_preview_counters.clone(), *self.share_preview_cfg.lock()))
+        let preview = SharePreview::new(stream, self.share_preview_counters.clone(), *self.share_preview_cfg.lock());
+        *self.share_snapshots.lock() = Some(preview.snapshots());
+        Some(preview)
     }
 
     fn close_share_preview(&self) {
+        self.share_snapshots.lock().take();
         if let Ok(v) = Viewer::get() {
             if v.is_native() {
                 v.close(SELF_SHARE_KEY);

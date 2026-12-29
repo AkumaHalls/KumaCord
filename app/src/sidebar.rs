@@ -1187,7 +1187,10 @@ impl App {
                 (false, false, true, false) => "Entre neste canal de voz para ouvir",
                 (false, false, false, false) => "Entre neste canal de voz para assistir",
             };
-            let live = live.on_hover_text(hover);
+            // v1.1: with a hub that keeps previews, a resting pointer gets the hover card (the
+            // still picture and what is streamed) instead of the plain tooltip.
+            let carded = !audio_only && self.stream_hover(ui, "sidebar", r, live.hovered(), &m.user, Some(hover));
+            let live = if carded { live } else { live.on_hover_text(hover) };
             if !me && live.clicked() {
                 if watching {
                     self.unwatch(&key);
@@ -1496,8 +1499,10 @@ impl App {
         painter.circle(center + Vec2::splat(ONLINE_AVATAR / 2.0 * 0.72), 5.0, crate::profile::presence_color(presence), egui::Stroke::new(2.0, bg));
         let mut x = rect.right() - 8.0;
         let mut voice_rect = None;
+        // v1.1: someone live shows it here too (the hover card works from this list as well).
+        let live = self.voice_members.get(&u.id).is_some_and(|m| m.streaming && !m.audio_only && m.channel_id.is_some());
         if in_voice {
-            voice_rect = Some(icon_at(&painter, &mut x, cy, super::ICON_VOICE, theme::NEVOA()));
+            voice_rect = Some(if live { icon_at(&painter, &mut x, cy, ph::SCREENCAST, theme::AO_VIVO) } else { icon_at(&painter, &mut x, cy, super::ICON_VOICE, theme::NEVOA()) });
         }
         let mut local = None;
         if with_me {
@@ -1551,7 +1556,11 @@ impl App {
             painter.galley(Pos2::new(text_left, cy - name_h / 2.0), name, color);
         }
         if let Some(r) = voice_rect {
-            ui.interact(r, ui.id().with(("in_voice", u.id)), Sense::hover()).on_hover_text("Em um canal de voz");
+            let hit = ui.interact(r.expand(3.0), ui.id().with(("in_voice", u.id)), Sense::hover());
+            let carded = live && self.stream_hover(ui, "online", r, hit.hovered(), u, Some("Ao vivo em um canal de voz"));
+            if !carded {
+                hit.on_hover_text(if live { "Ao vivo em um canal de voz" } else { "Em um canal de voz" });
+            }
         }
         if let Some((r, t)) = local {
             ui.interact(r, ui.id().with(("local", u.id)), Sense::hover()).on_hover_text(t);

@@ -391,6 +391,11 @@ pub struct Settings {
     /// small picture of what I share. Off tears the preview tap down completely (no second
     /// video processor, no staging textures). Older files get the default (on).
     pub show_self_preview: bool,
+    /// "Prévia da minha transmissão ao passar o mouse" (v1.1): while I am live, a small still
+    /// picture of what I share (and the app's name and icon) goes to the server for the hover
+    /// cards. Off: nothing is sent, and a picture already there is dropped. Older files get the
+    /// default (on, as in Discord).
+    pub share_hover_preview: bool,
     /// Camera to use (`vox_capture::CameraInfo::id`); `None` = the first camera.
     pub camera_device: Option<String>,
     /// Its name, to find it again if the id changed (plugged into another USB port).
@@ -484,6 +489,7 @@ impl Default for Settings {
             preset: Preset::default(),
             share_audio: true,
             share_smooth: false,
+            share_hover_preview: true,
             intro: true,
             intro_sound: true,
             ptt_enabled: false,
@@ -1128,6 +1134,10 @@ mod tests {
         let off = Settings { show_self_preview: false, ..Default::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.show_self_preview);
+        // The hover previews of my live are on by default too (v1.1).
+        assert!(Settings::default().share_hover_preview, "hover previews of my live are on in older files");
+        assert!(old.share_hover_preview);
+        assert!(!serde_json::from_str::<Settings>(r#"{"share_hover_preview":false}"#).unwrap().share_hover_preview);
     }
 
     #[test]

@@ -158,13 +158,12 @@ pub fn derive_wrap_key(shared: &[u8; 32], from: &[u8; 32], to: &[u8; 32]) -> [u8
     derive(shared, &salt, b"wrap")
 }
 
-/// Seal `plaintext` for `key`, binding it to `aad` (the conversation and the author).
-pub fn seal(key: &[u8; 32], aad: &[u8], plaintext: &str) -> String {
+fn seal_payload(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
     let mut nonce = [0u8; NONCE_LEN];
     SystemRandom::new().fill(&mut nonce).expect("OS randomness");
     let unbound = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).expect("32-byte key");
     let key = aead::LessSafeKey::new(unbound);
-    let mut body = plaintext.as_bytes().to_vec();
+    let mut body = plaintext.to_vec();
     key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut body)
         .expect("seal");
     let mut payload = Vec::with_capacity(1 + NONCE_LEN + body.len());
@@ -174,8 +173,7 @@ pub fn seal(key: &[u8; 32], aad: &[u8], plaintext: &str) -> String {
     format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(payload))
 }
 
-/// Open a sealed message. `None` for a wrong key, a tampered body or another conversation.
-pub fn open(key: &[u8; 32], aad: &[u8], content: &str) -> Option<String> {
+fn open_payload(key: &[u8; 32], aad: &[u8], content: &str) -> Option<Vec<u8>> {
     let payload = URL_SAFE_NO_PAD.decode(content.trim().strip_prefix(SEALED_PREFIX)?).ok()?;
     if payload.len() < 1 + NONCE_LEN + TAG_LEN || payload[0] != VERSION {
         return None;
@@ -185,10 +183,31 @@ pub fn open(key: &[u8; 32], aad: &[u8], content: &str) -> Option<String> {
     let key = aead::LessSafeKey::new(unbound);
     let mut body = payload[1 + NONCE_LEN..].to_vec();
     let plain = key.open_in_place(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut body).ok()?;
-    String::from_utf8(plain.to_vec()).ok()
+    Some(plain.to_vec())
 }
 
-/// `true` when the stored content is a sealed message (as opposed to old plain text).
+/// Seal `plaintext` for `key`, binding it to `aad` (the conversation and the author).
+pub fn seal(key: &[u8; 32], aad: &[u8], plaintext: &str) -> String {
+    seal_payload(key, aad, plaintext.as_bytes())
+}
+
+/// Open a sealed message. `None` for a wrong key, a tampered body or another conversation.
+pub fn open(key: &[u8; 32], aad: &[u8], content: &str) -> Option<String> {
+    String::from_utf8(open_payload(key, aad, content)?).ok()
+}
+
+/// Seal arbitrary bytes (a Go Live hover picture, v1.1): the same envelope as [`seal`], sent
+/// verbatim in `StreamPreviewUpload.jpeg` on an end-to-end encrypted server.
+pub fn seal_bytes(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
+    seal_payload(key, aad, plaintext)
+}
+
+/// Open a sealed byte payload. `None` for a wrong key, a tampered body or another context.
+pub fn open_bytes(key: &[u8; 32], aad: &[u8], content: &str) -> Option<Vec<u8>> {
+    open_payload(key, aad, content)
+}
+
+/// `true` when `content` is a sealed envelope (any payload kind).
 pub fn is_sealed(content: &str) -> bool {
     content.trim_start().starts_with(SEALED_PREFIX)
 }
@@ -206,6 +225,12 @@ pub fn channel_aad(channel: i64, author: i64) -> Vec<u8> {
 /// Same for a direct message.
 pub fn dm_aad(dm: i64, author: i64) -> Vec<u8> {
     format!("kc1|dm|{dm}|{author}").into_bytes()
+}
+
+/// Associated data of a sealed Go Live hover picture (v1.1): the room it is streamed to and the
+/// streamer. The hub cannot open it; a viewer holding the channel media key can.
+pub fn stream_preview_aad(channel: i64, user: i64) -> Vec<u8> {
+    format!("kc1|stream_preview|channel|{channel}|{user}").into_bytes()
 }
 
 // ------------------------------------------------------------ attachments (v1.9.1)
@@ -380,5 +405,27 @@ mod tests {
         let sealed = seal(&key, &aad(), &text);
         assert!(sealed.chars().count() < 4000, "{} chars", sealed.chars().count());
         assert_eq!(open(&key, &aad(), &sealed).as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
+    fn sealed_bytes_round_trip_and_bind_the_room_and_streamer() {
+        let key = new_server_key();
+        let jpeg: Vec<u8> = (0..3000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let aad = stream_preview_aad(12, 5);
+        let sealed = seal_bytes(&key, &aad, &jpeg);
+        assert!(sealed.starts_with(SEALED_PREFIX));
+        assert!(is_sealed(&sealed));
+        assert_eq!(open_bytes(&key, &aad, &sealed).as_deref(), Some(&jpeg[..]));
+        // Wrong key, another room or another streamer: never opens.
+        assert_eq!(open_bytes(&new_server_key(), &aad, &sealed), None);
+        assert_eq!(open_bytes(&key, &stream_preview_aad(13, 5), &sealed), None);
+        assert_eq!(open_bytes(&key, &stream_preview_aad(12, 6), &sealed), None);
+        // A text envelope does not open as bytes in another context, and vice versa.
+        let text = seal(&key, &channel_aad(12, 5), "oi");
+        assert_eq!(open_bytes(&key, &aad, &text), None);
+        let mut tampered = sealed.clone().into_bytes();
+        let last = tampered.len() - 2;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        assert_eq!(open_bytes(&key, &aad, &String::from_utf8(tampered).unwrap()), None);
     }
 }

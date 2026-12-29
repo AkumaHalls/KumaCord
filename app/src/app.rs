@@ -440,6 +440,8 @@ pub struct App {
     pub sidebar_rows: Vec<notify::DrawnRow>,
     /// Link-preview cards under chat messages (item 10).
     pub previews: PreviewStore,
+    /// Go Live hover cards (v1.1, `stream_cards.rs`).
+    pub stream_cards: crate::stream_cards::StreamCards,
     /// Profile pictures: the cache of what the hub sent, and the settings section.
     pub avatars: crate::avatars::Avatars,
     /// The badge textures (decoded once per badge, tiny; `badges.rs`, v1.1).
@@ -647,6 +649,7 @@ impl App {
             sidebar_drag: None,
             sidebar_drop: None,
             previews: PreviewStore::default(),
+            stream_cards: Default::default(),
             avatars: Default::default(),
             badges: Default::default(),
             emoji: Default::default(),
@@ -729,6 +732,8 @@ impl App {
         // The camera list tells which camera "Padrão" is, so its saved setup is found even when
         // the settings were never opened.
         app.backend.send(Cmd::ListCameras);
+        // Whether my live's still picture may go to the server (before any Go Live can start).
+        app.backend.send(Cmd::StreamPreviewUpload(app.settings.share_hover_preview));
         app
     }
 
@@ -1758,6 +1763,7 @@ impl App {
                 self.chat_on_history(target);
             }
             Ev::Avatar(ev) => self.on_avatar_event(ev),
+            Ev::StreamCard(ev) => self.on_stream_card_event(ev),
             Ev::EmojiImages(images) => {
                 for (id, bytes) in images {
                     self.emoji_textures.insert_custom(id, &bytes);

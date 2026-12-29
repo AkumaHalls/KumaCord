@@ -24,10 +24,12 @@ mod dms;
 mod invites;
 mod profile;
 mod sounds;
+mod stream_preview;
 pub use attachments::{AttachmentsReply, SealedUpload, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_CLIP_DOWNLOAD_BYTES};
 pub use dms::DmsReply;
 pub use profile::ProfileReply;
 pub use sounds::{HttpStatusError, SoundsReply, MAX_SOUND_DOWNLOAD_BYTES};
+pub use stream_preview::{PreviewPicture, StreamPreviewData, StreamPreviewReply, UploadReply, MAX_STREAM_PREVIEW_ANSWER};
 
 /// A thumbnail is at most 400x225 JPEG (a few tens of KB); anything much bigger is not from a
 /// hub that follows the contract, and is not loaded.

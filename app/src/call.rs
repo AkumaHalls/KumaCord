@@ -1098,6 +1098,10 @@ impl App {
                     self.watch(&key);
                 }
             }
+            // v1.1: resting the pointer on a live not watched yet shows its still picture.
+            let hint = if same { "Clique em Assistir para ver ao vivo" } else { "Entre neste canal de voz para assistir" };
+            let hovered = base.hovered() && !base.is_pointer_button_down_on();
+            self.stream_hover(ui, "card", content, hovered, &m.user, Some(hint));
             if base.clicked() {
                 self.toggle_pin(tile.key);
             }

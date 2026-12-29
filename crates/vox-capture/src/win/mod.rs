@@ -1,6 +1,7 @@
 //! Windows implementation: shared helpers + target enumeration.
 
 mod adapters;
+mod app;
 mod audio;
 pub mod bench;
 mod camctl;
@@ -13,6 +14,7 @@ mod preview;
 mod thumb;
 mod video;
 
+pub use app::window_app;
 pub use audio::{start_audio, AudioInner};
 pub use camera::{camera_diagnostics, list_camera_formats, list_cameras, start_camera, CameraInner, CameraOutput};
 pub use dshow::camera_property_pages;

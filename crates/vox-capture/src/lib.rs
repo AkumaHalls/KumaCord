@@ -1326,6 +1326,36 @@ pub fn window_icon(hwnd: isize, max_size: u32) -> Result<RgbaImage> {
     imp::window_icon(hwnd, max_size)
 }
 
+/// What a window's program is (v1.1 hover previews, see `vox_proto::stream_preview`): its
+/// display name (version-resource FileDescription, else ProductName, else the exe's stem) and
+/// whether it looks like a game. `None` when the window or its process cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowAppInfo {
+    pub name: String,
+    pub is_game: bool,
+}
+
+/// What a window's program is: display name and game guess. `None` when the window or its
+/// process cannot be read.
+pub fn window_app(hwnd: isize) -> Option<WindowAppInfo> {
+    imp::window_app(hwnd)
+}
+
+/// Whether a program looks like a game: a known packaging convention (Unreal's
+/// `-Win64-Shipping`) or a game runtime / install root next to its exe (Unity, Steam, ...). A
+/// cheap local heuristic: it only picks the "Jogo" label of the hover card.
+pub fn looks_like_game(name: &str, exe: &str) -> bool {
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_ascii_lowercase();
+    let stem = file.strip_suffix(".exe").unwrap_or(&file);
+    // Unreal Engine packaged builds: `<Game>-Win64-Shipping.exe`, `-WinGDK-Shipping`, ...
+    if stem.ends_with("-shipping") {
+        return true;
+    }
+    // Unreal ships the display name too for some launchers; only trust the explicit token.
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("-win64-shipping")
+}
+
 // ---------- Privacy permissions (macOS) ----------
 //
 // macOS asks the person before an app may record the screen (and the sound of other apps, which
@@ -1477,6 +1507,9 @@ mod imp {
     }
     pub fn window_icon(_: isize, _: u32) -> Result<RgbaImage> {
         unsupported()
+    }
+    pub fn window_app(_: isize) -> Option<WindowAppInfo> {
+        None
     }
 
     #[derive(Clone)]

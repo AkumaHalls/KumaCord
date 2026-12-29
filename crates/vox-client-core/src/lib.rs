@@ -21,7 +21,7 @@ pub mod testmode;
 pub mod token;
 pub mod voice;
 
-pub use golive::{ShareOptions, ShareSource};
+pub use golive::{ShareOptions, ShareSnapshots, ShareSource};
 pub use clips::{ClipEvent, ClipTarget, ClipsConfig, ClipsService, ClipsStats, StartError};
 pub use hub::{HubClient, HubEvent, HubSender};
 pub use audio::{AlertKind, GateConfig, GateMode, MicTap, MicTest, MicTestConfig, NoiseControl, NoiseLevel, UiPlayer, UserAudio, VoiceEffect, VoiceFxConfig, VoiceGate};

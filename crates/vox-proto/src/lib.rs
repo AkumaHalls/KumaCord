@@ -20,6 +20,7 @@ mod invite;
 mod names;
 mod profile;
 mod sound;
+mod stream_preview;
 pub use attachment::*;
 pub use chat::*;
 pub use dm::*;
@@ -29,6 +30,7 @@ pub use invite::*;
 pub use names::*;
 pub use profile::*;
 pub use sound::*;
+pub use stream_preview::*;
 
 /// Bump when a breaking change is made to any type in this crate.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -1390,6 +1392,11 @@ pub enum ServerEvent {
         /// ignores it and keeps the v1.1 behaviour.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         features: Option<ServerFeatures>,
+        /// v1.1 (KumaCord): the hub keeps Go Live hover previews (`PUT /api/me/stream-preview`,
+        /// `GET /api/users/{id}/stream-preview`, see [`stream_preview`]). Absent / false: an
+        /// older hub, the app neither uploads nor asks.
+        #[serde(default, skip_serializing_if = "is_false")]
+        stream_previews: bool,
     },
     MessageCreated { message: Message },
     UserOnline { user: User },
@@ -1599,7 +1606,7 @@ mod tests {
         let ev = ServerEvent::VoiceStateChanged { member: m.clone() };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(matches!(serde_json::from_str::<v020::ServerEvent>(&json), Ok(v020::ServerEvent::VoiceStateChanged { .. })));
-        let ready = ServerEvent::Ready { user: user(1), channels: vec![], online: vec![user(1)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None };
+        let ready = ServerEvent::Ready { user: user(1), channels: vec![], online: vec![user(1)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None, stream_previews: false };
         let json = serde_json::to_string(&ready).unwrap();
         assert!(matches!(serde_json::from_str::<v020::ServerEvent>(&json), Ok(v020::ServerEvent::Ready { .. })));
     }
@@ -1634,6 +1641,7 @@ mod tests {
             features: None,
             everyone_allow: None,
             emojis: None,
+            stream_previews: false,
         };
         let json = serde_json::to_string(&ready).unwrap();
         assert!(!json.contains("features"), "{json}");
@@ -1884,6 +1892,7 @@ mod tests {
             features: None,
             everyone_allow: None,
             emojis: None,
+            stream_previews: false,
         };
         assert!(matches!(serde_json::from_str::<v041::ServerEvent>(&serde_json::to_string(&ready).unwrap()), Ok(v041::ServerEvent::Ready { .. })));
         let msg = Message { id: MessageId(1), channel_id: ChannelId(1), author: admin.clone(), content: "oi".into(), created_at_ms: 5, attachments: vec![], mentions: vec![], mention_everyone: false, reply: None, reactions: vec![], edited_at_ms: None, pinned: false };
@@ -2146,7 +2155,7 @@ mod tests {
         assert_eq!((old.user, old.channel_id, old.streaming), (user(4), Some(ChannelId(5)), true));
         let ev = serde_json::to_string(&ServerEvent::VoiceStateChanged { member: m.clone() }).unwrap();
         assert!(matches!(serde_json::from_str::<v050::ServerEvent>(&ev), Ok(v050::ServerEvent::VoiceStateChanged { .. })));
-        let ready = serde_json::to_string(&ServerEvent::Ready { user: user(4), channels: vec![], online: vec![user(4)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None }).unwrap();
+        let ready = serde_json::to_string(&ServerEvent::Ready { user: user(4), channels: vec![], online: vec![user(4)], voice: vec![m], account: None, chat: None, server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None, stream_previews: false }).unwrap();
         assert!(matches!(serde_json::from_str::<v050::ServerEvent>(&ready), Ok(v050::ServerEvent::Ready { voice, .. }) if voice.len() == 1));
     }
 
@@ -2256,7 +2265,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Channel>(&only_staff).unwrap().private, Some(PrivateAccess::default()));
         // Inside the events an old app parses.
         for ev in [
-            ServerEvent::Ready { user: user(1), channels: vec![ch.clone()], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None },
+            ServerEvent::Ready { user: user(1), channels: vec![ch.clone()], online: vec![], voice: vec![], account: None, chat: Some(ChatFeatures::ALL), server_id: None, custom_roles: None, categories: None, features: None, everyone_allow: None, emojis: None, stream_previews: false },
             ServerEvent::ChannelsChanged { channels: vec![ch.clone(), channel(6, None)] },
         ] {
             let json = serde_json::to_string(&ev).unwrap();

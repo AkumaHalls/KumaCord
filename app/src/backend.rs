@@ -29,6 +29,7 @@ use crate::e2ee::{E2ee, E2eeInfo, keys_path};
 
 mod camera;
 mod sounds;
+mod thumbs;
 
 pub use camera::CameraLiveInfo;
 
@@ -97,6 +98,15 @@ pub enum Cmd {
     LinkPreviewImage {
         url: String,
     },
+    /// Someone's Go Live hover preview (v1.1; answer: `Ev::StreamCard`). `have_icon`: the icon
+    /// hash already cached.
+    StreamPreview {
+        user: UserId,
+        have_icon: Option<String>,
+    },
+    /// "Prévia da minha transmissão ao passar o mouse" (v1.1): may my live's still picture go to
+    /// the hub? Sent at start and on every change; off mid-live drops the hub's copy.
+    StreamPreviewUpload(bool),
     SendMessage {
         channel: ChannelId,
         content: String,
@@ -381,6 +391,8 @@ pub enum Ev {
         messages: Vec<Message>,
     },
     Avatar(crate::avatars::AvatarEv),
+    /// Go Live hover previews (v1.1; `stream_cards.rs`).
+    StreamCard(crate::stream_cards::CardEv),
     /// v1.2: the downloaded custom emoji images, by id (the ones that failed are absent).
     EmojiImages(Vec<(i64, Vec<u8>)>),
     Profile(crate::profile::ProfileEv),
@@ -722,6 +734,8 @@ struct Controller {
     launcher_device: Option<String>,
     /// The server soundboard (see `backend/sounds.rs`).
     sb: sounds::SoundState,
+    /// Go Live hover pictures (see `backend/thumbs.rs`).
+    thumbs: thumbs::ThumbState,
     /// v1.9: this installation's encryption identity and the session's key state.
     e2ee: Arc<E2ee>,
     /// The state the UI was last told about (a background round only speaks when it changes).
@@ -790,6 +804,7 @@ impl Controller {
             launcher_gain: 0.5,
             launcher_device: None,
             sb: Default::default(),
+            thumbs: Default::default(),
             e2ee: Arc::new(E2ee::load(keys_path(crate::settings::dir().as_deref()))),
             e2ee_seen: None,
             e2ee_admin: false,
@@ -935,6 +950,8 @@ impl Controller {
                     out.send(Ev::PreviewImage { url, bytes });
                 });
             }
+            Cmd::StreamPreview { user, have_icon } => self.stream_card_fetch(user, have_icon),
+            Cmd::StreamPreviewUpload(on) => self.thumbs_allow(on),
             Cmd::SendMessage { channel, content, extras } => {
                 let content = match self.e2ee.seal_channel(channel, &content) {
                     Ok(c) => c,
@@ -1102,10 +1119,12 @@ impl Controller {
                         self.share_audio_only = source.is_audio_only();
                         self.out.send(Ev::ShareStarted { encoder });
                         self.push_voice_state();
+                        self.thumbs_start(&source);
                     }
                     Err(e) => {
                         warn!(error = %format!("{e:#}"), "Go Live failed to start");
                         // Starting replaces a running live, so a failed start leaves none.
+                        self.thumbs_stop();
                         if self.streaming {
                             self.streaming = false;
                             self.push_voice_state();
@@ -1126,6 +1145,7 @@ impl Controller {
                     Ok(r) => {
                         info!(from = ?r.from, to = ?source, path = ?r.path, gap_ms = r.gap.as_millis() as u64, total_ms = r.total.as_millis() as u64, audio = r.audio_after, "Go Live source switched");
                         self.out.send(Ev::ShareSwitched { audio: r.audio_after, audio_error: r.audio_error });
+                        self.thumbs_start(&source);
                         // (A switch can go between a screen and an audio-only live.)
                         if self.share_audio_only != source.is_audio_only() {
                             self.share_audio_only = source.is_audio_only();
@@ -1139,6 +1159,7 @@ impl Controller {
                 }
             }
             Cmd::StopShare => {
+                self.thumbs_stop();
                 if let Some(v) = &self.voice {
                     v.stop_share().await;
                 }
@@ -2224,7 +2245,7 @@ impl Controller {
                         }));
                         self.relogin().await;
                     }
-                    HubEvent::Server(ServerEvent::Ready { ref user, ref account, .. }) => {
+                    HubEvent::Server(ServerEvent::Ready { ref user, ref account, stream_previews, .. }) => {
                         // The role's powers stay off until a needed personal password is set
                         // (`Account::must_set_password`): the hub checks permissions against
                         // Membro in that state, so the app must not try to turn encryption on.
@@ -2243,6 +2264,8 @@ impl Controller {
                         self.sounds_on_ready(ready_user);
                         // v1.9: publish our key and pull the encryption state of this server.
                         self.e2ee_sync();
+                        // v1.1: does this hub keep Go Live hover previews?
+                        self.thumbs_on_ready(stream_previews);
                     }
                     HubEvent::Server(ServerEvent::MessageCreated { mut message }) => {
                         message.content = self.e2ee.open_channel(message.channel_id, message.author.id, &message.content, message.attachments.iter().filter(|a| !a.is_clip()).count(), message.attachments.iter().filter(|a| a.is_clip()).count());
@@ -2319,6 +2342,7 @@ impl Controller {
                 }
                 match &ev {
                     VoiceEvent::LocalShareEnded { .. } => {
+                        self.thumbs_stop();
                         self.streaming = false;
                         self.push_voice_state();
                     }
@@ -2341,6 +2365,7 @@ impl Controller {
                         }
                     }
                     VoiceEvent::Disconnected { .. } => {
+                        self.thumbs_stop();
                         self.sounds_voice_left();
                         self.clear_watch_set();
                         self.streaming = false;
@@ -2614,6 +2639,7 @@ impl Controller {
         }
         self.voice_gen += 1;
         self.sounds_voice_left();
+        self.thumbs_stop();
         if let Some(c) = &self.clips {
             c.detach_voice();
         }

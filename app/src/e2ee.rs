@@ -707,6 +707,38 @@ impl E2ee {
             .filter(|k| crypto::key_id(k) == key_id)
             .find_map(|k| crypto::open_attachment(&k, &nonce, part, body))
     }
+
+    // ------------------------------------------------------------ stream previews (v1.1)
+
+    /// Seal the still picture of my live in `channel` for the hub's hover previews. The picture
+    /// goes under the channel media key, bound to the room and the streamer (`stream_preview_aad`):
+    /// the hub keeps the envelope verbatim and cannot open it; a viewer holding the hub key can.
+    /// `Ok(None)` when encryption is off (the picture goes in clear); `Err` when it is on and this
+    /// installation has no key — the caller must not upload the picture in clear.
+    pub fn seal_stream_preview(&self, channel: ChannelId, user: UserId, jpeg: &[u8]) -> Result<Option<String>, String> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        let Some(key) = self.hub_key() else {
+            return Err("Este servidor usa criptografia de ponta a ponta e a chave ainda não chegou neste computador. Peça ao dono para distribuir a chave.".into());
+        };
+        Ok(Some(crypto::seal_bytes(&key, &crypto::stream_preview_aad(channel.0, user.0), jpeg)))
+    }
+
+    /// Open a sealed Go Live hover picture of `user`'s live in `channel`. Tries the current hub
+    /// key and the ones kept from before a rotation; `None` when no key held here opens it.
+    pub fn open_stream_preview(&self, channel: ChannelId, user: UserId, sealed: &str) -> Option<Vec<u8>> {
+        let mut keys = Vec::with_capacity(3);
+        if let Some(key) = self.hub_key() {
+            keys.push(key);
+        }
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            keys.extend(inner.old_hub_keys.iter().copied());
+        }
+        let aad = crypto::stream_preview_aad(channel.0, user.0);
+        keys.into_iter().find_map(|k| crypto::open_bytes(&k, &aad, sealed))
+    }
 }
 
 /// A sealed picture ready for [`vox_client_core::HubClient::upload_attachment`].
@@ -1182,6 +1214,37 @@ mod tests {
         // Another installation cannot open what it does not hold the key for.
         let other = E2ee::load(keys_path(Some(&temp_dir("image-other"))));
         assert_eq!(other.open_image(sealed.key_id, &nonce, b"main", &sealed.main), None);
+    }
+
+    #[test]
+    fn a_sealed_stream_preview_rides_on_the_hub_key_and_binds_room_and_streamer() {
+        let e = E2ee::load(keys_path(Some(&temp_dir("preview-seal"))));
+        e.begin_session("srv", UserId(1));
+        e.set_supported(true);
+        assert!(e.seal_stream_preview(ChannelId(4), UserId(1), b"jpeg").unwrap().is_none(), "encryption off: plain");
+        e.set_status(true, true, 0);
+        assert!(e.seal_stream_preview(ChannelId(4), UserId(1), b"jpeg").is_err(), "on with no key: refused, never plain");
+        let old = e.new_hub_key();
+        e.set_hub_key(old);
+        let sealed = e.seal_stream_preview(ChannelId(4), UserId(1), b"jpeg").unwrap().unwrap();
+        assert!(crypto::is_sealed(&sealed));
+        assert_ne!(sealed, "jpeg", "the bytes on the hub are an envelope");
+        assert_eq!(e.open_stream_preview(ChannelId(4), UserId(1), &sealed).as_deref(), Some(&b"jpeg"[..]));
+        // Another room or another streamer: the AAD does not match.
+        assert_eq!(e.open_stream_preview(ChannelId(5), UserId(1), &sealed), None);
+        assert_eq!(e.open_stream_preview(ChannelId(4), UserId(2), &sealed), None);
+        // A rotation: new pictures use the new key; the old ones still open here.
+        let new = e.new_hub_key();
+        e.set_hub_key(new);
+        let fresh = e.seal_stream_preview(ChannelId(4), UserId(1), b"novo").unwrap().unwrap();
+        assert_ne!(fresh, sealed);
+        assert_eq!(e.open_stream_preview(ChannelId(4), UserId(1), &sealed).as_deref(), Some(&b"jpeg"[..]));
+        assert_eq!(e.open_stream_preview(ChannelId(4), UserId(1), &fresh).as_deref(), Some(&b"novo"[..]));
+        // Another installation without the key cannot open it.
+        let other = E2ee::load(keys_path(Some(&temp_dir("preview-other"))));
+        other.begin_session("srv", UserId(1));
+        other.set_status(true, true, 0);
+        assert_eq!(other.open_stream_preview(ChannelId(4), UserId(1), &sealed), None);
     }
 
     #[test]
