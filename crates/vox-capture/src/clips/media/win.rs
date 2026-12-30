@@ -496,8 +496,21 @@ fn decode_track(path: &Path, stream: u32) -> Result<Vec<i16>, MediaError> {
         }
         let Some(sample) = sample else { continue };
         let pcm = unsafe { sample_bytes(&sample)? };
-        let at =
-            (ts.max(0) as u64 * AUDIO_RATE as u64 / 10_000_000) as usize * AUDIO_CHANNELS as usize;
+        // The presentation timestamp comes from the container: a malicious or corrupt file can
+        // carry one huge enough to explode the `resize` into an unbounded allocation (a clip
+        // received by message reaches this path). Saturate the math and stop at the same ceiling
+        // the loop enforces, so a broken timestamp can never become a giant allocation.
+        const MAX_AUDIO_SAMPLES: usize = (20 * 60 + 60) * AUDIO_RATE as usize * AUDIO_CHANNELS as usize;
+        let at = (ts.max(0) as u64)
+            .saturating_mul(AUDIO_RATE as u64)
+            .checked_div(10_000_000)
+            .and_then(|s| usize::try_from(s).ok())
+            .map(|s| s.saturating_mul(AUDIO_CHANNELS as usize))
+            .unwrap_or(usize::MAX)
+            .min(MAX_AUDIO_SAMPLES);
+        if at >= MAX_AUDIO_SAMPLES {
+            break; // timestamp past the ceiling: a broken container, stop instead of allocating
+        }
         if at > out.len() {
             out.resize(at, 0);
         }
@@ -507,7 +520,7 @@ fn decode_track(path: &Path, stream: u32) -> Result<Vec<i16>, MediaError> {
                 .iter()
                 .map(|b| i16::from_le_bytes(*b)),
         );
-        if out.len() > (20 * 60 + 60) as usize * AUDIO_RATE as usize * AUDIO_CHANNELS as usize {
+        if out.len() > MAX_AUDIO_SAMPLES {
             break; // a broken container must not turn into an endless decode
         }
     }
