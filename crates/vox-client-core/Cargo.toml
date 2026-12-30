@@ -29,7 +29,7 @@ livekit-api = { version = "0.8.2", default-features = false, features = ["access
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-cpal = "0.18"
+cpal = { version = "0.18", features = ["realtime"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4.8", default-features = false }
 clap = { version = "4.6", features = ["derive"] }

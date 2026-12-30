@@ -455,6 +455,14 @@ impl Stream {
             }
             if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
                 self.discontinuities += 1;
+                // The device's own timeline just gapped: re-anchor the synthetic timeline to
+                // wall clock — the clock the video rides on — so the app track cannot drift from
+                // the video after the stall. Forward-only: a backward jump would land inside the
+                // previous chunk and the recorder would eat it as a duplicate.
+                let resync = monotonic_now_us() - SILENCE_LAG_US;
+                if resync > self.timeline_us {
+                    self.timeline_us = resync;
+                }
             }
             unsafe { self.capture.ReleaseBuffer(frames) }
                 .map_err(|e| os("IAudioCaptureClient::ReleaseBuffer", e))?;

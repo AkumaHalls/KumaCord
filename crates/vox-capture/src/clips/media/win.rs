@@ -163,13 +163,14 @@ pub struct ClipAudio {
 }
 
 impl ClipAudio {
-    /// Mix the selected tracks between `start_ms` and `end_ms` (clamped to the shortest track).
-    /// A file with a single track (an exported or shared clip) plays that track regardless of the
-    /// mask: there is nothing to choose between.
-    pub fn mix(&self, start_ms: u64, end_ms: u64, mask: AudioMask) -> Vec<i16> {
+    /// The window a mix covers: the sample range `[start, end)` and the tracks that play. Empty
+    /// tracks contribute silence and never count against headroom; a single-track file (an exported
+    /// or shared clip) plays that track regardless of the mask — there is nothing to choose
+    /// between. The range is clamped to the longest track; shorter ones fall silent for the rest.
+    fn window(&self, start_ms: u64, end_ms: u64, mask: AudioMask) -> Option<(usize, usize, Vec<&Vec<i16>>)> {
         let total = self.tracks.iter().map(|t| t.len()).max().unwrap_or(0) / 2;
         if total == 0 {
-            return Vec::new();
+            return None;
         }
         let start = ((start_ms * AUDIO_RATE as u64 / 1000) as usize).min(total);
         let end = if end_ms == 0 {
@@ -178,24 +179,97 @@ impl ClipAudio {
             ((end_ms * AUDIO_RATE as u64 / 1000) as usize).min(total)
         };
         if end <= start {
-            return Vec::new();
+            return None;
         }
         let single = self.tracks.len() == 1;
-        let mut out = vec![0i16; (end - start) * 2];
+        let mut active: Vec<&Vec<i16>> = Vec::new();
         for (i, track) in self.tracks.iter().enumerate() {
-            if !single && !mask.on(i) {
-                continue;
+            if !track.is_empty() && (single || mask.on(i)) {
+                active.push(track);
             }
-            let base = start * 2;
+        }
+        Some((start, end, active))
+    }
+
+    /// Sum the playing tracks over `[start_ms, end_ms)` into an i32 accumulator (not clipped yet)
+    /// and report how many tracks played. `None` for an empty window.
+    fn sum_window(&self, start_ms: u64, end_ms: u64, mask: AudioMask) -> Option<(Vec<i32>, usize)> {
+        let (start, end, active) = self.window(start_ms, end_ms, mask)?;
+        let base = start * 2;
+        let mut acc = vec![0i32; (end - start) * 2];
+        for track in &active {
             // A track shorter than the range contributes silence to the rest.
-            for (k, slot) in out.iter_mut().enumerate() {
+            for (k, slot) in acc.iter_mut().enumerate() {
                 if let Some(v) = track.get(base + k) {
-                    *slot =
-                        (*slot as i32 + *v as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    *slot += *v as i32;
                 }
             }
         }
-        out
+        Some((acc, active.len().max(1)))
+    }
+
+    /// The headroom divisor for a WHOLE selection: the number of playing tracks when their summed
+    /// peak would exceed `i16` — giving every track `1/n` of its level then makes the sum fit — or
+    /// `1` when the mix already fits. Decided in ONE pass over the whole selection, so the player
+    /// (which mixes in 10 ms slices) and the export (which mixes the whole range) scale identically:
+    /// no per-slice level steps, and the preview matches the exported file.
+    pub fn headroom(&self, start_ms: u64, end_ms: u64, mask: AudioMask) -> usize {
+        let Some((start, end, active)) = self.window(start_ms, end_ms, mask) else {
+            return 1;
+        };
+        // Peak of the sum, per position, without materialising the whole accumulator (a 20-minute
+        // selection would otherwise allocate hundreds of MB just to pick a divisor).
+        let base = start * 2;
+        let mut peak = 0i32;
+        for k in 0..(end - start) * 2 {
+            let mut sum = 0i32;
+            for track in &active {
+                if let Some(v) = track.get(base + k) {
+                    sum += *v as i32;
+                }
+            }
+            peak = peak.max(sum.abs());
+        }
+        if peak > i16::MAX as i32 {
+            active.len().max(1)
+        } else {
+            1
+        }
+    }
+
+    /// Mix `[start_ms, end_ms)` applying a pre-decided `scale` divisor (from [`headroom`]) to the
+    /// summed tracks. The player calls this per 10 ms slice with the selection's scale, so every
+    /// slice of one selection shares a single level decision.
+    pub fn mix_at(&self, start_ms: u64, end_ms: u64, mask: AudioMask, scale: usize) -> Vec<i16> {
+        let Some((acc, _)) = self.sum_window(start_ms, end_ms, mask) else {
+            return Vec::new();
+        };
+        Self::scale_down(acc, scale)
+    }
+
+    /// Mix `[start_ms, end_ms)` deciding the headroom over that whole range in one pass — the
+    /// export path (the whole file at once). The player uses `headroom` + `mix_at` per slice.
+    pub fn mix(&self, start_ms: u64, end_ms: u64, mask: AudioMask) -> Vec<i16> {
+        let Some((acc, n)) = self.sum_window(start_ms, end_ms, mask) else {
+            return Vec::new();
+        };
+        let peak = acc.iter().map(|a| a.abs()).max().unwrap_or(0);
+        // Too hot for i16: every track gets 1/n of its level, and the scaled sum fits by
+        // construction — each track is at most i16::MAX, so the peak over n tracks is at most
+        // n * i16::MAX, and dividing by n lands back inside i16 (truncation only shaves at most
+        // a LSB per track, inaudible at this level).
+        let scale = if peak > i16::MAX as i32 { n } else { 1 };
+        Self::scale_down(acc, scale)
+    }
+
+    /// Divide a summed accumulator by `scale` and clamp into i16. `scale == 1` is a passthrough (a
+    /// mix that fits — above all a single track — plays at full level).
+    fn scale_down(acc: Vec<i32>, scale: usize) -> Vec<i16> {
+        if scale > 1 {
+            acc.into_iter().map(|a| (a / scale as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect()
+        } else {
+            acc.into_iter().map(|a| a.clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect()
+        }
     }
 }
 
@@ -213,6 +287,15 @@ pub struct ClipFile {
     /// Size the frames are delivered at (the preview may ask for a smaller picture).
     out_width: u32,
     out_height: u32,
+    /// Persistent RGBA scratch at the delivered size: the converters overwrite every pixel, so
+    /// the buffer is kept across frames and only resized when the dimensions change. A fresh
+    /// zeroed `vec![0; ow*oh*4]` per frame was a multi-megabyte memset plus first-touch page
+    /// faults on the playback path. The frame is handed out as a copy of it — the caller owns
+    /// and drops the pixels it shows, and `VideoFrame` stays a plain owned struct.
+    rgba_buf: Vec<u8>,
+    /// Full-size RGBA scratch for the RGB32 fallback (the reader's picture when it differs from
+    /// the delivered size); same reuse rules as [`Self::rgba_buf`].
+    full_buf: Vec<u8>,
     pending: Option<(VideoFrame, u64)>,
     eof: bool,
     // Declared last so the COM apartment outlives the reader that belongs to it.
@@ -261,6 +344,8 @@ impl ClipFile {
                     hd: out.hd,
                     out_width: ow,
                     out_height: oh,
+                    rgba_buf: Vec::new(),
+                    full_buf: Vec::new(),
                     pending: None,
                     eof: false,
                     _com,
@@ -292,6 +377,8 @@ impl ClipFile {
                 hd: false,
                 out_width: ow,
                 out_height: oh,
+                rgba_buf: Vec::new(),
+                full_buf: Vec::new(),
                 pending: None,
                 eof: false,
                 _com,
@@ -499,7 +586,7 @@ impl ClipFile {
         Ok(best)
     }
 
-    unsafe fn convert(&self, sample: &IMFSample) -> Result<VideoFrame, MediaError> {
+    unsafe fn convert(&mut self, sample: &IMFSample) -> Result<VideoFrame, MediaError> {
         let buf = sample
             .ConvertToContiguousBuffer()
             .map_err(|e| err("ConvertToContiguousBuffer", e))?;
@@ -510,15 +597,25 @@ impl ClipFile {
         let slice = std::slice::from_raw_parts(ptr, len as usize);
         let (w, h) = (self.info.width as usize, self.info.height as usize);
         let (ow, oh) = (self.out_width as usize, self.out_height as usize);
-        let mut rgba = vec![0u8; ow * oh * 4];
+        // Persistent scratch: the converters write every pixel of a well-formed frame, so only a
+        // size change costs a (re)allocation; the steady state is conversion into a resident
+        // buffer. A malformed sample one of the converters refuses leaves the previous frame's
+        // pixels in place instead of black — the stream is broken either way.
+        let need = ow * oh * 4;
+        if self.rgba_buf.len() != need {
+            self.rgba_buf.resize(need, 0);
+        }
         if self.nv12 {
-            nv12_to_rgba(slice, self.stride, w, h, ow, oh, self.hd, &mut rgba);
+            nv12_to_rgba(slice, self.stride, w, h, ow, oh, self.hd, &mut self.rgba_buf);
         } else if (ow, oh) == (w, h) {
-            rgb32_to_rgba(slice, self.stride, w, h, &mut rgba);
+            rgb32_to_rgba(slice, self.stride, w, h, &mut self.rgba_buf);
         } else {
-            let mut full = vec![0u8; w * h * 4];
-            rgb32_to_rgba(slice, self.stride, w, h, &mut full);
-            resample_rgba(&full, w, h, ow, oh, &mut rgba);
+            let full = w * h * 4;
+            if self.full_buf.len() != full {
+                self.full_buf.resize(full, 0);
+            }
+            rgb32_to_rgba(slice, self.stride, w, h, &mut self.full_buf);
+            resample_rgba(&self.full_buf, w, h, ow, oh, &mut self.rgba_buf);
         }
         let _ = buf.Unlock();
         let pts_ms = sample
@@ -528,7 +625,9 @@ impl ClipFile {
         Ok(VideoFrame {
             width: ow as u32,
             height: oh as u32,
-            rgba,
+            // The pixels leave with the frame (the caller shows and drops them); the scratch
+            // stays resident for the next frame.
+            rgba: self.rgba_buf.clone(),
             pts_ms,
         })
     }
@@ -1322,6 +1421,72 @@ mod tests {
             (48_000 % 30_000) as i16,
             "the first sample is at 500 ms"
         );
+    }
+
+    #[test]
+    fn three_hot_tracks_mix_within_i16_and_a_single_track_keeps_full_level() {
+        // Game + mic + voice all hot: the old sum clipped at i16 into distortion.
+        let hot = || vec![20_000i16; 4];
+        let audio = ClipAudio {
+            tracks: vec![hot(), hot(), hot()],
+        };
+        // 3 x 20 000 would be 60 000: the mix scales by 1/3 instead, and 60 000 / 3 is exact.
+        assert_eq!(audio.mix(0, 1, AudioMask::ALL), vec![20_000, 20_000, 20_000, 20_000]);
+        // Full-scale tracks too: the scaled sum still fits i16.
+        let loud = ClipAudio {
+            tracks: vec![vec![i16::MAX; 4], vec![i16::MAX; 4], vec![i16::MAX; 4]],
+        };
+        assert!(loud.mix(0, 1, AudioMask::ALL).iter().all(|&s| s == i16::MAX));
+        // Negative hot sums scale the same way.
+        let neg = ClipAudio {
+            tracks: vec![vec![-20_000; 4], vec![-20_000; 4], vec![-20_000; 4]],
+        };
+        assert!(neg.mix(0, 1, AudioMask::ALL).iter().all(|&s| s == -20_000));
+        // Two hot tracks: 1/2 headroom.
+        let two = ClipAudio {
+            tracks: vec![vec![20_000; 4], vec![20_000; 4]],
+        };
+        assert!(two.mix(0, 1, AudioMask::ALL).iter().all(|&s| s == 20_000));
+        // A single track never scales: full level, whatever the mask.
+        let single = ClipAudio {
+            tracks: vec![vec![30_000, 30_000, -30_000, -30_000]],
+        };
+        assert_eq!(
+            single.mix(0, 1, AudioMask::NONE),
+            vec![30_000, 30_000, -30_000, -30_000]
+        );
+        // A quiet multi-track mix is untouched (no scaling below the i16 peak): 100+10+1 = 111.
+        let quiet = ClipAudio {
+            tracks: vec![vec![100; 4], vec![10; 4], vec![1; 4]],
+        };
+        assert_eq!(quiet.mix(0, 1, AudioMask::ALL), vec![111, 111, 111, 111]);
+        // An empty track does not count against the headroom of the one that plays.
+        let with_empty = ClipAudio {
+            tracks: vec![vec![30_000; 4], Vec::new(), vec![]],
+        };
+        assert!(with_empty.mix(0, 1, AudioMask::ALL).iter().all(|&s| s == 30_000));
+    }
+
+    #[test]
+    fn the_selection_headroom_is_what_both_the_slices_and_the_export_use() {
+        // One level decision for the whole selection: the player's slices (mix_at with the
+        // selection's scale) concatenate to exactly what the export produces (mix over the range),
+        // so the preview and the exported file play at the same level and no slice steps.
+        // 20 ms of 3 hot tracks (96 interleaved samples per ms → 1920 per track).
+        let hot = || vec![20_000i16; 1920];
+        let audio = ClipAudio { tracks: vec![hot(), hot(), hot()] };
+        let scale = audio.headroom(0, 20, AudioMask::ALL);
+        assert_eq!(scale, 3, "3 x 20 000 = 60 000 > i16 → the divisor is the tracks playing");
+        let whole = audio.mix(0, 20, AudioMask::ALL);
+        let mut sliced = audio.mix_at(0, 10, AudioMask::ALL, scale);
+        sliced.extend(audio.mix_at(10, 20, AudioMask::ALL, scale));
+        assert_eq!(sliced, whole, "slices with the selection scale == the export");
+        assert!(whole.iter().all(|&s| s == 20_000), "60 000 / 3 = 20 000");
+        // A quiet selection keeps full level (divisor 1): 3 x 100 = 300, inside i16.
+        let quiet = || vec![100i16; 1920];
+        let qa = ClipAudio { tracks: vec![quiet(), quiet(), quiet()] };
+        assert_eq!(qa.headroom(0, 20, AudioMask::ALL), 1);
+        assert_eq!(qa.mix(0, 20, AudioMask::ALL), vec![300; 1920]);
     }
 
     #[test]

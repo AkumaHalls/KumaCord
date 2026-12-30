@@ -17,8 +17,8 @@
 //! the game sound.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -197,6 +197,11 @@ enum Msg {
 struct VoiceHooks {
     mixer: Arc<Mixer>,
     mic: MicTap,
+    /// The taps' synthetic timelines. They live here, not inside the tap closures: a settings
+    /// change re-attaches the taps, and a clock restarted from arrival time can land behind the
+    /// recorder's last timestamp and get its chunks eaten as duplicates.
+    voice_clock: Arc<TapClock>,
+    mic_clock: Arc<TapClock>,
 }
 
 struct Session {
@@ -208,6 +213,9 @@ struct Session {
     app_audio: Option<AudioCapture>,
     app_seen: Arc<AtomicU64>,
     app_fallback: Arc<AtomicBool>,
+    /// The app track's refused-chunk counter, kept across the fallback switch so the count is
+    /// continuous for the whole recording.
+    app_drops: Arc<DropTally>,
     hooks: Option<VoiceHooks>,
     watchdog: Option<thread::JoinHandle<()>>,
 }
@@ -317,7 +325,12 @@ impl ClipsService {
     /// The live voice session's mic and playback mixer. Replaces any previous session; while a
     /// recording is running the taps are moved to the new one immediately.
     pub fn attach_voice(&self, mixer: Arc<Mixer>, mic: MicTap) {
-        let hooks = VoiceHooks { mixer, mic };
+        let hooks = VoiceHooks {
+            mixer,
+            mic,
+            voice_clock: Arc::new(TapClock::new()),
+            mic_clock: Arc::new(TapClock::new()),
+        };
         *self.inner.voice.lock() = Some(hooks.clone());
         let cfg = self.inner.cfg.lock().clone();
         if let Some(s) = self.inner.state.lock().as_mut() {
@@ -419,8 +432,14 @@ impl ClipsService {
         let app_seen = Arc::new(AtomicU64::new(0));
         let mut app_audio = None;
         let app_fallback = Arc::new(AtomicBool::new(target.pid == 0));
+        let app_drops = Arc::new(DropTally::new());
         if cfg.record_app {
-            let cb = audio_cb(tx.clone(), AudioTrackKind::App, Some(app_seen.clone()));
+            let cb = audio_cb(
+                tx.clone(),
+                AudioTrackKind::App,
+                Some(app_seen.clone()),
+                app_drops.clone(),
+            );
             let app_target = if target.pid == 0 {
                 AudioTarget::SystemExcludingProcessTree {
                     pid: std::process::id(),
@@ -454,6 +473,7 @@ impl ClipsService {
             app_audio,
             app_seen,
             app_fallback,
+            app_drops,
             hooks,
             watchdog: Some(watchdog),
         };
@@ -664,7 +684,12 @@ impl Inner {
             return false;
         }
         s.app_audio = None;
-        let cb = audio_cb(s.tx.clone(), AudioTrackKind::App, Some(s.app_seen.clone()));
+        let cb = audio_cb(
+            s.tx.clone(),
+            AudioTrackKind::App,
+            Some(s.app_seen.clone()),
+            s.app_drops.clone(),
+        );
         match vox_capture::start_audio(
             AudioTarget::SystemExcludingProcessTree {
                 pid: std::process::id(),
@@ -689,37 +714,127 @@ impl Inner {
     }
 }
 
+/// How far a tap's synthetic timeline may fall behind wall clock before it skips ahead. Matches
+/// the app-audio catch-up window (`MAX_CATCHUP_US` in win/audio.rs): a deeper stall is a hole in
+/// the capture, not a backlog to replay.
+const TAP_CATCHUP_US: i64 = 500_000;
+/// Rate-limit of the per-track "queue full" warning: the first drop logs at once, the rest at
+/// most this often per track.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A track's refused-chunk counter: the queue was full when the chunk arrived. Counted and
+/// warned instead of discarded in silence — a full queue eating audio is exactly the failure
+/// this path must not hide.
+struct DropTally {
+    drops: AtomicU64,
+    gate: vox_log::RateLimiter,
+}
+
+impl DropTally {
+    fn new() -> Self {
+        Self {
+            drops: AtomicU64::new(0),
+            gate: vox_log::RateLimiter::new(),
+        }
+    }
+
+    fn note(&self, track: AudioTrackKind) {
+        let n = self.drops.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.gate.ready(DROP_LOG_INTERVAL) {
+            warn!(track = ?track, drops = n, "clips: audio queue full, chunk dropped");
+        }
+    }
+}
+
+/// One tap's synthetic timeline: chunk timestamps come from a clock that advances by the chunk's
+/// own duration, not from the moment the capture thread happened to deliver it. A stalled thread
+/// delivers chunks in bursts; stamped at arrival, a burst carries nearly equal timestamps and the
+/// recorder's duplicate guard (`ts < prev_end`) eats real audio as "duplicates". The app-audio
+/// loopback already stamps this way (`timeline_us` in win/audio.rs); the taps copy the pattern.
+struct TapClock {
+    next_ts: AtomicI64,
+    drops: DropTally,
+}
+
+impl TapClock {
+    fn new() -> Self {
+        Self {
+            next_ts: AtomicI64::new(vox_capture::monotonic_now_us()),
+            drops: DropTally::new(),
+        }
+    }
+
+    /// Stamps one chunk with the synthetic timeline and advances the clock by the chunk's own
+    /// duration.
+    fn stamp(&self, chunk_dur_us: i64) -> i64 {
+        let now = vox_capture::monotonic_now_us();
+        let (ts, next) = tap_timeline_step(self.next_ts.load(Ordering::Relaxed), chunk_dur_us, now);
+        self.next_ts.store(next, Ordering::Relaxed);
+        ts
+    }
+}
+
+/// Advances one tap's synthetic timeline: returns the timestamp to stamp the chunk with and the
+/// clock's next value. Pure — no atomics, no thread — so the burst and stall behavior is
+/// testable without an audio thread.
+fn tap_timeline_step(next_ts: i64, chunk_dur_us: i64, now_us: i64) -> (i64, i64) {
+    // Deeper than the catch-up window the backlog is a hole in the capture, not audio to replay:
+    // skip to now (the same treatment the app-audio timeline gives a stalled thread) instead of
+    // stamping the next chunks minutes stale.
+    let next_ts = if next_ts < now_us - TAP_CATCHUP_US {
+        now_us
+    } else {
+        next_ts
+    };
+    (next_ts, next_ts + chunk_dur_us)
+}
+
 /// The mic and room taps follow the settings; the closures only copy into the queue (they run
-/// on the capture/audio threads, inside the mixer lock for the room tap).
+/// on the capture/audio threads, inside the mixer lock for the room tap). Each tap stamps its
+/// chunks from its own synthetic timeline (see [`TapClock`]), never from arrival time.
 fn attach_taps(h: &VoiceHooks, tx: &SyncSender<Msg>, cfg: &ClipsConfig) {
     if cfg.record_voice {
         let tx = tx.clone();
+        let clock = h.voice_clock.clone();
         h.mixer.set_clip_tap(Some(Arc::new(move |pcm: &[i16]| {
-            let ts = vox_capture::monotonic_now_us();
-            let _ = tx.try_send(Msg::Audio {
+            // The mix tap hands stereo interleaved 48 kHz frames: len/2 frames per chunk.
+            let dur_us = (pcm.len() as i64 / 2 * 1_000_000) / AUDIO_RATE as i64;
+            let ts = clock.stamp(dur_us);
+            match tx.try_send(Msg::Audio {
                 track: AudioTrackKind::Voice,
                 pcm: pcm.to_vec(),
                 ts,
-            });
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => clock.drops.note(AudioTrackKind::Voice),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
         })));
     } else {
         h.mixer.set_clip_tap(None);
     }
     if cfg.record_mic {
         let tx = tx.clone();
+        let clock = h.mic_clock.clone();
         h.mic.set(Some(Arc::new(move |chunk: &[i16]| {
-            // The chunk is mono 48 kHz and covers the ten milliseconds that just ended.
-            let ts = vox_capture::monotonic_now_us() - 10_000;
+            // Mono 48 kHz (480 samples = the ten milliseconds that just ended), widened to
+            // stereo below: len frames per chunk.
+            let dur_us = (chunk.len() as i64 * 1_000_000) / AUDIO_RATE as i64;
+            let ts = clock.stamp(dur_us);
             let mut pcm = Vec::with_capacity(chunk.len() * 2);
             for &s in chunk {
                 pcm.push(s);
                 pcm.push(s);
             }
-            let _ = tx.try_send(Msg::Audio {
+            match tx.try_send(Msg::Audio {
                 track: AudioTrackKind::Mic,
                 pcm,
                 ts,
-            });
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => clock.drops.note(AudioTrackKind::Mic),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
         })));
     } else {
         h.mic.set(None);
@@ -730,6 +845,7 @@ fn audio_cb(
     tx: SyncSender<Msg>,
     track: AudioTrackKind,
     seen: Option<Arc<AtomicU64>>,
+    drops: Arc<DropTally>,
 ) -> AudioCallback {
     Box::new(move |chunk: &vox_capture::AudioChunk<'_>| {
         if let Some(seen) = &seen {
@@ -740,11 +856,17 @@ fn audio_cb(
                 seen.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let _ = tx.try_send(Msg::Audio {
+        // The app track's timestamps already come from the loopback's synthetic timeline; only
+        // the drops need counting here.
+        match tx.try_send(Msg::Audio {
             track,
             pcm: chunk.samples.to_vec(),
             ts: chunk.timestamp_us,
-        });
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => drops.note(track),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     })
 }
 
@@ -1022,6 +1144,7 @@ mod tests {
                 app_audio: None,
                 app_seen: Arc::new(AtomicU64::new(0)),
                 app_fallback: Arc::new(AtomicBool::new(false)),
+                app_drops: Arc::new(DropTally::new()),
                 hooks: None,
                 watchdog: None,
             };
@@ -1399,5 +1522,51 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         svc.stop();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The recorder eats a chunk whose start lands before the previous chunk's end
+    /// (`push_audio`: `ts < prev_end`), so a burst must never produce an overlapping timestamp.
+    #[test]
+    fn a_burst_of_chunks_stays_contiguous_and_monotonic() {
+        // The thread fell 200 ms behind and then delivered fifty 10 ms chunks at the same
+        // instant — the burst that used to stamp them all with the arrival time. The synthetic
+        // clock advances by each chunk's own duration, so the backlog drains contiguously:
+        // every chunk lands exactly where the previous one ended, nothing for the recorder's
+        // duplicate guard to eat.
+        let now = 1_000_000_000;
+        let mut next = now - 200_000;
+        let mut prev_end = i64::MIN;
+        for i in 0..50 {
+            let (ts, advanced) = tap_timeline_step(next, 10_000, now);
+            assert_eq!(ts, now - 200_000 + i as i64 * 10_000, "burst chunk {i}");
+            assert!(ts >= prev_end, "chunk {i} overlaps the previous block");
+            prev_end = ts + 10_000;
+            next = advanced;
+        }
+        assert_eq!(next, now + 300_000);
+    }
+
+    #[test]
+    fn the_catchup_clamp_skips_a_timeline_more_than_500ms_behind() {
+        let now = 1_000_000_000;
+        // 600 ms behind: skip to now — an honest hole instead of a burst of stale timestamps.
+        let (ts, advanced) = tap_timeline_step(now - 600_000, 10_000, now);
+        assert_eq!(ts, now);
+        assert_eq!(advanced, now + 10_000);
+        // 400 ms behind: inside the window the synthetic timeline keeps going, no hole yet.
+        let (ts, advanced) = tap_timeline_step(now - 400_000, 10_000, now);
+        assert_eq!(ts, now - 400_000);
+        assert_eq!(advanced, now - 390_000);
+        // Exactly at the edge: not behind enough to skip.
+        let (ts, _) = tap_timeline_step(now - 500_000, 10_000, now);
+        assert_eq!(ts, now - 500_000);
+    }
+
+    #[test]
+    fn the_two_taps_advance_the_clock_by_their_own_chunk_length() {
+        // Voice: stereo interleaved 48 kHz — 960 samples are 480 frames = 10 ms.
+        assert_eq!((960i64 / 2 * 1_000_000) / AUDIO_RATE as i64, 10_000);
+        // Mic: mono 48 kHz — 480 samples are 480 frames = 10 ms.
+        assert_eq!((480i64 * 1_000_000) / AUDIO_RATE as i64, 10_000);
     }
 }

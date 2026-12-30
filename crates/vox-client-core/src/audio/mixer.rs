@@ -26,11 +26,20 @@ pub const MIX_CHANNELS: usize = 2;
 /// Samples (interleaved) in 10 ms of mixer audio.
 pub const MIX_10MS: usize = (MIX_RATE as usize / 100) * MIX_CHANNELS;
 
-/// A source starts (and restarts after an underrun) only once this much audio is queued, so a
-/// late packet produces one short gap instead of constant crackle.
+/// A source starts only once this much audio is queued, so a late packet produces one short gap
+/// instead of constant crackle. This is the network case; after an underrun a source only comes
+/// back through this prime once it has drained short [`UNDERRUN_DEPRIME`] blocks in a row (a real
+/// stall). A single short drain is a blip — a local clip with a lead, a scheduler hiccup — and
+/// plays straight through: the dip costs the dip, not the 30 ms re-prime.
 const PRIME_SAMPLES: usize = 3 * MIX_10MS; // 30 ms
-/// Hard cap per source; older audio is dropped beyond it so latency stays bounded.
-const MAX_SAMPLES: usize = 20 * MIX_10MS; // 200 ms
+/// Consecutive short/empty drains that de-prime a source back into [`PRIME_SAMPLES`] priming.
+const UNDERRUN_DEPRIME: u8 = 3;
+/// Hard cap per source; older audio is dropped beyond it so latency stays bounded. The clip player
+/// queues ahead by its lead (`AUDIO_LEAD_MS` = 300 ms, see clips_player.rs), so the cap must sit
+/// above that or the player's own pushes would start dropping the oldest audio; 600 ms keeps the
+/// lead plus a chunk in flight. Voice/UI sources queue far below it in real time, so the larger
+/// bound only matters to the clip player.
+const MAX_SAMPLES: usize = 60 * MIX_10MS; // 600 ms
 
 pub type SourceId = u64;
 
@@ -124,6 +133,9 @@ impl SourceCtl {
 struct Source {
     buf: VecDeque<i16>,
     primed: bool,
+    /// Consecutive blocks that drained short of the requested length; at [`UNDERRUN_DEPRIME`] the
+    /// source de-primes (see [`Mixer::mix_with_deafen`]).
+    underrun_streak: u8,
     ctl: SourceCtl,
     /// v1.1: voice sources are deafened; stream sources (a screen share being watched) are not.
     kind: SourceKind,
@@ -252,7 +264,7 @@ impl Mixer {
         let applied = ctl.target();
         g.sources.insert(
             id,
-            Source { buf: VecDeque::with_capacity(MAX_SAMPLES), primed: false, ctl, kind, applied, underruns: 0, overflow_drops: 0 },
+            Source { buf: VecDeque::with_capacity(MAX_SAMPLES), primed: false, underrun_streak: 0, ctl, kind, applied, underruns: 0, overflow_drops: 0 },
         );
         id
     }
@@ -528,8 +540,18 @@ impl Mixer {
                 }
             }
             if n < out.len() {
-                s.primed = false;
+                // A short drain: the rest of this block goes out as silence. The source stays
+                // primed so a single dip costs the dip, not the 30 ms re-prime; only a real
+                // stall — this many consecutive short/empty blocks — de-primes it back into
+                // priming. The counter stays honest: every short block is an underrun.
+                s.underrun_streak += 1;
                 s.underruns += 1;
+                if s.underrun_streak >= UNDERRUN_DEPRIME {
+                    s.primed = false;
+                    s.underrun_streak = 0;
+                }
+            } else {
+                s.underrun_streak = 0;
             }
         }
         if !sounds.is_empty() {
@@ -624,20 +646,51 @@ mod tests {
     }
 
     #[test]
-    fn underrun_pads_with_silence_and_reprimes() {
+    fn a_single_partial_drain_pads_with_silence_and_stays_primed() {
         let m = Mixer::new();
         let id = m.add_source();
         m.push(id, &filled(5, PRIME_SAMPLES));
-        let mut out = vec![0i16; 2 * PRIME_SAMPLES];
+        let mut out = vec![0i16; 2 * MIX_10MS]; // 20 ms asked, 30 ms queued: nothing short yet.
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 5));
+        // One partial drain (10 ms out of 20 ms asked): the rest of the block is silence, the
+        // source stays primed, and the underrun is counted.
+        let mut out = vec![9i16; 2 * MIX_10MS];
+        m.mix(&mut out);
+        assert!(out[..MIX_10MS].iter().all(|&s| s == 5));
+        assert!(out[MIX_10MS..].iter().all(|&s| s == 0), "the dip is silence, not a re-prime");
+        assert_eq!(m.source_stats(id).unwrap().underruns, 1);
+        // Still primed: the next block plays as soon as audio arrives — a single dip costs the
+        // dip, not the 30 ms prime (the old behavior gap-stretched it to >= 30 ms + a click).
+        m.push(id, &filled(7, MIX_10MS));
+        let mut out = vec![0i16; MIX_10MS];
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 7));
+    }
+
+    #[test]
+    fn three_consecutive_partial_drains_de_prime_and_require_the_prime_again() {
+        let m = Mixer::new();
+        let id = m.add_source();
+        m.push(id, &filled(5, PRIME_SAMPLES));
+        let mut out = vec![0i16; 2 * PRIME_SAMPLES]; // 60 ms asked, 30 ms queued.
         m.mix(&mut out);
         assert!(out[..PRIME_SAMPLES].iter().all(|&s| s == 5));
         assert!(out[PRIME_SAMPLES..].iter().all(|&s| s == 0));
         assert_eq!(m.source_stats(id).unwrap().underruns, 1);
-        // Not primed again until 30 ms is queued.
+        // Two more empty blocks: the third consecutive short drain de-primes the source.
+        let mut out = vec![0i16; MIX_10MS];
+        m.mix(&mut out);
+        m.mix(&mut out);
+        assert_eq!(m.source_stats(id).unwrap().underruns, 3, "every short drain is counted");
+        // Not primed again until 30 ms is queued (the network-style prime is back).
         m.push(id, &filled(5, MIX_10MS));
         let mut out = vec![1i16; MIX_10MS];
         m.mix(&mut out);
         assert!(out.iter().all(|&s| s == 0));
+        m.push(id, &filled(5, 2 * MIX_10MS));
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 5));
     }
 
     #[test]

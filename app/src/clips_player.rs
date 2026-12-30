@@ -380,8 +380,10 @@ const W: f32 = 880.0;
 const VIDEO_H: f32 = 452.0;
 /// The widest preview texture the player uploads (the video pane is 880 px wide).
 const PREVIEW_MAX_W: usize = 1280;
-/// How much audio the playback thread keeps queued ahead of the clock.
-const AUDIO_LEAD_MS: u64 = 120;
+/// How much audio the playback thread keeps queued ahead of the clock. 300 ms absorbs a video
+/// decode stall (a 1080p frame is ~12-25 ms; a mid-GOP seek more) without the mixer running dry;
+/// it stays under the mixer's per-source cap (`MAX_SAMPLES` = 600 ms) so `push` never drops.
+const AUDIO_LEAD_MS: u64 = 300;
 /// The shortest selection the trim handles allow.
 const MIN_TRIM_MS: u64 = 500;
 
@@ -1004,6 +1006,9 @@ fn run(
     );
     let mut source: SourceId = mixer.add_stream_source_with(SourceCtl::new(gain.clone(), None));
     let mut mask = AudioMask::ALL;
+    // Headroom divisor for the selection, decided once over the whole range (Trim/Tracks recompute
+    // it) so every 10 ms slice plays at the same level and the preview matches the export.
+    let mut scale = 1usize;
     let mut start = 0u64;
     let mut end = duration;
     let mut pos = 0u64;
@@ -1012,6 +1017,7 @@ fn run(
     let mut anchor = Instant::now();
     let mut anchor_pos = 0u64;
     let mut pending: Option<(VideoFrame, u64)> = None;
+    let mut stats_at = Instant::now();
 
     let rearm = |mixer: &vox_client_core::audio::Mixer, source: &mut SourceId, gain: &Arc<Gain>| {
         mixer.remove_source(*source);
@@ -1053,6 +1059,7 @@ fn run(
                 PlayCmd::Trim { start: s, end: e } => {
                     start = s.min(duration.saturating_sub(1));
                     end = e.clamp(start + 1, duration);
+                    scale = audio.headroom(start, end, mask);
                     if pos < start || pos >= end {
                         pos = start;
                         let _ = file.seek(pos);
@@ -1070,6 +1077,7 @@ fn run(
                         voice: bits & 2 != 0,
                         app: bits & 4 != 0,
                     };
+                    scale = audio.headroom(start, end, mask);
                     rearm(&mixer, &mut source, &gain);
                     queued = pos;
                 }
@@ -1094,7 +1102,7 @@ fn run(
             }
             while queued < pos + AUDIO_LEAD_MS && queued < end {
                 let to = (queued + 10).min(end);
-                let pcm = audio.mix(queued, to, mask);
+                let pcm = audio.mix_at(queued, to, mask, scale);
                 if !pcm.is_empty() {
                     mixer.push(source, &pcm);
                 }
@@ -1126,6 +1134,20 @@ fn run(
             if pts != shown {
                 shown = pts;
                 let _ = frames.try_send(EngineMsg::Frame(preview_frame(frame)));
+            }
+        }
+        if stats_at.elapsed() >= Duration::from_secs(1) {
+            stats_at = Instant::now();
+            if let Some(st) = mixer.source_stats(source) {
+                // Verification: with the softened underrun + the 300 ms lead, `underruns` should
+                // stay flat during playback and `overflow_drops` stay 0 (lead < the 600 ms cap).
+                tracing::info!(
+                    target: "clips-play",
+                    queued_ms = st.queued_samples as u64 / 96,
+                    underruns = st.underruns,
+                    overflow_drops = st.overflow_drops,
+                    "clip playback audio"
+                );
             }
         }
         std::thread::sleep(Duration::from_millis(5));
