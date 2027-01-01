@@ -52,7 +52,7 @@ RUN case "$TARGETARCH" in \
 # --------------------------------------------------------------- runtime stage
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 1000 kumacord \
  && useradd --uid 1000 --gid 1000 --home /data --shell /usr/sbin/nologin kumacord
