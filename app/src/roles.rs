@@ -8,8 +8,8 @@ use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use std::sync::mpsc as std_mpsc;
 use vox_client_core::hub::HubClient;
 use vox_proto::{
-    Account, AuditEntry, ChannelId, ChannelKind, ClaimOwnerResponse, CustomRole, MemberInfo, MessageId, ModAction, PrivateAccess, ResetPasswordResponse, Role,
-    ServerEvent, SetPasswordRequest, SetPasswordResponse, User, UserId, perm,
+    Account, AuditEntry, ChannelId, ChannelKind, ChannelOverride, ClaimOwnerResponse, CustomRole, MemberInfo, MessageId, ModAction, OverwriteTarget, PrivateAccess,
+    ResetPasswordResponse, Role, ServerEvent, SetPasswordRequest, SetPasswordResponse, User, UserId, perm,
     PERSONAL_PASSWORD_MAX, PERSONAL_PASSWORD_MIN,
 };
 
@@ -162,6 +162,8 @@ fn audit_action_pt(action: &str) -> String {
         vox_proto::AUDIT_SET_BADGES => "mudou as badges de".into(),
         vox_proto::AUDIT_BAN => "baniu".into(),
         vox_proto::AUDIT_UNBAN => "removeu o banimento de".into(),
+        vox_proto::AUDIT_KICK => "expulsou".into(),
+        vox_proto::AUDIT_TIMEOUT => "silenciou por tempo".into(),
         vox_proto::AUDIT_ROLE_CREATE => "criou o cargo".into(),
         vox_proto::AUDIT_ROLE_UPDATE => "editou o cargo".into(),
         vox_proto::AUDIT_ROLE_DELETE => "apagou o cargo".into(),
@@ -243,6 +245,12 @@ pub enum AdminCmd {
     Ban { user: User, reason: String },
     /// v1.1: remove the ban.
     Unban { user: UserId },
+    /// v1.1: kick with a reason (Discord parity): the person is out, the account stays — a new
+    /// invite brings them back. `KICK_MEMBERS`.
+    KickUser(UserId, String),
+    /// v1.1: timeout — silence for a number of minutes (Discord parity); the cut ends by itself.
+    /// `MODERATE_MEMBERS`, `TIMEOUT_MINUTES_MIN..=TIMEOUT_MINUTES_MAX`.
+    TimeoutUser(UserId, u64, String),
     /// v2.0: erase the account for good (the name stays reserved as a tombstone). Admin+ only,
     /// and only somebody the caller outranks.
     DeleteAccount { user: User },
@@ -262,6 +270,10 @@ pub enum AdminCmd {
     CreateChannel { name: String, kind: ChannelKind, private: Option<PrivateAccess>, category: Option<ChannelId> },
     /// "Canal privado" (v0.9): private with this list, or public again (`None`).
     SetChannelAccess { id: ChannelId, private: Option<PrivateAccess> },
+    /// v1.3 (Discord parity): the channel's (or category's) permission overwrites, the whole set.
+    GetChannelOverrides(ChannelId),
+    /// v1.3: replaces the channel's whole overwrite set.
+    SetChannelOverrides(ChannelId, Vec<ChannelOverride>),
     RenameChannel { id: ChannelId, name: String },
     /// v1.2: edit one channel's extras — the topic (text) and the bitrate and the user limit
     /// (voice). `None` fields are left alone, so the request only carries what moved.
@@ -316,6 +328,8 @@ pub enum AdminReply {
     Message(vox_proto::Message),
     /// v2.1: the channel's pinned messages (content still sealed on the wire).
     Pins(Vec<vox_proto::Message>),
+    /// v1.3: the channel's permission overwrites (the `GetChannelOverrides` answer).
+    Overrides(Vec<ChannelOverride>),
 }
 
 /// v1.3: the editor's draft as the wire request (the id lives in the URL).
@@ -348,6 +362,8 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::SetBadges { user, flags } => hub.set_badges(user, flags).await.map(|_| AdminReply::Done),
         C::Ban { user, reason } => hub.ban_user(user.id, &reason).await.map(|_| AdminReply::Done),
         C::Unban { user } => hub.unban_user(user).await.map(|_| AdminReply::Done),
+        C::KickUser(id, reason) => hub.kick_user(id, &reason).await.map(|_| AdminReply::Done),
+        C::TimeoutUser(id, minutes, reason) => hub.timeout_user(id, minutes, &reason).await.map(|_| AdminReply::Done),
         C::DeleteAccount { user } => hub.delete_user(user.id).await.map(|_| AdminReply::Done),
         C::CreateCustomRole { role } => hub.create_custom_role(&role_request(&role)).await.map(AdminReply::CustomRole),
         C::UpdateCustomRole { role } => hub.update_custom_role(role.id, &role_request(&role)).await.map(|_| AdminReply::Done),
@@ -357,6 +373,8 @@ pub async fn run_admin(hub: &HubClient, cmd: &AdminCmd) -> Result<AdminReply, St
         C::Audit { before } => hub.audit_log(before, AUDIT_PAGE).await.map(AdminReply::Audit),
         C::CreateChannel { name, kind, private, category } => hub.create_channel(&name, kind, private, category).await.map(|_| AdminReply::Done),
         C::SetChannelAccess { id, private } => hub.set_channel_access(id, private).await.map(|_| AdminReply::Done),
+        C::GetChannelOverrides(id) => hub.channel_overrides(id).await.map(AdminReply::Overrides),
+        C::SetChannelOverrides(id, overrides) => hub.set_channel_overrides(id, &overrides).await.map(|_| AdminReply::Done),
         C::RenameChannel { id, name } => hub.rename_channel(id, &name).await.map(|_| AdminReply::Done),
         C::EditChannel { id, req } => hub.edit_channel(id, &req).await.map(|_| AdminReply::Done),
         C::DeleteChannel { id } => hub.delete_channel(id).await.map(|_| AdminReply::Done),
@@ -448,8 +466,14 @@ pub fn admin_error(e: &anyhow::Error) -> String {
         "Essa mensagem não existe mais (talvez tenha sido apagada).".into()
     } else if l.contains("message must be 1-") {
         "A mensagem precisa ter de 1 a 4000 caracteres.".into()
+    } else if l.contains("minutes must be") {
+        format!("O tempo precisa ser de {} a {} minutos.", vox_proto::TIMEOUT_MINUTES_MIN, vox_proto::TIMEOUT_MINUTES_MAX)
     } else if l.contains("no permission: pin messages") {
         "Seu cargo não permite fixar mensagens.".into()
+    } else if l.contains("their role is not below yours") || l.contains("não está abaixo do seu") {
+        // The hierarchy refusal of a person-targeted action (kick, timeout, ban): the fixed
+        // ladder comes in English, the custom-role rule already in PT — one line for both.
+        "O cargo deles não está abaixo do seu.".into()
     } else if l.contains("http 403") && l.contains(&format!(": {}", vox_proto::ERR_DM_BLOCKED)) {
         "Não dá: um de vocês bloqueou o outro.".into()
     } else if l.contains("http 403") {
@@ -474,6 +498,9 @@ pub enum ServerTab {
     /// v1.3: the server's custom emojis (upload, rename, delete).
     Emojis,
     Channels,
+    /// v1.3: "Permissões" — per-channel overwrites ("ver sala por cargo", Discord parity). Only
+    /// offered where the hub would accept the call (`MANAGE_ROLES`).
+    Permissions,
     /// v0.8 (`host.rs`).
     Invites,
     /// "Registro de moderação".
@@ -551,9 +578,22 @@ pub struct RolesUi {
     /// v1.2: the extras draft of that channel. Empty means "unchanged" — the hub answers 400
     /// "nothing to change" for a body with no applicable field, so only what moved is sent.
     pub channel_draft: ChannelDraft,
+    /// v1.3: "Permissões" — the channel (or category) whose overwrites are open.
+    pub override_channel: Option<ChannelId>,
+    /// v1.3: the overwrite list as the hub sent it (the unsaved-changes mark compares against it)
+    /// and the edited draft the tri-state cells mutate. "Salvar" sends the whole set (`PUT`).
+    pub override_base: Option<Vec<ChannelOverride>>,
+    pub override_draft: Option<Vec<ChannelOverride>>,
+    /// v1.3: "Trocar de canal com alterações não salvas" — the channel being switched to while a
+    /// dirty draft waits for the answer.
+    pub confirm_switch_override: Option<ChannelId>,
     pub confirm_reset: Option<User>,
     /// v1.1: "Banir..." of this person, open as a dialog (the reason is typed inside).
     pub confirm_ban: Option<User>,
+    /// v1.1: "Expulsar..." of this person, open as a dialog (the reason is typed inside).
+    pub confirm_kick: Option<User>,
+    /// v1.1: "Silenciar por tempo..." of this person, open as a dialog (minutes + reason).
+    pub confirm_timeout: Option<User>,
     /// v2.0: "Excluir conta..." of this person, open as a dialog (the last word, no undo).
     pub confirm_delete_account: Option<User>,
     /// "Transferir posse do servidor": waiting for the owner's confirmation for this person.
@@ -961,6 +1001,22 @@ impl App {
                 let why = if reason.trim().is_empty() { String::new() } else { format!(" Motivo: {}.", reason.trim()) };
                 self.notice = Some(format!("{who} baniu você deste servidor.{why}"));
             }
+            ModAction::Kicked { ref reason, .. } => {
+                // Same cut as the ban: the hub kills the socket right after. The account stays —
+                // a new invite brings the person back.
+                if self.voice.channel.is_some() || self.voice.joining.is_some() {
+                    self.leave_voice();
+                }
+                let why = if reason.trim().is_empty() { String::new() } else { format!(" Motivo: {}.", reason.trim()) };
+                self.notice = Some(format!("{who} expulsou você deste servidor.{why} Um convite novo traz você de volta."));
+            }
+            ModAction::TimedOut { ref reason, .. } => {
+                if self.voice.channel.is_some() || self.voice.joining.is_some() {
+                    self.leave_voice();
+                }
+                let why = if reason.trim().is_empty() { String::new() } else { format!(" Motivo: {}.", reason.trim()) };
+                self.notice = Some(format!("{who} silenciou você neste servidor até o tempo acabar.{why}"));
+            }
         }
     }
 
@@ -1087,6 +1143,15 @@ impl App {
                 self.roles.new_access = AccessDraft::default();
             }
             (AdminCmd::SetChannelAccess { id, .. }, _) if self.roles.editing_access.as_ref().is_some_and(|(e, _)| *e == id) => self.roles.editing_access = None,
+            // v1.3: a late answer for a channel already left never lands (the guard); the new
+            // channel's own GET is in flight. A successful save makes the draft the new truth.
+            (AdminCmd::GetChannelOverrides(id), AdminReply::Overrides(list)) if self.roles.override_channel == Some(id) => {
+                self.roles.override_base = Some(list.clone());
+                self.roles.override_draft = Some(list);
+            }
+            (AdminCmd::SetChannelOverrides(id, overrides), _) if self.roles.override_channel == Some(id) => {
+                self.roles.override_base = Some(overrides);
+            }
             (AdminCmd::RenameChannel { .. }, _) => self.roles.renaming = None,
             (AdminCmd::EditChannel { id, .. }, _) if self.roles.editing_channel == Some(id) => self.roles.editing_channel = None,
             (AdminCmd::UploadEmoji { .. }, AdminReply::Emoji(e)) => {
@@ -1362,7 +1427,7 @@ impl App {
 
     /// Any of the server window's confirmations is up.
     fn server_confirming(&self) -> bool {
-        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_delete_emoji.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.roles.confirm_ban.is_some() || self.roles.confirm_delete_account.is_some() || self.host_confirming()
+        self.roles.confirm_delete.is_some() || self.roles.confirm_delete_category.is_some() || self.roles.confirm_delete_emoji.is_some() || self.roles.confirm_reset.is_some() || self.roles.confirm_transfer.is_some() || self.roles.confirm_ban.is_some() || self.roles.confirm_kick.is_some() || self.roles.confirm_timeout.is_some() || self.roles.confirm_delete_account.is_some() || self.roles.confirm_switch_override.is_some() || self.host_confirming()
     }
 
     /// "Servidor": the Discord-like settings of the server (Admin and Dono). A page list on the
@@ -1384,7 +1449,14 @@ impl App {
             self.roles.server_open = false;
             return;
         }
-        let tab = self.roles.tab;
+        // v1.3: "Permissões" is offered only where the hub would accept the call (`MANAGE_ROLES`);
+        // a stale tab there (the mask shrank mid-session) falls back to "Membros e cargos".
+        let may_perms = self.i_allow(perm::MANAGE_ROLES);
+        let mut tab = self.roles.tab;
+        if tab == ServerTab::Permissions && !may_perms {
+            tab = ServerTab::Members;
+            self.roles.tab = tab;
+        }
         let name = self.server_name.clone();
         let mut picked = None;
         let esc = !self.server_confirming() && !egui::Popup::is_any_open(ctx) && self.cmenu.open.is_none() && self.cmenu.chan_open.is_none() && self.cmenu.confirm.is_none();
@@ -1403,10 +1475,11 @@ impl App {
                     });
                 });
                 ui.add_space(space::L);
-                let pages: Vec<(&str, &str)> = SERVER_PAGES.iter().map(|(_, icon, label)| (*icon, *label)).collect();
-                let at = SERVER_PAGES.iter().position(|(t, _, _)| *t == tab).unwrap_or(0);
-                if let Some(i) = ui_kit::nav_list(ui, &pages, at) {
-                    picked = Some(SERVER_PAGES[i].0);
+                let pages: Vec<(ServerTab, &str, &str)> = SERVER_PAGES.iter().copied().filter(|(t, _, _)| *t != ServerTab::Permissions || may_perms).collect();
+                let names: Vec<(&str, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
+                let at = pages.iter().position(|(t, _, _)| *t == tab).unwrap_or(0);
+                if let Some(i) = ui_kit::nav_list(ui, &names, at) {
+                    picked = Some(pages[i].0);
                 }
             },
             |ui| {
@@ -1428,6 +1501,7 @@ impl App {
                     ServerTab::Roles => self.roles_tab(ui),
                     ServerTab::Emojis => self.emojis_tab(ui),
                     ServerTab::Channels => self.channels_tab(ui),
+                    ServerTab::Permissions => self.permissions_tab(ui),
                     ServerTab::Invites => {
                         ui_kit::page_title(ui, "Convites", Some(crate::host::INVITE_HINT));
                         self.invite_tools(ui);
@@ -1454,6 +1528,10 @@ impl App {
             self.roles.editing_access = None;
             self.roles.editing_category = None;
             self.roles.renaming = None;
+            self.roles.override_channel = None;
+            self.roles.override_base = None;
+            self.roles.override_draft = None;
+            self.roles.confirm_switch_override = None;
         }
     }
 
@@ -1559,6 +1637,73 @@ impl App {
                 }
                 None => {}
             }
+        } else if let Some(u) = self.roles.confirm_kick.clone() {
+            // v1.1: the kick dialog — with the reason, kept in egui's memory so the
+            // confirm closure borrows nothing from the app.
+            let reason_id = egui::Id::new("kick_reason_field");
+            match ui_kit::confirm(ctx, "server_kick", "Expulsar", "Expulsar", Kind::Danger, true, |ui| {
+                ui_kit::body_text(ui, format!("Expulsar {} deste servidor?", u.shown_name()));
+                ui_kit::hint(ui, "A pessoa sai na hora, mas a conta continua de pé: um convite novo traz ela de volta.");
+                ui.add_space(space::S);
+                let mut reason = ui.ctx().data_mut(|d| d.get_persisted::<String>(reason_id).unwrap_or_default());
+                ui.add(ui_kit::field(&mut reason).hint_text("Motivo (opcional: aparece pra pessoa e no registro)"));
+                ui.ctx().data_mut(move |d| d.insert_persisted(reason_id, reason));
+            }) {
+                Some(true) => {
+                    let reason = ctx.data_mut(|d| d.get_persisted::<String>(reason_id).unwrap_or_default());
+                    ctx.data_mut(|d| d.remove::<String>(reason_id));
+                    self.admin(AdminCmd::KickUser(u.id, reason.trim().to_owned()));
+                    self.roles.confirm_kick = None;
+                }
+                Some(false) => {
+                    let _ = ctx.data_mut(|d| d.remove::<String>(reason_id));
+                    self.roles.confirm_kick = None;
+                }
+                None => {}
+            }
+        } else if let Some(u) = self.roles.confirm_timeout.clone() {
+            // v1.1: the timeout dialog — minutes and an optional reason, kept in egui's memory
+            // so the confirm closure borrows nothing from the app. The minutes are validated
+            // here (the hub answers 400 "minutes must be 1-40320"); out of range the dialog
+            // stays open with the typed text and the banner says why.
+            let minutes_id = egui::Id::new("timeout_minutes_field");
+            let reason_id = egui::Id::new("timeout_reason_field");
+            match ui_kit::confirm(ctx, "server_timeout", "Silenciar por tempo", "Silenciar", Kind::Danger, true, |ui| {
+                ui_kit::body_text(ui, format!("Silenciar {} por quanto tempo?", u.shown_name()));
+                ui_kit::hint(ui, "A pessoa é desconectada e não consegue escrever, reagir nem falar até o tempo acabar — e depois volta sozinha, com a senha de sempre.");
+                ui.add_space(space::S);
+                ui_kit::field_label(ui, &format!("Minutos ({} a {} — 28 dias é o máximo)", vox_proto::TIMEOUT_MINUTES_MIN, vox_proto::TIMEOUT_MINUTES_MAX));
+                let mut minutes = ui.ctx().data_mut(|d| d.get_persisted::<String>(minutes_id).unwrap_or_default());
+                ui.add(ui_kit::field(&mut minutes).hint_text("ex.: 60").desired_width(140.0));
+                ui.ctx().data_mut(move |d| d.insert_persisted(minutes_id, minutes));
+                ui_kit::field_label(ui, "Motivo (opcional)");
+                let mut reason = ui.ctx().data_mut(|d| d.get_persisted::<String>(reason_id).unwrap_or_default());
+                ui.add(ui_kit::field(&mut reason).hint_text("Motivo (aparece pra pessoa e no registro)"));
+                ui.ctx().data_mut(move |d| d.insert_persisted(reason_id, reason));
+            }) {
+                Some(true) => {
+                    let minutes = ctx.data_mut(|d| d.get_persisted::<String>(minutes_id).unwrap_or_default());
+                    let reason = ctx.data_mut(|d| d.get_persisted::<String>(reason_id).unwrap_or_default());
+                    match minutes.trim().parse::<u64>() {
+                        Ok(m) if (vox_proto::TIMEOUT_MINUTES_MIN..=vox_proto::TIMEOUT_MINUTES_MAX).contains(&m) => {
+                            ctx.data_mut(|d| d.remove::<String>(minutes_id));
+                            ctx.data_mut(|d| d.remove::<String>(reason_id));
+                            self.admin(AdminCmd::TimeoutUser(u.id, m, reason.trim().to_owned()));
+                            self.roles.confirm_timeout = None;
+                        }
+                        _ => {
+                            self.roles.server_error =
+                                Some(format!("O tempo precisa ser de {} a {} minutos.", vox_proto::TIMEOUT_MINUTES_MIN, vox_proto::TIMEOUT_MINUTES_MAX));
+                        }
+                    }
+                }
+                Some(false) => {
+                    let _ = ctx.data_mut(|d| d.remove::<String>(minutes_id));
+                    let _ = ctx.data_mut(|d| d.remove::<String>(reason_id));
+                    self.roles.confirm_timeout = None;
+                }
+                None => {}
+            }
         } else if let Some(u) = self.roles.confirm_delete_account.clone() {
             // v2.0: the final one — no undo, so the dialog says exactly what survives.
             match ui_kit::confirm(ctx, "server_delete_account", "Excluir conta", "Excluir conta", Kind::Danger, true, |ui| {
@@ -1573,6 +1718,22 @@ impl App {
                     self.admin(AdminCmd::DeleteAccount { user: u });
                 }
                 Some(false) => self.roles.confirm_delete_account = None,
+                None => {}
+            }
+        } else if let Some(to) = self.roles.confirm_switch_override {
+            // v1.3: switching channels in "Permissões" with unsaved overwrites asks first.
+            match ui_kit::confirm(ctx, "server_switch_override", "Descartar alterações", "Descartar e trocar", Kind::Danger, true, |ui| {
+                ui_kit::body_text(ui, "Você mudou as permissões do canal sem salvar. Trocar de canal descarta essas mudanças.");
+                ui_kit::hint(ui, "Para guardar, volte ao canal e clique em \"Salvar\".");
+            }) {
+                Some(true) => {
+                    self.roles.override_channel = Some(to);
+                    self.roles.override_base = None;
+                    self.roles.override_draft = None;
+                    self.roles.confirm_switch_override = None;
+                    self.admin(AdminCmd::GetChannelOverrides(to));
+                }
+                Some(false) => self.roles.confirm_switch_override = None,
                 None => {}
             }
         }
@@ -1845,6 +2006,23 @@ impl App {
                         ui.close();
                     }
                 }
+                // v1.1 (Discord parity): kick — out of the server now, the account stays; a new
+                // invite brings the person back. The hub enforces the same bit and the hierarchy.
+                if self.i_allow(perm::KICK_MEMBERS) && !me && theirs != Role::Owner && mine.outranks(theirs) && m.banned.is_none() {
+                    any = true;
+                    if ui_kit::menu_item(ui, ph::SIGN_OUT, "Expulsar...", true, None) {
+                        self.roles.confirm_kick = Some(m.user.clone());
+                        ui.close();
+                    }
+                }
+                // v1.1 (Discord parity): timeout — cut like a ban, but it ends by itself.
+                if self.i_allow(perm::MODERATE_MEMBERS) && !me && theirs != Role::Owner && mine.outranks(theirs) && m.banned.is_none() {
+                    any = true;
+                    if ui_kit::menu_item(ui, ph::PAUSE, "Silenciar por tempo...", true, None) {
+                        self.roles.confirm_timeout = Some(m.user.clone());
+                        ui.close();
+                    }
+                }
                 // v2.0: erase the account for good (Admin+ only, and only somebody below me).
                 if mine.can_admin() && !me && theirs != Role::Owner && mine.outranks(theirs) {
                     any = true;
@@ -1936,6 +2114,41 @@ impl App {
         (perm::VIEW_AUDIT, "Registro de moderação", "Ler o registro."),
         (perm::RESET_PASSWORDS, "Redefinir senhas", "Gerar os códigos de uso único."),
         (perm::ADMINISTRATOR, "Administrador", "Tudo acima; não dá pra tirar de alguém com cargo menor."),
+        (perm::KICK_MEMBERS, "Expulsar", "Tirar o membro do servidor (a conta volta com um convite)."),
+        (perm::MANAGE_GUILD, "Gerenciar servidor", "Editar o servidor e revogar convites."),
+        (perm::PRIORITY_SPEAKER, "Falar com prioridade", "Subir ao palco na frente da fila."),
+        (perm::SEND_TTS_MESSAGES, "Mandar /tts", "Mensagem que o cliente fala em voz alta."),
+        (perm::EMBED_LINKS, "Links em cartão", "O link vira cartãozinho automático."),
+        (perm::READ_MESSAGE_HISTORY, "Ler o histórico", "Ver as mensagens anteriores a você."),
+        (perm::USE_EXTERNAL_EMOJIS, "Emojis de outros servidores", "Usar emoji de outro servidor que você está."),
+        (perm::VIEW_GUILD_INSIGHTS, "Insights do servidor", "Ver as métricas do servidor."),
+        (perm::DEAFEN_MEMBERS, "Ensurdecer no servidor", "O deafening que vale pra todos."),
+        (perm::USE_VAD, "Detecção de voz", "Falar sem apertar nada (voice activity)."),
+        (perm::CHANGE_NICKNAME, "Trocar o próprio apelido", "Mudar o próprio nickname."),
+        (perm::MANAGE_NICKNAMES, "Trocar apelidos", "Mudar o nickname dos outros."),
+        (perm::MANAGE_WEBHOOKS, "Gerenciar webhooks", "Criar e apagar webhooks."),
+        (perm::USE_APPLICATION_COMMANDS, "Comandos de aplicativo", "Usar /comandos."),
+        (perm::MODERATE_MEMBERS, "Silenciar por tempo", "Aplicar timeout num membro."),
+        (perm::USE_SOUNDBOARD, "Soundboard", "Tocar os sons do servidor."),
+        (perm::SEND_VOICE_MESSAGES, "Mensagens de voz", "Enviar áudio no chat."),
+        (perm::SET_VOICE_CHANNEL_STATUS, "Status do canal de voz", "Colocar um status na sala de voz."),
+        (perm::SEND_POLLS, "Enquetes", "Criar enquetes no chat."),
+        (perm::PIN_MESSAGES, "Fixar mensagens", "Fixar e desafixar mensagens."),
+        (perm::BYPASS_SLOWMODE, "Ignorar slowmode", "Falar mesmo com o canal em slowmode."),
+    ];
+
+    /// v1.3: the permission bits the "Permissões" editor shows — the ones that change what a
+    /// person may do *inside* one channel (Discord's overwrite table covers these too). Titles
+    /// and stories come from `PERMS`, in that order; the columns follow.
+    const OVERRIDE_BITS: [u64; 8] = [
+        perm::VIEW_CHANNEL,
+        perm::SEND_MESSAGES,
+        perm::ATTACH,
+        perm::CONNECT,
+        perm::SPEAK,
+        perm::VIDEO,
+        perm::STREAM,
+        perm::MENTION_EVERYONE,
     ];
 
     /// The colour swatches of the editor (Discord's role palette, roughly).
@@ -2777,6 +2990,204 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ "Permissões" (v1.3)
+
+    /// v1.3: "Permissões" — per-channel overwrites ("ver sala por cargo", Discord parity). Pick a
+    /// channel (or a category), then one row per target (@everyone, every custom role, every
+    /// person the hub applies overwrites to) with a tri-state cell per bit: ✓ allow, ✗ deny, —
+    /// no entry (the server-wide base decides). "Salvar" sends the whole set with one `PUT`, the
+    /// draft/confirm pattern the cargo and badge editors use.
+    fn permissions_tab(&mut self, ui: &mut egui::Ui) {
+        ui_kit::page_title(
+            ui,
+            "Permissões",
+            Some("Quem vê e fala em cada canal — por cargo ou por pessoa, por cima da base do @everyone. Dono e Admin sempre têm acesso a tudo."),
+        );
+        // ---- the picker: categories and channels share the id space (the hub's overwrites work
+        // on both). A channel that went takes the open editor with it.
+        let mut channels = self.channels.clone();
+        channels.sort_by_key(|c| (c.position, c.id));
+        let categories = self.categories.clone();
+        let label_of = |id: ChannelId| -> Option<String> {
+            if let Some(cat) = categories.iter().find(|c| c.id == id) {
+                return Some(format!("{}  {}", ph::FOLDER_OPEN, cat.name));
+            }
+            channels.iter().find(|c| c.id == id).map(|c| {
+                let icon = if c.kind == ChannelKind::Voice { ph::SPEAKER_HIGH } else { ph::HASH };
+                format!("{}  {}", icon, c.name)
+            })
+        };
+        if self.roles.override_channel.is_some_and(|id| label_of(id).is_none()) {
+            self.roles.override_channel = None;
+            self.roles.override_base = None;
+            self.roles.override_draft = None;
+        }
+        ui_kit::field_label(ui, "Canal ou categoria");
+        let mut pick = self.roles.override_channel;
+        let current = self.roles.override_channel.and_then(label_of).unwrap_or_else(|| "Escolha um canal...".to_string());
+        egui::ComboBox::from_id_salt("override_channel_pick")
+            .width(300.0)
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(280.0);
+                if categories.is_empty() && channels.is_empty() {
+                    ui.label(RichText::new("Nenhum canal ainda: crie um na aba \"Canais\".").color(theme::NEVOA()));
+                }
+                for cat in &categories {
+                    ui.selectable_value(&mut pick, Some(cat.id), format!("{}  {}", ph::FOLDER_OPEN, cat.name));
+                }
+                for c in &channels {
+                    let icon = if c.kind == ChannelKind::Voice { ph::SPEAKER_HIGH } else { ph::HASH };
+                    ui.selectable_value(&mut pick, Some(c.id), format!("{}  {}", icon, c.name));
+                }
+            });
+        if pick != self.roles.override_channel {
+            let dirty = self.roles.override_draft.is_some() && self.roles.override_draft != self.roles.override_base;
+            if dirty {
+                // Unsaved changes: ask before dropping them (the confirmation floats over the window).
+                if let Some(id) = pick {
+                    self.roles.confirm_switch_override = Some(id);
+                }
+            } else {
+                self.roles.override_channel = pick;
+                self.roles.override_base = None;
+                self.roles.override_draft = None;
+                if let Some(id) = pick {
+                    self.admin(AdminCmd::GetChannelOverrides(id));
+                }
+            }
+        }
+        ui.add_space(space::M);
+        let Some(channel) = self.roles.override_channel else {
+            ui_kit::hint(ui, "Escolha um canal (ou uma categoria) acima para editar quem vê e fala nele.");
+            return;
+        };
+        let Some(mut draft) = self.roles.override_draft.clone() else {
+            ui_kit::hint(ui, "Carregando as permissões deste canal...");
+            return;
+        };
+        // ---- the grid: one row per target, one tri-state cell per bit.
+        let cols: Vec<(u64, &'static str, &'static str, &'static str)> = Self::PERMS
+            .iter()
+            .filter(|(bit, _, _)| Self::OVERRIDE_BITS.contains(bit))
+            .map(|(bit, title, desc)| (*bit, *title, *desc, override_icon(*bit)))
+            .collect();
+        // The rows: @everyone, every custom role, then the people the hub actually applies
+        // overwrites to (`perms::channel_permissions` hands Admin and Owner the whole matrix, so
+        // they are not offered; an entry they already carry goes back untouched on save).
+        let mut targets: Vec<(OverwriteTarget, String, Option<Color32>, bool)> = Vec::new();
+        targets.push((OverwriteTarget::Role(vox_proto::EVERYONE_ROLE), "@everyone".into(), None, true));
+        for r in &self.roles.custom {
+            let name = format!("{} {}", r.emoji.as_deref().unwrap_or(""), r.name).trim().to_string();
+            targets.push((OverwriteTarget::Role(r.id), name, Some(role_color_of(r)), false));
+        }
+        if self.roles.members_loaded {
+            for m in self.roles.members.iter().filter(|m| m.user.role < Role::Admin) {
+                targets.push((OverwriteTarget::Member(m.user.id), m.user.shown_name().to_string(), None, false));
+            }
+        } else {
+            ui_kit::hint(ui, "Carregando a lista de pessoas...");
+        }
+        const TARGET_W: f32 = 230.0;
+        const CELL: f32 = 26.0;
+        let my_mask = self.my_mask();
+        ui_kit::group_frame()
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                // The header: one icon per column; the hover tells the whole story. Every row (and
+                // the header) lays out the same prefix — 12 px dot slot, 4 px, then the name — so
+                // the columns line up whether or not the row carries a role colour.
+                ui.horizontal(|ui| {
+                    ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                    ui.add_space(space::S);
+                    ui.add_sized(
+                        Vec2::new(TARGET_W - 16.0, 20.0),
+                        egui::Label::new(RichText::new("Cargo / pessoa").font(theme::semibold(11.0)).color(theme::NEVOA())),
+                    );
+                    for (_, title, desc, icon) in &cols {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CELL), egui::Sense::hover());
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *icon, theme::body(13.0), theme::GIZ());
+                        resp.on_hover_text(format!("{title} — {desc}"));
+                    }
+                });
+                ui.add_space(space::XS);
+                for (target, name, color, strong) in &targets {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                        if let Some(c) = color {
+                            ui.painter().circle_filled(dot.center(), 5.0, *c);
+                        }
+                        ui.add_space(space::S);
+                        let text = RichText::new(name.clone())
+                            .font(if *strong { theme::semibold(13.0) } else { theme::body(12.5) })
+                            .color(color.unwrap_or(theme::GIZ()));
+                        ui.add_sized(Vec2::new(TARGET_W - 16.0, 22.0), egui::Label::new(text).truncate());
+                        for (bit, title, desc, _) in &cols {
+                            let state = override_cell(&draft, *target, *bit);
+                            // The hub refuses to grant a bit the caller does not have: the cell
+                            // then cycles — (no entry) → ✗ → (no entry), never through ✓.
+                            let grant_ok = my_mask & bit != 0;
+                            let next = if grant_ok { (state + 1) % 3 } else if state == 0 { 2 } else { 0 };
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CELL), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, radius::BUTTON, theme::ROW_HOVER());
+                            }
+                            let (icon, tint) = match state {
+                                1 => (ph::CHECK, theme::ONLINE),
+                                2 => (ph::X, theme::AO_VIVO),
+                                _ => (ph::MINUS, theme::NEVOA()),
+                            };
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, theme::body(13.0), tint);
+                            let now = match state {
+                                1 => "liberada neste canal",
+                                2 => "bloqueada neste canal",
+                                _ => "sem entrada (a base do servidor decide)",
+                            };
+                            let to = match next {
+                                1 => "liberar",
+                                2 => "bloquear",
+                                _ => "tirar a entrada",
+                            };
+                            if resp.clicked() {
+                                set_override_cell(&mut draft, *target, *bit, next);
+                            }
+                            // `on_hover_text` consumes the response, so it goes last.
+                            resp.on_hover_text(format!("{title}\n{desc}\n\nAgora: {now}. Clique para: {to}."));
+                        }
+                    });
+                }
+            });
+        self.roles.override_draft = Some(draft);
+        let dirty = self.roles.override_draft.as_ref() != self.roles.override_base.as_ref();
+        ui.add_space(space::S);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            if ui.add_enabled_ui(dirty, |ui| ui_kit::button_sized(ui, Kind::Primary, Size::Small, None, "Salvar")).inner.clicked() {
+                if let Some(list) = self.roles.override_draft.clone() {
+                    self.admin(AdminCmd::SetChannelOverrides(channel, list));
+                }
+            }
+            if ui.add_enabled_ui(dirty, |ui| ui_kit::button_sized(ui, Kind::Ghost, Size::Small, None, "Descartar")).inner.clicked() {
+                self.roles.override_draft = self.roles.override_base.clone();
+            }
+            let n = self.roles.override_draft.as_ref().map_or(0, |v| v.len());
+            let note = if n == 0 {
+                "Sem entradas: a base do @everyone decide tudo neste canal.".to_string()
+            } else {
+                format!("{n} {}", if n == 1 { "entrada neste canal" } else { "entradas neste canal" })
+            };
+            ui.label(RichText::new(note).font(theme::body(11.0)).color(theme::NEVOA()));
+        });
+        ui.add_space(space::M);
+        ui_kit::hint(
+            ui,
+            "✓ libera no canal, ✗ bloqueia no canal, — não tem entrada (a base do @everyone e os cargos decidem). \
+             Ninguém libera uma permissão que não tem. Dono e Admin ignoram permissões de canal e não aparecem na lista.",
+        );
+    }
+
     // ------------------------------------------------------------ "Registro de moderação"
 
     fn audit_tab(&mut self, ui: &mut egui::Ui) {
@@ -2936,11 +3347,66 @@ fn emoji_name_hint(stem: &str) -> String {
     out.chars().take(32).collect::<String>()
 }
 
-const SERVER_PAGES: [(ServerTab, &str, &str); 7] = [
+/// v1.3: the icon of one overwrite column (one per bit the editor shows).
+fn override_icon(bit: u64) -> &'static str {
+    match bit {
+        perm::VIEW_CHANNEL => ph::EYE,
+        perm::SEND_MESSAGES => ph::PAPER_PLANE_RIGHT,
+        perm::ATTACH => ph::IMAGE,
+        perm::CONNECT => ph::SPEAKER_HIGH,
+        perm::SPEAK => ph::MICROPHONE,
+        perm::VIDEO => ph::VIDEO_CAMERA,
+        perm::STREAM => ph::SCREENCAST,
+        _ => ph::AT,
+    }
+}
+
+/// v1.3: the tri-state of one cell in the draft: 0 = "—" (no entry, the server-wide base decides),
+/// 1 = "✓" (allow), 2 = "✗" (deny).
+fn override_cell(overrides: &[ChannelOverride], target: OverwriteTarget, bit: u64) -> u8 {
+    match overrides.iter().find(|o| o.target == target) {
+        Some(o) if o.allow & bit != 0 => 1,
+        Some(o) if o.deny & bit != 0 => 2,
+        _ => 0,
+    }
+}
+
+/// v1.3: moves one cell to `next`, the Discord way: allow and deny are exclusive per bit, and an
+/// entry left without bits goes away ("—" = the server-wide base decides again). Bits outside the
+/// editor's matrix survive — the `PUT` carries the whole set, so nothing else on the wire moves.
+fn set_override_cell(overrides: &mut Vec<ChannelOverride>, target: OverwriteTarget, bit: u64, next: u8) {
+    let pos = overrides.iter().position(|o| o.target == target);
+    match (pos, next) {
+        (Some(i), 0) => {
+            let o = &mut overrides[i];
+            o.allow &= !bit;
+            o.deny &= !bit;
+            if o.allow == 0 && o.deny == 0 {
+                overrides.remove(i);
+            }
+        }
+        (Some(i), 1) => {
+            let o = &mut overrides[i];
+            o.allow |= bit;
+            o.deny &= !bit;
+        }
+        (Some(i), _) => {
+            let o = &mut overrides[i];
+            o.deny |= bit;
+            o.allow &= !bit;
+        }
+        (None, 1) => overrides.push(ChannelOverride { target, allow: bit, deny: 0 }),
+        (None, 2) => overrides.push(ChannelOverride { target, allow: 0, deny: bit }),
+        (None, _) => {}
+    }
+}
+
+const SERVER_PAGES: [(ServerTab, &str, &str); 8] = [
     (ServerTab::Members, ph::USERS, "Membros e cargos"),
     (ServerTab::Roles, ph::GAVEL, "Cargos"),
     (ServerTab::Emojis, ph::SMILEY, "Emojis"),
     (ServerTab::Channels, ph::HASH, "Canais"),
+    (ServerTab::Permissions, ph::EYE, "Permissões"),
     (ServerTab::Invites, ph::ENVELOPE_SIMPLE, "Convites"),
     (ServerTab::Audit, ph::CLIPBOARD_TEXT, "Registro de moderação"),
     (ServerTab::Settings, ph::GEAR_SIX, "Configurações do servidor"),
@@ -2989,6 +3455,83 @@ mod tests {
         assert_eq!(audit_action_pt(vox_proto::AUDIT_INVITE_CREATE), "criou o convite");
         assert_eq!(audit_detail_pt(vox_proto::AUDIT_INVITE_CREATE, "#1 86400s 5x"), "#1 · vale 24 horas · até 5 pessoas");
         assert_eq!(audit_detail_pt(vox_proto::AUDIT_INVITE_CREATE, "#2 sem prazo ilimitado"), "#2 · sem prazo · sem limite de pessoas");
+    }
+
+    /// v1.1 (kick/timeout parity): the two actions have their own words in the moderation log,
+    /// and the refusals the hub answers them with read in Portuguese.
+    #[test]
+    fn kick_and_timeout_read_in_portuguese() {
+        assert_eq!(audit_action_pt(vox_proto::AUDIT_KICK), "expulsou");
+        assert_eq!(audit_action_pt(vox_proto::AUDIT_TIMEOUT), "silenciou por tempo");
+        let e = |s: &str| anyhow::anyhow!("{s}");
+        // The hierarchy refusal: English on the fixed ladder, PT on the custom-role rule.
+        assert!(admin_error(&e("kick failed: HTTP 403 Forbidden: their role is not below yours")).contains("abaixo do seu"));
+        assert!(admin_error(&e("silence failed: HTTP 403 Forbidden: o cargo deles não está abaixo do seu")).contains("abaixo do seu"));
+        assert_eq!(admin_error(&e("kick failed: HTTP 403 Forbidden: your role does not allow this")), "Seu cargo não permite isso.");
+        assert!(admin_error(&e("silence failed: HTTP 404 Not Found: ")).contains("versão antiga"));
+        assert!(admin_error(&e("silence failed: HTTP 400 Bad Request: minutes must be 1-40320")).contains("40320"));
+    }
+
+    /// v1.1: the plumbing round-trip — `AdminCmd::KickUser`/`TimeoutUser` through `run_admin` and
+    /// the `HubClient` land on the hub's mod routes with the bodies the routes expect, and the
+    /// answer comes back as `AdminReply::Done`.
+    #[tokio::test]
+    async fn kick_and_timeout_cmds_reach_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else { return };
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                            break p;
+                        }
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    };
+                    let len: usize = String::from_utf8_lossy(&buf[..head_end])
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    *sink.lock().unwrap() = buf;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let hub = HubClient::new(&format!("http://{addr}")).unwrap();
+        hub.set_token(Some("t".into()));
+        let r = run_admin(&hub, &AdminCmd::KickUser(UserId(7), "briga".into())).await;
+        assert!(matches!(r, Ok(AdminReply::Done)), "{r:?}");
+        let req = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(req.starts_with("POST /api/mod/users/7/kick HTTP/1.1"), "{req}");
+        assert!(req.contains(r#""reason":"briga""#), "{req}");
+
+        let r = run_admin(&hub, &AdminCmd::TimeoutUser(UserId(7), 30, "flood".into())).await;
+        assert!(matches!(r, Ok(AdminReply::Done)), "{r:?}");
+        let req = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(req.starts_with("POST /api/mod/users/7/timeout HTTP/1.1"), "{req}");
+        assert!(req.contains(r#""minutes":30"#), "{req}");
+        assert!(req.contains(r#""reason":"flood""#), "{req}");
     }
 
     #[test]
@@ -3096,7 +3639,35 @@ mod tests {
             covered |= bit;
         }
         assert_eq!(covered, perm::GRANTABLE, "o editor cobre exatamente as permissões concedíveis");
-        assert_eq!(App::PERMS.len(), 24);
+        assert_eq!(App::PERMS.len(), 45);
+    }
+
+    // ------------------------------------------------------------ the channel overwrites editor
+
+    /// v1.3: the tri-state cells — allow and deny are exclusive per bit, an entry left without
+    /// bits goes away ("—" = the base decides), and bits outside the editor's matrix survive the
+    /// round trip (the `PUT` carries the whole set).
+    #[test]
+    fn override_cells_round_trip_the_draft() {
+        let t = OverwriteTarget::Role(3);
+        let mut d: Vec<ChannelOverride> = Vec::new();
+        assert_eq!(override_cell(&d, t, perm::SPEAK), 0, "sem entrada");
+        set_override_cell(&mut d, t, perm::SPEAK, 1);
+        assert_eq!(d, vec![ChannelOverride { target: t, allow: perm::SPEAK, deny: 0 }]);
+        set_override_cell(&mut d, t, perm::SPEAK, 2);
+        assert_eq!(d, vec![ChannelOverride { target: t, allow: 0, deny: perm::SPEAK }], "deny limpa o allow do mesmo bit");
+        set_override_cell(&mut d, t, perm::SEND_MESSAGES, 1);
+        assert_eq!(override_cell(&d, t, perm::SPEAK), 2);
+        assert_eq!(override_cell(&d, t, perm::SEND_MESSAGES), 1, "dois bits na mesma entrada");
+        set_override_cell(&mut d, t, perm::SPEAK, 0);
+        assert_eq!(override_cell(&d, t, perm::SEND_MESSAGES), 1, "sai só o bit pedido");
+        set_override_cell(&mut d, t, perm::SEND_MESSAGES, 0);
+        assert!(d.is_empty(), "entrada sem bits vai embora");
+        // A member entry keeps the bits the editor does not show.
+        let m = OverwriteTarget::Member(UserId(9));
+        let mut d = vec![ChannelOverride { target: m, allow: perm::MANAGE_MESSAGES, deny: 0 }];
+        set_override_cell(&mut d, m, perm::VIDEO, 2);
+        assert_eq!(d, vec![ChannelOverride { target: m, allow: perm::MANAGE_MESSAGES, deny: perm::VIDEO }]);
     }
 
     // ------------------------------------------------------------ the channel's extras editor

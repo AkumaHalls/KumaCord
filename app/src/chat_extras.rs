@@ -821,7 +821,7 @@ fn mention_chip(ui: &mut egui::Ui, chat: &ChatUi, caption: &str, s: &Span, me: O
     let (bg, fg) = match s.chip {
         Chip::User(u) if Some(u) == me => (theme::CHIP_ME_BG(), theme::CHIP_ME_TEXT()),
         Chip::Everyone => (theme::CHIP_ME_BG(), theme::CHIP_ME_TEXT()),
-        Chip::User(_) => (theme::CHIP_BG(), theme::LINK()),
+        Chip::User(_) => (theme::CHIP_BG(), theme::CHIP_TEXTO()),
         Chip::Role(_) => {
             let c = role_color.unwrap_or(theme::NEVOA());
             (c.gamma_multiply(0.22), c)

@@ -7,7 +7,8 @@
 //!   colour), Privacidade e segurança (local data, sign out), Dispositivos (remembered computers),
 //!   Criptografia (end-to-end encryption of messages and calls).
 //! - Aplicativo: Aparência (theme, interface scale, launch cinematic), Acessibilidade (reduced
-//!   motion, zoom) and Idioma.
+//!   motion, zoom), Idioma, Atalhos (global keyboard shortcuts) and Clipes (recording folder,
+//!   quality, hotkey, auto-delete).
 //! - Voz: Voz (devices and output volume, the mic test and the input sensitivity, noise
 //!   suppression, push-to-talk, the voice changer, alert sounds, the soundboard) and Vídeo (the
 //!   camera, hardware acceleration and the encoder, the Go Live defaults, watching streams).
@@ -97,8 +98,8 @@ impl SettingsGroup {
     fn pages(self) -> &'static [SettingsPage] {
         match self {
             SettingsGroup::Account => &[SettingsPage::Account, SettingsPage::Profiles, SettingsPage::Privacy, SettingsPage::Devices, SettingsPage::Encryption],
-            SettingsGroup::App => &[SettingsPage::Appearance, SettingsPage::Accessibility, SettingsPage::Language, SettingsPage::Clips],
-            SettingsGroup::Voice => &[SettingsPage::Voice, SettingsPage::Keybinds, SettingsPage::Video],
+            SettingsGroup::App => &[SettingsPage::Appearance, SettingsPage::Accessibility, SettingsPage::Language, SettingsPage::Keybinds, SettingsPage::Clips],
+            SettingsGroup::Voice => &[SettingsPage::Voice, SettingsPage::Video],
             SettingsGroup::Text => &[SettingsPage::Chat, SettingsPage::Notifications],
             SettingsGroup::Advanced => &[SettingsPage::Advanced, SettingsPage::About],
         }
@@ -497,6 +498,9 @@ impl App {
             // A different device was picked while testing: test that one.
             self.backend.send(Cmd::StopMicTest);
             self.start_mic_test();
+        }
+        if devices_before.0 != self.settings.input_device {
+            self.apply_input_device();
         }
         if close {
             self.flush_camera_settings(false);
@@ -931,7 +935,7 @@ impl App {
                 self.backend.send(Cmd::SetVolume(self.settings.volume_pct));
             }
         });
-        note(ui, "Microfone e alto-falante valem na próxima vez que você entrar na voz.", false);
+        note(ui, "O microfone muda na hora, mesmo durante uma chamada. O alto-falante vale na próxima vez que você entrar na voz.", false);
         forms::divider(ui);
         self.input_section(ui, ch);
         forms::divider(ui);

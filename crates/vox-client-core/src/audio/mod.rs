@@ -7,12 +7,15 @@ pub mod dfn;
 #[cfg(test)]
 mod denoise_eval;
 pub mod device;
+pub mod fake_mic;
 pub mod gate;
+mod mic_route;
 pub mod mic_test;
 pub mod mixer;
 pub mod prefs;
 pub mod resample;
 pub mod sine;
+pub mod speaking;
 pub mod ui_player;
 pub mod voicefx;
 #[cfg(test)]
@@ -20,6 +23,7 @@ mod voicefx_eval;
 
 pub use mixer::{Gain, Mixer, SoundTag, SourceCtl, SourceId, MAX_GAIN, MIX_10MS, MIX_CHANNELS, MIX_RATE, NO_TAG};
 pub use device::MicTap;
+pub use mic_route::MicStatus;
 pub use alerts::AlertKind;
 pub use prefs::{AudioPrefs, UserAudio};
 pub use denoise::{NoiseControl, NoiseLevel};

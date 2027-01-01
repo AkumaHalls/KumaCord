@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::{debug, info, warn};
 use url::Url;
 use vox_proto::{
-    ApiError, AuditEntry, AvatarResponse, Channel, ChannelAccessRequest, ChannelCategory, ChannelCreateRequest, ChannelId, ChannelKind, ChannelRenameRequest, ChannelReorderRequest, CategoryReorderRequest, ClaimOwnerRequest, CustomEmoji, EditChannelRequest, EmojiRenameRequest, EveryonePermissionsRequest, SetActivityRequest, SetChannelCategoryRequest, StructureReorderRequest,
+    ApiError, AuditEntry, AvatarResponse, Channel, ChannelAccessRequest, ChannelCategory, ChannelCreateRequest, ChannelId, ChannelKind, ChannelOverride, ChannelRenameRequest, ChannelReorderRequest, CategoryReorderRequest, ClaimOwnerRequest, CustomEmoji, EditChannelRequest, EmojiRenameRequest, EveryonePermissionsRequest, SetActivityRequest, SetChannelCategoryRequest, StructureReorderRequest,
     ClaimOwnerResponse, ClientEvent, E2eeKey, E2eeKeys, E2eePending, E2eeShare, E2eeStatus, E2eeUserKey, E2eeWrapped, HealthResponse, LinkPreview, LoginRequest, LoginResponse, MemberInfo, Message as ChatMessage, MessageId, ModMoveRequest, ModMuteRequest,
-    OkResponse, PrivateAccess, BanRequest, CustomRole, CustomRoleRequest, ResetPasswordResponse, Role, ServerEvent, SetBadgesRequest, SetPasswordRequest, SetPasswordResponse, SetRoleRequest, SetUserCustomRolesRequest, TransferOwnerRequest, UserId,
+    OkResponse, PrivateAccess, BanRequest, KickRequest, CustomRole, CustomRoleRequest, ResetPasswordResponse, Role, ServerEvent, SetBadgesRequest, SetPasswordRequest, SetPasswordResponse, SetRoleRequest, SetUserCustomRolesRequest, TimeoutRequest, TransferOwnerRequest, UserId,
     VoiceJoinResponse, PROTOCOL_VERSION,
 };
 
@@ -312,6 +312,21 @@ impl HubClient {
         self.post::<_, OkResponse>("unban", &format!("api/admin/users/{user}/unban"), &serde_json::json!({})).await.map(|_| ())
     }
 
+    /// `POST /api/mod/users/{id}/kick` (v1.1, Discord parity): the person is out — told why while
+    /// their socket can still hear it — but the account stays: a new invite brings them back.
+    pub async fn kick_user(&self, user: UserId, reason: &str) -> Result<()> {
+        self.post::<_, OkResponse>("kick", &format!("api/mod/users/{user}/kick"), &KickRequest { reason: reason.to_owned() }).await.map(|_| ())
+    }
+
+    /// `POST /api/mod/users/{id}/timeout` (v1.1, Discord parity): silence for `minutes` minutes
+    /// ([`vox_proto::TIMEOUT_MINUTES_MIN`] to [`vox_proto::TIMEOUT_MINUTES_MAX`]); the cut ends by
+    /// itself when the time passes. The call's label says "silence" on purpose: the app's error
+    /// mapper reads the word "timeout" as "the link gave up", and a transport failure here is a
+    /// dead hub, not a slow one — the HTTP status branches answer before the label is ever shown.
+    pub async fn timeout_user(&self, user: UserId, minutes: u64, reason: &str) -> Result<()> {
+        self.post::<_, OkResponse>("silence", &format!("api/mod/users/{user}/timeout"), &TimeoutRequest { minutes, reason: reason.to_owned() }).await.map(|_| ())
+    }
+
     /// `DELETE /api/admin/users/{id}` (v2.0): erase the account for good. The name stays
     /// reserved (nobody registers it again) and the messages keep their author.
     pub async fn delete_user(&self, user: UserId) -> Result<()> {
@@ -444,6 +459,21 @@ impl HubClient {
     /// `POST /api/admin/channels/{id}/access` (v0.9): private with this list, or public (`None`).
     pub async fn set_channel_access(&self, id: ChannelId, private: Option<PrivateAccess>) -> Result<()> {
         self.post::<_, OkResponse>("channel access", &format!("api/admin/channels/{id}/access"), &ChannelAccessRequest { private }).await.map(|_| ())
+    }
+
+    /// `GET /api/admin/channels/{id}/overrides` (v1.3, Discord parity): the channel's permission
+    /// overwrites — the `@everyone` / role / member entries that change the server-wide base on one
+    /// channel. Works for categories too (they share the id counter). Needs `MANAGE_ROLES`.
+    pub async fn channel_overrides(&self, id: ChannelId) -> Result<Vec<ChannelOverride>> {
+        self.get("channel overrides", self.url(&format!("api/admin/channels/{id}/overrides"))?).await
+    }
+
+    /// `PUT /api/admin/channels/{id}/overrides` (v1.3): replaces the channel's whole overwrite set.
+    /// The hub refuses a bit the caller does not have, so the editor only offers what `my_mask` grants.
+    pub async fn set_channel_overrides(&self, id: ChannelId, overrides: &[ChannelOverride]) -> Result<()> {
+        // `put` wants a sized body; the slice is copied into a Vec for the wire.
+        let body: Vec<ChannelOverride> = overrides.to_vec();
+        self.put::<_, OkResponse>("channel overrides", &format!("api/admin/channels/{id}/overrides"), &body).await.map(|_| ())
     }
 
     /// `POST /api/admin/channels/{id}/rename`
@@ -973,5 +1003,89 @@ Connection: close
         assert_eq!(ok.link_preview_image("https://example.com/").await, Some(vec![0xff, 0xd8, 0xff, 0xd9]));
         let huge = client(http("200 OK", "image/jpeg", &vec![0u8; MAX_PREVIEW_IMAGE_BYTES + 1])).await;
         assert_eq!(huge.link_preview_image("https://example.com/").await, None);
+    }
+
+    /// A one-connection server that records the raw request (headers + body, read to the end of
+    /// what `Content-Length` promises — the two can arrive in separate reads) and answers it
+    /// with `raw`. Returns its base URL and the recorded bytes.
+    async fn serve_capturing(raw: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = l.accept().await else { return };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                    break p;
+                }
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let len: usize = String::from_utf8_lossy(&buf[..head_end])
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            *sink.lock().unwrap() = buf;
+            let _ = sock.write_all(&raw).await;
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// v1.1 (kick/timeout parity): the two calls POST to the hub's mod routes with the JSON
+    /// bodies the routes expect — the path carries the id, the body carries the reason and the
+    /// minutes.
+    #[tokio::test]
+    async fn kick_and_timeout_hit_the_mod_routes() {
+        let ok = http("200 OK", "application/json", b"{\"ok\":true}");
+        let (base, seen) = serve_capturing(ok).await;
+        let c = HubClient::new(&base).unwrap();
+        c.set_token(Some("t".into()));
+        c.kick_user(UserId(7), "briga").await.unwrap();
+        let req = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(req.starts_with("POST /api/mod/users/7/kick HTTP/1.1"), "{req}");
+        assert!(req.contains(r#""reason":"briga""#), "{req}");
+
+        let (base, seen) = serve_capturing(ok).await;
+        let c = HubClient::new(&base).unwrap();
+        c.set_token(Some("t".into()));
+        c.timeout_user(UserId(7), 30, "flood").await.unwrap();
+        let req = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(req.starts_with("POST /api/mod/users/7/timeout HTTP/1.1"), "{req}");
+        assert!(req.contains(r#""minutes":30"#), "{req}");
+        assert!(req.contains(r#""reason":"flood""#), "{req}");
+    }
+
+    /// A refusal from either route must carry the status, so the app's error mapper answers it in
+    /// Portuguese ("Seu cargo não permite isso.") instead of blaming the connection.
+    #[tokio::test]
+    async fn a_refused_kick_or_timeout_carries_the_status() {
+        let refused = http("403 Forbidden", "application/json", b"{\"error\":\"your role does not allow this\"}");
+        let (base, _seen) = serve_capturing(refused).await;
+        let c = HubClient::new(&base).unwrap();
+        c.set_token(Some("t".into()));
+        let e = c.kick_user(UserId(7), "").await.unwrap_err();
+        assert!(format!("{e:#}").contains("HTTP 403"), "{e:#}");
+        let (base, _seen) = serve_capturing(refused).await;
+        let c = HubClient::new(&base).unwrap();
+        c.set_token(Some("t".into()));
+        let e = c.timeout_user(UserId(7), 30, "").await.unwrap_err();
+        assert!(format!("{e:#}").contains("HTTP 403"), "{e:#}");
     }
 }

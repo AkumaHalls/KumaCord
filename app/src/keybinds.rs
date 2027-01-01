@@ -136,6 +136,9 @@ pub fn vk_name(vk: u32) -> String {
         0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).map(String::from).unwrap_or_default(),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x04 => "Mouse do meio".into(),
+        0x05 => "Mouse botão 4".into(),
+        0x06 => "Mouse botão 5".into(),
         0x08 => "Backspace".into(),
         0x09 => "Tab".into(),
         0x0D => "Enter".into(),
@@ -382,7 +385,6 @@ impl Matcher {
         self.capture = Capture::Off;
     }
 
-    #[cfg(test)]
     pub fn capturing(&self) -> bool {
         self.capture != Capture::Off
     }
@@ -405,9 +407,12 @@ impl Matcher {
                 let m = own(held());
                 self.capture = Capture::Off;
                 if vk == VK_ESCAPE && m == 0 {
+                    tracing::info!(vk, "kbdiag: capture cancelled (Esc)");
                     emit(Msg::CaptureCancelled);
                 } else {
-                    emit(Msg::Captured { combo: Combo::new(vk, m), name: String::new() });
+                    let combo = Combo::new(vk, m);
+                    tracing::info!(?combo, "kbdiag: matcher emitting Captured");
+                    emit(Msg::Captured { combo, name: String::new() });
                 }
                 return;
             }
@@ -544,12 +549,25 @@ pub fn dispatch(vk: u32, down: bool, mods: impl FnOnce() -> u8, name: impl FnOnc
     let Some(sink) = sink else { return false };
     let typing = TYPING.load(Ordering::Relaxed);
     let mut name = Some(name);
-    let mut g = matcher();
-    g.on_key(vk, down, mods, typing, &mut |m| match m {
-        Msg::Captured { combo, .. } => sink(Msg::Captured { combo, name: name.take().map(|f| f()).unwrap_or_default() }),
-        other => sink(other),
-    });
-    g.ptt_down()
+    // The decisions run under the matcher lock; the sink calls run after it is released — the
+    // hook threads must never hold the lock while pumping the sink, or a busy frame pushes the
+    // low-level callback past the system's hook timeout and the hook is silently removed.
+    let mut out: Vec<Msg> = Vec::new();
+    let ptt = {
+        let mut g = matcher();
+        if g.capturing() {
+            tracing::info!(vk, down, "kbdiag: hook delivered a key while capturing");
+        }
+        g.on_key(vk, down, mods, typing, &mut |m| match m {
+            Msg::Captured { combo, .. } => out.push(Msg::Captured { combo, name: name.take().map(|f| f()).unwrap_or_default() }),
+            other => out.push(other),
+        });
+        g.ptt_down()
+    };
+    for m in out {
+        sink(m);
+    }
+    ptt
 }
 
 /// See [`Matcher::release_all`] (the window's own keys, without the hook).
@@ -581,7 +599,32 @@ pub fn feed(vk: u32, down: bool, mods: u8) {
     let _ = dispatch(vk, down, || mods, String::new);
 }
 
+/// Whether a mouse button is physically down right now (asynchronous state: it reads even when
+/// the window has no focus, and it sits below any hook chain and any driver) — the recording
+/// fallback for the middle / side buttons.
+#[cfg(windows)]
+pub fn mouse_key_down(vk: u32) -> bool {
+    imp::key_down(vk)
+}
+
+#[cfg(not(windows))]
+pub fn mouse_key_down(vk: u32) -> bool {
+    false
+}
+
 // ---------------------------------------------------------------- egui keys (macOS, fallback)
+
+/// The virtual key of an egui pointer button: only the middle / side mouse buttons are grabbable;
+/// Primary and Secondary stay with the UI itself (the Cancel button, for one).
+pub fn vk_of_pointer(button: eframe::egui::PointerButton) -> Option<u32> {
+    use eframe::egui::PointerButton as P;
+    match button {
+        P::Middle => Some(0x04),
+        P::Extra1 => Some(0x05),
+        P::Extra2 => Some(0x06),
+        _ => None,
+    }
+}
 
 /// The virtual key of an egui key (the same codes the Windows hook reports).
 pub fn vk_of_egui(key: eframe::egui::Key) -> Option<u32> {
@@ -700,15 +743,23 @@ pub use imp::KeyHook;
 #[cfg(windows)]
 mod imp {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT, RIDEV_INPUTSINK,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyNameTextW, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, GetKeyNameTextW, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_MBUTTON, VK_RMENU, VK_RWIN, VK_SHIFT,
+        VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW,
+        RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MOUSEHOOKSTRUCTEX, MSG,
+        WNDCLASSW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     use super::{MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT, MOD_WIN};
@@ -744,9 +795,31 @@ mod imp {
                             let _ = tx.send(None);
                             return;
                         }
+                        // Middle / side mouse buttons fire from the same pump: one thread can host
+                        // both low-level hooks.
+                        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
+                        if mouse_hook.is_null() {
+                            tracing::warn!("mouse shortcut hook failed; keyboard shortcuts keep working");
+                        }
+                        // Raw keyboard input sits OUTSIDE the hook chain: no other program can
+                        // blind it (a third-party keyboard hook that never calls CallNextHookEx
+                        // kills every later keyboard hook — the mouse ones keep working) and it
+                        // never swallows a key. It feeds the same dispatch as the hooks; duplicate
+                        // delivery is harmless (the matcher's `held` guard fires once per press).
+                        let raw_hwnd = raw_input_window();
+                        if raw_hwnd.is_null() {
+                            tracing::warn!("raw input window failed; global keys rely on the low-level hooks");
+                        }
                         let _ = tx.send(Some(GetCurrentThreadId()));
                         let mut msg: MSG = std::mem::zeroed();
-                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        loop {
+                            let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                            if got <= 0 {
+                                // The hook dies in silence here unless logged: the app keeps
+                                // believing the hook is alive until `KeyHook` is dropped.
+                                tracing::info!(got, "kbdiag: hook thread message loop ended");
+                                break;
+                            }
                             if msg.message == WM_TIMER && msg.hwnd.is_null() && msg.wParam == PTT_TIMER.get() {
                                 if !super::recheck_ptt(key_down) {
                                     stop_ptt_check();
@@ -758,6 +831,12 @@ mod imp {
                         }
                         stop_ptt_check();
                         UnhookWindowsHookEx(hook);
+                        if !mouse_hook.is_null() {
+                            UnhookWindowsHookEx(mouse_hook);
+                        }
+                        if !raw_hwnd.is_null() {
+                            DestroyWindow(raw_hwnd);
+                        }
                     }
                 })
                 .ok()?;
@@ -800,7 +879,7 @@ mod imp {
 
     /// The key is down now, says the system (up, too, while another desktop has the keyboard:
     /// the lock screen, a UAC prompt).
-    fn key_down(vk: u32) -> bool {
+    pub(super) fn key_down(vk: u32) -> bool {
         // SAFETY: a plain read of the asynchronous key state.
         unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
     }
@@ -845,10 +924,18 @@ mod imp {
         }
     }
 
+    /// Proof of life: the first keys the system actually delivers to this hook (the counter keeps
+    /// counting, only the log stops — a hook that never fires here is blinded by the system or by
+    /// another hook in the chain, not by our code).
+    static HOOK_KEYS_SEEN: AtomicU32 = AtomicU32::new(0);
+
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == 0 {
             // SAFETY: for WH_KEYBOARD_LL with code HC_ACTION, lparam points at a KBDLLHOOKSTRUCT.
             let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            if HOOK_KEYS_SEEN.fetch_add(1, Ordering::Relaxed) < 5 {
+                tracing::info!(vk = k.vkCode, msg = wparam as u32, "kbdiag: hook_proc called");
+            }
             let ptt = match wparam as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => super::dispatch(k.vkCode, true, held_mods, || key_name(k)),
                 WM_KEYUP | WM_SYSKEYUP => super::dispatch(k.vkCode, false, held_mods, || key_name(k)),
@@ -860,6 +947,107 @@ mod imp {
         }
         // SAFETY: the event goes on unchanged (never swallowed).
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// Same proof of life for the mouse hook (the first buttons the system delivers).
+    static MOUSE_KEYS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == 0 {
+            // SAFETY: for WH_MOUSE_LL with code HC_ACTION, lparam points at a MOUSEHOOKSTRUCTEX.
+            let m = unsafe { &*(lparam as *const MOUSEHOOKSTRUCTEX) };
+            if wparam as u32 != WM_MOUSEMOVE && MOUSE_KEYS_SEEN.fetch_add(1, Ordering::Relaxed) < 10 {
+                // Raw first buttons: if a side button never shows up here, the driver or a hook
+                // ahead in the chain ate it — not our parser.
+                tracing::info!(msg = wparam as u32, data = m.mouseData, "kbdiag: mouse event");
+            }
+            let press = match wparam as u32 {
+                WM_MBUTTONDOWN => Some((VK_MBUTTON as u32, true)),
+                WM_MBUTTONUP => Some((VK_MBUTTON as u32, false)),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    // High word of mouseData: 1 = XBUTTON1 (back), 2 = XBUTTON2 (forward).
+                    let x = (m.mouseData >> 16) as u16;
+                    let vk = if x == 2 { VK_XBUTTON2 } else { VK_XBUTTON1 };
+                    Some((vk as u32, wparam as u32 == WM_XBUTTONDOWN))
+                }
+                _ => None,
+            };
+            if let Some((vk, down)) = press {
+                if MOUSE_KEYS_SEEN.fetch_add(1, Ordering::Relaxed) < 5 {
+                    tracing::info!(vk, down, "kbdiag: mouse_hook_proc called");
+                }
+                // The click goes on to whatever is under the cursor: a mouse shortcut never
+                // swallows its button (same rule as the keyboard hook).
+                super::dispatch(vk, down, held_mods, || String::new());
+            }
+        }
+        // SAFETY: the event goes on unchanged (never swallowed).
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// Same proof of life for the raw-input path (the first keys it delivers).
+    static RAW_KEYS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+    /// The raw-input window's proc: keyboard events reach here even when a third-party hook chain
+    /// blinds the low-level keyboard hooks, because raw input is not a hook.
+    unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_INPUT {
+            // SAFETY: lparam holds a HRAWINPUT; the 8-aligned buffer fits the fixed-size keyboard
+            // RAWINPUT and GetRawInputData is given the exact header size.
+            let mut buf = [0u64; 8];
+            let mut size = std::mem::size_of_val(&buf) as u32;
+            let read = GetRawInputData(lparam as *mut std::ffi::c_void, RID_INPUT, buf.as_mut_ptr() as _, &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
+            if read != u32::MAX {
+                let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+                if raw.header.dwType == 1 {
+                    // 1 = RIM_TYPEKEYBOARD. Flags bit 0x01 (RI_KEY_BREAK) marks the release.
+                    let k = unsafe { &raw.data.keyboard };
+                    let down = k.Flags & 0x0001 == 0;
+                    let vk = k.VKey as u32;
+                    if vk != 0 {
+                        if RAW_KEYS_SEEN.fetch_add(1, Ordering::Relaxed) < 5 {
+                            tracing::info!(vk, down, "kbdiag: raw input delivered a key");
+                        }
+                        super::dispatch(vk, down, held_mods, || String::new());
+                    }
+                }
+            }
+        }
+        // SAFETY: everything this proc does not handle goes to the default processing.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// The invisible window that carries the raw keyboard input (see `raw_wnd_proc`).
+    unsafe fn raw_input_window() -> HWND {
+        let class_name: Vec<u16> = "KumaCordKeyRawInput\0".encode_utf16().collect();
+        // SAFETY: class and window creation on the hook thread; the proc is a plain extern fn.
+        unsafe {
+            RegisterClassW(&WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(raw_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            });
+            let hwnd = CreateWindowExW(0, class_name.as_ptr(), class_name.as_ptr(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            if !hwnd.is_null() {
+                let devices = [RAWINPUTDEVICE {
+                    usUsagePage: 0x01, // generic desktop
+                    usUsage: 0x06,     // keyboard
+                    dwFlags: RIDEV_INPUTSINK, // listen even without the focus, never swallow
+                    hwndTarget: hwnd,
+                }];
+                if RegisterRawInputDevices(devices.as_ptr(), 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    tracing::warn!("raw input registration failed; global keys rely on the low-level hooks");
+                }
+            }
+            hwnd
+        }
     }
 }
 

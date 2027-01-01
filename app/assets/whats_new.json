@@ -1,36 +1,36 @@
 {
-  "version": "2.2.0",
-  "date": "2026-12-22",
+  "version": "2.3.0",
+  "date": "2027-01-01",
   "hero": {
     "badge": "NOVO",
-    "title": "Mensagens novas e clipes",
-    "text": "Agora você edita e fixa mensagens e os chats privados saem da lista do servidor: as Mensagens diretas ganharam botão e tela próprios no rail, como no Discord."
+    "title": "Permissões por canal, clipes e cara de Discord",
+    "text": "Permissões por canal, clipes sem engasgo e a cara do Discord."
   },
   "cards": [
     {
-      "icon": "paper-plane-right",
-      "title": "Editar sem mandar de novo",
-      "text": "No menu ou no hover, \"Editar mensagem\" abre a barra: Enter salva, Esc cancela e a tag \"(editada)\" aparece no canal e nas DMs."
+      "icon": "eye",
+      "title": "Permissões por canal",
+      "text": "Configurações do servidor → Permissões: uma grade de alvos (@todos, cargos, membros) por permissão, com ✓ / ✗ / — e salvamento de uma vez."
     },
     {
-      "icon": "star",
-      "title": "Fixar o que importa",
-      "text": "Fixe até 50 mensagens por canal ou conversa; o painel \"Mensagens fixadas\" abre pelo cabeçalho e um clique salta para a mensagem."
+      "icon": "prohibit",
+      "title": "Expulsar e silenciar",
+      "text": "Kick e timeout no menu do membro, com hierarquia (o alvo precisa de cargo menor) e o silêncio que acaba sozinho quando o tempo passa."
     },
     {
-      "icon": "chat-centered-text",
-      "title": "Mensagens diretas com botão próprio",
-      "text": "O rail à esquerda ganhou o botão de Mensagens diretas (com contador de não lidas) e o ícone do servidor. Os chats privados saem da lista de salas e ficam na visão própria, com \"Nova mensagem\" e \"Excluir conversa\" no menu."
+      "icon": "microphone-stage",
+      "title": "Clipes sem engasgo",
+      "text": "A gravação de clipes ganhou linha do tempo por faixa de áudio e o playback não trava mais; o trocar de microfone e o indicador de quem fala entraram na chamada."
     },
     {
-      "icon": "film-strip",
-      "title": "Clipes com selo Beta",
-      "text": "Os clipes saíram da lista de salas e ganharam um card próprio na barra lateral, com a tag \"Beta\" brilhante. Tudo continua salvo neste computador."
+      "icon": "palette",
+      "title": "Cara de Discord",
+      "text": "Caixa de mensagem, tipografia e colunas no tom do tema escuro do Discord, com o chip de menção acima do contraste acessível."
     }
   ],
   "notes": [
-    "O botão de fixadas no cabeçalho abre a lista e salta para a mensagem.",
-    "Fechar esconde a DM da lista; Excluir apaga o histórico só para você.",
-    "Citação usa > no começo da linha; o spoiler fica coberto até o clique."
+    "As permissões usam as posições de bit do Discord.",
+    "Atalhos globais usam raw input, imune a hooks de terceiros.",
+    "Nada sobe ao servidor sem você salvar."
   ]
 }

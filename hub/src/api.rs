@@ -21,7 +21,7 @@ use crate::livekit_token;
 use crate::state::AppState;
 use crate::util::{now_ms, random_hex, sha256_hex};
 use crate::voice_guard::VoiceGuard;
-use crate::{admin, avatar, banner, db, e2ee, emoji, owner, profile, sounds, ws};
+use crate::{admin, avatar, banner, db, e2ee, emoji, kick_timeout, owner, profile, sounds, ws};
 
 pub fn router(state: AppState) -> Router {
     let limits = std::sync::Arc::new(state.tuning.limits.clone());
@@ -44,6 +44,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mod/users/{id}/disconnect", post(admin::disconnect))
         .route("/api/mod/users/{id}/move", post(admin::move_user))
         .route("/api/mod/users/{id}/stop-stream", post(admin::stop_stream))
+        // kick and timeout (Discord parity, `kick_timeout.rs`)
+        .route("/api/mod/users/{id}/kick", post(kick_timeout::kick_user))
+        .route("/api/mod/users/{id}/timeout", post(kick_timeout::timeout_user))
         .route("/api/admin/users", get(admin::users))
         .route("/api/admin/users/{id}/role", post(admin::set_role))
 .route("/api/admin/users/{id}/badges", put(admin::set_badges))
@@ -54,6 +57,7 @@ pub fn router(state: AppState) -> Router {
 .route("/api/admin/custom-roles/{id}", post(admin::update_custom_role).delete(admin::delete_custom_role))
 .route("/api/admin/users/{id}/custom-roles", post(admin::set_user_custom_roles))
 .route("/api/admin/everyone-permissions", post(admin::set_everyone_permissions))
+ .route("/api/admin/channels/{id}/overrides", get(admin::channel_overrides).put(admin::set_channel_overrides))
 // custom emojis (v1.2)
 .route("/api/emojis", get(emoji::list).post(emoji::upload).layer(DefaultBodyLimit::max(emoji::EMOJI_MAX_UPLOAD_BYTES + 4096)))
 .route("/api/emojis/{id}", get(emoji::image).delete(emoji::delete))
@@ -436,6 +440,21 @@ async fn login(
         tracing::warn!(user = %row.username, by = ?b.banned_by, "login refused: banned");
         let why = if b.reason.trim().is_empty() { String::new() } else { format!(" Motivo: {}.", b.reason.trim()) };
         return Err(ApiErr::new(StatusCode::FORBIDDEN, format!("Você foi banido deste servidor.{why}")));
+    }
+    // Timeout (Discord parity): a timed-out member does not come in while `timeout_until_ms`
+    // runs. The session this login just opened dies with the refusal (like the deleted one
+    // above); the minute the timeout ends, the login works again by itself.
+    if let Some(until) = s.db.call(move |c| db::timeout_until(c, row.id)).await? {
+        if until > now_ms() {
+            let session_hash = hash.clone();
+            let _ = s.db.call(move |c| c.execute("DELETE FROM sessions WHERE token_hash = ?1", [&session_hash])).await;
+            tracing::warn!(user = %row.username, until, "login refused: timed out");
+            let left = ((until - now_ms() + 59_999) / 60_000).max(1);
+            return Err(ApiErr::new(
+                StatusCode::FORBIDDEN,
+                format!("Você está temporariamente silenciado neste servidor. Poderá voltar em {left} min."),
+            ));
+        }
     }
     crate::invites::finish_login(&s, admission.clone(), row.id).await?;
     // Private channels (v0.9): a new account, or one whose password state changed outside this hub

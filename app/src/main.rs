@@ -22,6 +22,7 @@ mod clips_ui;
 mod context_menu;
 mod e2ee;
 mod filedlg;
+mod foreign_exc;
 mod forms;
 mod game_icons;
 mod game_integrations;
@@ -187,6 +188,10 @@ fn main() {
     }
     // Configurações → Sobre → "Abrir pasta dos registros".
     app::set_log_dir(args.log_dir.clone().unwrap_or_else(|| vox_log::default_log_dir("app")));
+    // A exceção nativa que cruza a FFI aborta sem passar pelo panic hook; o handler abaixo é o
+    // único lugar onde ela deixa traço (endereço do throw + stack), no diretório de logs.
+    foreign_exc::set_log_dir(args.log_dir.clone().unwrap_or_else(|| vox_log::default_log_dir("app")));
+    foreign_exc::install();
 
     // winit allows one event loop per process and egui owns it, so the Go Live viewer uses a
     // plain Win32 window instead.

@@ -1159,6 +1159,11 @@ impl App {
         self.gate_test.set_config(cfg);
     }
 
+    /// The microphone in the settings changed: a call in progress follows it at once.
+    pub fn apply_input_device(&self) {
+        self.backend.send(Cmd::SetInputDevice(self.settings.input_device.clone()));
+    }
+
     pub fn start_mic_test(&mut self) {
         self.settings_ui.mic_test = MicTestUi::Starting;
         self.settings_ui.mic_test_error = None;
@@ -2234,6 +2239,19 @@ impl App {
                 self.notice = Some(format!("{ICON_CAMERA} Sua câmera desligou: {reason}"));
             }
             VoiceEvent::ServerMuted { muted } => self.roles.session_server_muted = muted,
+            VoiceEvent::Mic(status) => {
+                tracing::info!(?status, "own microphone changed");
+                match crate::backend::mic_status_text(&status) {
+                    Some(text) => self.notice = Some(text),
+                    // A new choice: what was said about the old one no longer applies.
+                    None if self.notice.as_deref().is_some_and(crate::backend::is_mic_notice) => self.notice = None,
+                    None => {}
+                }
+            }
+            VoiceEvent::MicAvailable => {
+                self.voice.no_mic = false;
+                self.voice.warning = self.voice.warning.take().and_then(crate::backend::warning_without_mic);
+            }
             VoiceEvent::RtcStats {
                 rtt_ms,
                 loss_pct,

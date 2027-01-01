@@ -84,6 +84,7 @@ struct Palette {
     MENU: Color32,
     CAIXA: Color32,
     CAIXA_HOVER: Color32,
+    CAIXA_MENSAGEM: Color32,
     TRILHO: Color32,
     FUNDO: Color32,
     DESLIGADO: Color32,
@@ -93,6 +94,7 @@ struct Palette {
     CHIP_BG: Color32,
     CHIP_ME_BG: Color32,
     CHIP_ME_TEXT: Color32,
+    CHIP_TEXTO: Color32,
     ABAJUR_FUNDO: Color32,
     MENTION_BG: Color32,
     ONLINE_FUNDO: Color32,
@@ -106,7 +108,8 @@ struct Palette {
     CITACAO_TEXTO: Color32,
 }
 
-/// The historical dark room. Every value is the one the app shipped with before light existed.
+/// The dark room. The navy leftovers (FUNDO, CAIXA, CAIXA_HOVER, CHIP_BG, MENTION_BG, DESLIGADO,
+/// the row greys) are Discord's own dark values, not the pre-light shipment's.
 static DARK: Palette = Palette {
     NOITE: Color32::from_rgb(0x1E, 0x1F, 0x22),
     PAREDE: Color32::from_rgb(0x31, 0x33, 0x38),
@@ -122,23 +125,25 @@ static DARK: Palette = Palette {
     TEXTO: Color32::from_rgb(0xDB, 0xDE, 0xE1),
     MOVEL_HOVER: Color32::from_rgb(0x6D, 0x6F, 0x78),
     MOVEL_PRESSED: Color32::from_rgb(0x3F, 0x41, 0x47),
-    ROW_HOVER: Color32::from_rgb(0x35, 0x37, 0x3C),
-    ROW_SELECTED: Color32::from_rgb(0x37, 0x39, 0x3F),
+    ROW_HOVER: Color32::from_rgb(0x3F, 0x41, 0x47),
+    ROW_SELECTED: Color32::from_rgb(0x40, 0x42, 0x49),
     PERIGO_FUNDO: Color32::from_rgb(0x47, 0x2B, 0x2F),
     MENU: Color32::from_rgb(0x11, 0x12, 0x14),
-    CAIXA: Color32::from_rgb(0x34, 0x47, 0x5B),
-    CAIXA_HOVER: Color32::from_rgb(0x3D, 0x52, 0x68),
+    CAIXA: Color32::from_rgb(0x1E, 0x1F, 0x22),
+    CAIXA_HOVER: Color32::from_rgb(0x11, 0x12, 0x14),
+    CAIXA_MENSAGEM: Color32::from_rgb(0x38, 0x3A, 0x40),
     TRILHO: Color32::from_rgb(0x4E, 0x50, 0x58),
-    FUNDO: Color32::from_rgb(0x0E, 0x15, 0x1D),
-    DESLIGADO: Color32::from_rgb(0x7A, 0x82, 0x90),
+    FUNDO: Color32::from_rgb(0x1E, 0x1F, 0x22),
+    DESLIGADO: Color32::from_rgb(0x80, 0x84, 0x8E),
     LINK: Color32::from_rgb(0x7F, 0xB4, 0xE6),
     SELECAO: Color32::from_rgba_premultiplied(62, 71, 78, 115),
     AVISO: Color32::from_rgb(0xF2, 0xF3, 0xF5),
-    CHIP_BG: Color32::from_rgb(0x22, 0x33, 0x48),
+    CHIP_BG: Color32::from_rgb(0x3D, 0x42, 0x70),
     CHIP_ME_BG: Color32::from_rgb(0x3A, 0x42, 0x76),
     CHIP_ME_TEXT: Color32::from_rgb(0xC6, 0xCF, 0xFF),
+    CHIP_TEXTO: Color32::from_rgb(0xC9, 0xCD, 0xFB),
     ABAJUR_FUNDO: Color32::from_rgb(0x3A, 0x42, 0x76),
-    MENTION_BG: Color32::from_rgb(0x2A, 0x2A, 0x22),
+    MENTION_BG: Color32::from_rgb(0x44, 0x3F, 0x36),
     ONLINE_FUNDO: Color32::from_rgb(0x1E, 0x3A, 0x2E),
     ONLINE_TINTA: Color32::from_rgb(0x3D, 0xDC, 0x84),
     AO_VIVO_TINTA: Color32::from_rgb(0xFF, 0x8A, 0x8D),
@@ -173,6 +178,7 @@ static LIGHT: Palette = Palette {
     MENU: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     CAIXA: Color32::from_rgb(0xE3, 0xE5, 0xE8),
     CAIXA_HOVER: Color32::from_rgb(0xD7, 0xD9, 0xDC),
+    CAIXA_MENSAGEM: Color32::from_rgb(0xEB, 0xED, 0xEF),
     TRILHO: Color32::from_rgb(0xD4, 0xD7, 0xDC),
     FUNDO: Color32::from_rgb(0xE3, 0xE5, 0xE8),
     DESLIGADO: Color32::from_rgb(0x74, 0x77, 0x7F),
@@ -182,6 +188,7 @@ static LIGHT: Palette = Palette {
     CHIP_BG: Color32::from_rgb(0xEA, 0xEC, 0xF5),
     CHIP_ME_BG: Color32::from_rgb(0xDE, 0xE4, 0xFA),
     CHIP_ME_TEXT: Color32::from_rgb(0x3C, 0x45, 0xA5),
+    CHIP_TEXTO: Color32::from_rgb(0x3C, 0x45, 0xA5),
     ABAJUR_FUNDO: Color32::from_rgb(0xE3, 0xE7, 0xFA),
     MENTION_BG: Color32::from_rgb(0xFD, 0xF7, 0xE7),
     ONLINE_FUNDO: Color32::from_rgb(0xE6, 0xF4, 0xEA),
@@ -233,8 +240,8 @@ macro_rules! tokens {
 tokens!(
     NOITE, PAREDE, CHAT, PAINEL, MOVEL, RISCO, GIZ, NEVOA, NEVOA_CLARA,
     NAV_SELECIONADO, NAV_HOVER, TEXTO, MOVEL_HOVER, MOVEL_PRESSED, ROW_HOVER,
-    ROW_SELECTED, PERIGO_FUNDO, MENU, CAIXA, CAIXA_HOVER, TRILHO, FUNDO,
-    DESLIGADO, LINK, SELECAO, AVISO, CHIP_BG, CHIP_ME_BG, CHIP_ME_TEXT,
+    ROW_SELECTED, PERIGO_FUNDO, MENU, CAIXA, CAIXA_HOVER, CAIXA_MENSAGEM, TRILHO, FUNDO,
+    DESLIGADO, LINK, SELECAO, AVISO, CHIP_BG, CHIP_ME_BG, CHIP_ME_TEXT, CHIP_TEXTO,
     ABAJUR_FUNDO, MENTION_BG, ONLINE_FUNDO, ONLINE_TINTA, AO_VIVO_TINTA,
     AUSENTE_TEXTO, CARGO_DONO, CARGO_ADMIN, CARGO_MOD, CITACAO_BARRA, CITACAO_TEXTO,
 );
@@ -349,7 +356,7 @@ pub mod size {
     pub const HEADING: f32 = 19.0;
     pub const TITLE: f32 = 15.5;
     pub const SECTION: f32 = 13.5;
-    pub const BODY: f32 = 14.0;
+    pub const BODY: f32 = 15.5;
     pub const BUTTON: f32 = 13.0;
     pub const SMALL: f32 = 12.0;
     pub const MONO: f32 = 13.0;
@@ -461,7 +468,7 @@ pub fn visuals() -> egui::Visuals {
     v.faint_bg_color = FUNDO();
     v.extreme_bg_color = FUNDO();
     v.text_edit_bg_color = Some(MOVEL());
-    v.code_bg_color = MOVEL();
+    v.code_bg_color = PAINEL();
     v.warn_fg_color = AVISO();
     v.error_fg_color = AO_VIVO;
     v.window_corner_radius = CornerRadius::same(radius::POPUP);
@@ -602,8 +609,9 @@ mod tests {
         for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
             // A mention of ME was 2.05:1 — the worst in the app, on the chip that matters most.
             assert!(ratio(p.CHIP_ME_TEXT, p.CHIP_ME_BG) >= 4.5, "{name} mention-of-me chip: {}", ratio(p.CHIP_ME_TEXT, p.CHIP_ME_BG));
-            // A mention of somebody else: the chip text is LINK over CHIP_BG.
-            assert!(ratio(p.LINK, p.CHIP_BG) >= 4.5, "{name} mention chip: {}", ratio(p.LINK, p.CHIP_BG));
+            // A mention of somebody else: the chip text is CHIP_TEXTO over CHIP_BG (LINK on the
+            // old navy CHIP_BG measured 4.33:1 — under AA once the chip turned Discord's blurple).
+            assert!(ratio(p.CHIP_TEXTO, p.CHIP_BG) >= 4.5, "{name} mention chip: {}", ratio(p.CHIP_TEXTO, p.CHIP_BG));
             // Body and secondary text on every surface they are drawn on.
             for bg in [p.NOITE, p.PAREDE, p.RISCO, p.MOVEL, p.ROW_HOVER, p.ROW_SELECTED, p.MENU, p.FUNDO] {
                 assert!(ratio(p.TEXTO, bg) >= 4.5, "{name} TEXTO on {bg:?}: {}", ratio(p.TEXTO, bg));
@@ -691,7 +699,7 @@ mod tests {
     #[test]
     fn the_text_styles_are_the_planned_ones() {
         let s = style();
-        assert_eq!(s.text_styles[&TextStyle::Body], body(14.0));
+        assert_eq!(s.text_styles[&TextStyle::Body], body(15.5));
         assert_eq!(s.text_styles[&TextStyle::Button], semibold(13.0));
         assert_eq!(s.text_styles[&TextStyle::Heading], display(19.0));
         assert!(s.visuals.window_shadow == Shadow::NONE && s.visuals.popup_shadow != Shadow::NONE);

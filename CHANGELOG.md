@@ -1,5 +1,36 @@
 # Changelog
 
+## [2.3.0] - 2026-12-31
+
+### Voz e atalhos
+
+- **Atalhos globais de teclado e mouse**: os atalhos funcionam com o KumaCord em segundo plano via
+  *raw input* (imune a hooks de terceiros que cegam o hook de baixo nível) e, na gravação da tecla,
+  pela própria janela. Botões laterais do mouse (4/5) e o do meio são teclas de atalho válidas.
+- **Troca de microfone ao vivo**: a saída de áudio pode ser trocada durante uma chamada sem sair da
+  voz, com aviso quando o dispositivo cai no padrão.
+- **Indicador de quem fala**: o anel de "falando" usa a detecção local (RMS) com fallback para a
+  lista do servidor, e o som do soundboard identifica quem tocou.
+- **Parar som**: o botão de parar interrompe o som que está tocando na sala (janela de 5s por
+  reprodução, um parar por reprodução).
+
+### Servidor (paridade com o Discord)
+
+- **Permissões na posição exata do Discord**: os bits de permissão ocupam as mesmas posições do
+  Discord (auditável 1:1), com migração única do banco.
+- **Permissões por canal**: overwrites *allow/deny* por cargo e por membro em cada canal/categoria,
+  com a matriz "Permissões" nas configurações do servidor (toggle ✓/✗/— por alvo × bit) e a
+  resolução nos oito passos do Discord sobre a base do servidor.
+- **Expulsar e silenciar (timeout)**: kick e timeout fim-a-fim no hub, com hierarquia (alvo
+  estritamente abaixo, dono intocável) e expiração automática do silêncio no login.
+
+### Interface
+
+- **Paridade visual com o Discord**: a caixa de mensagem usa a cor do compositor do Discord, a
+  escala tipográfica sobe (corpo 15.5), os azuis-marinho residuais dão lugar aos valores do tema
+  escuro do Discord e as colunas (rail 72, canais 240, membros 240, cabeçalho 48) acompanham o
+  cliente. O chip de menção fica acima do contraste AA.
+
 ## [2.2.0] - 2026-12-22
 
 ### Mensagens

@@ -285,6 +285,26 @@ impl Shared {
         changed
     }
 
+    /// v1.3: new channel permission overwrites for the in-memory access rules
+    /// (`access::reload_roles`). Returns whether the effective view changed.
+    pub fn set_overrides(&self, overrides: HashMap<ChannelId, Vec<vox_proto::ChannelOverride>>) -> bool {
+        let changed = self.access.set_overrides(overrides);
+        if changed {
+            let _ = self.tx.send(Out::Access);
+        }
+        changed
+    }
+
+    /// v1.3: each account's custom-role ids for the in-memory access rules
+    /// (`access::reload_roles`). Returns whether the effective view changed.
+    pub fn set_role_ids(&self, role_ids: HashMap<UserId, Vec<i64>>) -> bool {
+        let changed = self.access.set_role_ids(role_ids);
+        if changed {
+            let _ = self.tx.send(Out::Access);
+        }
+        changed
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }

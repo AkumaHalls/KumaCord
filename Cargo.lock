@@ -6044,7 +6044,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vox-capture"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -6070,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "vox-client-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6110,7 +6110,7 @@ dependencies = [
 
 [[package]]
 name = "vox-log"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "tracing",
  "tracing-appender",
@@ -6119,7 +6119,7 @@ dependencies = [
 
 [[package]]
 name = "vox-proto"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -6128,7 +6128,7 @@ dependencies = [
 
 [[package]]
 name = "voxhub-app"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6155,7 +6155,7 @@ dependencies = [
 
 [[package]]
 name = "voxhub-server"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "argon2",

@@ -13,9 +13,9 @@ use crate::theme::{self, ph, space};
 use crate::ui_kit::{self, IconState};
 
 /// Height of the center header and of the dock's header.
-pub const HEADER_H: f32 = 52.0;
+pub const HEADER_H: f32 = 48.0;
 /// Width of the member list.
-const MEMBERS_W: f32 = 232.0;
+const MEMBERS_W: f32 = 240.0;
 
 /// The frame of a header bar: the chat's own grey (Discord paints a header over the chat, not
 /// over a darker rail), side padding.
@@ -81,12 +81,12 @@ impl App {
         if self.dms.supported {
             egui::Panel::left("rail")
                 .resizable(false)
-                .exact_size(64.0)
+                .exact_size(72.0)
                 .frame(egui::Frame::new().fill(theme::NOITE()))
                 .show(ui, |ui| self.rail_panel(ui));
         }
         egui::Panel::left("left")
-            .default_size(248.0)
+            .default_size(240.0)
             .size_range(200.0..=380.0)
             .frame(egui::Frame::new().fill(theme::PAINEL()))
             .show(ui, |ui| self.left_panel(ui));

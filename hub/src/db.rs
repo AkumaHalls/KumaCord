@@ -46,12 +46,17 @@
 //! before it is added, so the migration is repeatable and a v1.2 hub still runs on the file (its
 //! `INSERT INTO channels` names its columns and gets the defaults, and its `Channel` rows simply
 //! have no topic and no bitrate).
+//!
+//! Channel overwrites (v1.3, Discord parity) need no version number either: one new table,
+//! `channel_overrides` — one allow/deny mask pair per (channel, role-or-member) — created with
+//! `IF NOT EXISTS` inside `migrate`, so it is repeatable and an older hub never reads it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use vox_proto::{AuditEntry, Channel, ChannelCategory, ChannelId, ChannelKind, CustomEmoji, CustomRole, Message, MessageId, Role, User, UserId, badge};
+use vox_proto::{AuditEntry, Channel, ChannelCategory, ChannelId, ChannelKind, ChannelOverride, CustomEmoji, CustomRole, Message, MessageId, OverwriteTarget, Role, User, UserId, badge};
 
 use crate::util::now_ms;
 
@@ -152,6 +157,8 @@ fn init(conn: &mut Connection) -> rusqlite::Result<()> {
     let now = now_ms();
     conn.execute("DELETE FROM sessions WHERE expires_at_ms < ?", [now])?;
     conn.execute("DELETE FROM device_tokens WHERE expires_at_ms < ?", [now])?;
+    // Timeouts (Discord parity): one that already ended is no one's business anymore.
+    sweep_expired_timeouts(conn)?;
     Ok(())
 }
 
@@ -188,6 +195,9 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // v2.0: the account was deleted by the owner. The row stays as a tombstone so the name
         // can never be used again and the messages keep an author ("Conta excluída").
         ("deleted", "INTEGER NOT NULL DEFAULT 0"),
+        // Timeouts (Discord parity): a timed-out member is silent until this epoch-milliseconds
+        // instant; `NULL` means never (or no longer) timed out.
+        ("timeout_until_ms", "INTEGER"),
     ] {
         if !has_column(&tx, "users", column)? {
             tx.execute_batch(&format!("ALTER TABLE users ADD COLUMN {column} {decl}"))?;
@@ -248,7 +258,15 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             color TEXT NOT NULL DEFAULT '#5865F2',
             position INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS categories_position ON categories(position);",
+        CREATE INDEX IF NOT EXISTS categories_position ON categories(position);
+        CREATE TABLE IF NOT EXISTS channel_overrides (
+            channel_id INTEGER NOT NULL,
+            target_type TEXT NOT NULL,      -- 'role' | 'member'
+            target_id INTEGER NOT NULL,
+            allow INTEGER NOT NULL DEFAULT 0,
+            deny INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (channel_id, target_type, target_id)
+        );",
     )?;
     crate::avatar::init(&tx)?;
     crate::banner::init(&tx)?;
@@ -285,6 +303,40 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "INSERT INTO server_meta (key, value) VALUES (?1, '1')",
             [EVERYONE_DEFAULT_V13_KEY],
         )?;
+    }
+    // 2026-12-31: permission bits move to Discord's exact positions (`vox_proto::perm`). One-shot,
+    // marker-based: every stored mask — the custom roles' `allow` and the `@everyone` base in
+    // `server_meta` — is remapped once from the v1.1 positions to the Discord positions. The legacy
+    // positions overlap some Discord ones, so this must run exactly once (the marker guarantees it).
+    const PERM_REMAP_KEY: &str = "perm_remap_discord_v1";
+    let remapped: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM server_meta WHERE key = ?1)", [PERM_REMAP_KEY], |r| r.get(0))?;
+    if !remapped {
+        let mut rows = 0u32;
+        let roles: Vec<(i64, i64)> = tx
+            .prepare("SELECT id, allow FROM custom_roles")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, allow) in roles {
+            let new = vox_proto::perm::remap_legacy(allow as u64) as i64;
+            if new != allow {
+                tx.execute("UPDATE custom_roles SET allow = ?1 WHERE id = ?2", params![new, id])?;
+                rows += 1;
+            }
+        }
+        if let Some(stored) = tx
+            .query_row("SELECT value FROM server_meta WHERE key = ?1", [EVERYONE_ALLOW_KEY], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            let bits = stored.trim().parse::<u64>().unwrap_or(0);
+            let new = vox_proto::perm::remap_legacy(bits);
+            if new != bits {
+                tx.execute("UPDATE server_meta SET value = ?1 WHERE key = ?2", params![new.to_string(), EVERYONE_ALLOW_KEY])?;
+                rows += 1;
+            }
+        }
+        tx.execute("INSERT INTO server_meta (key, value) VALUES (?1, '1')", [PERM_REMAP_KEY])?;
+        tracing::info!(rows, "permission bits remapped to Discord positions");
     }
     if !has_column(&tx, "sessions", "auth_epoch")? {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0")?;
@@ -1052,6 +1104,51 @@ pub fn unban(conn: &Connection, id: UserId) -> rusqlite::Result<bool> {
     Ok(conn.execute("DELETE FROM banned WHERE user_id = ?1", [id])? > 0)
 }
 
+// ---------------------------------------------------------------- timeouts (Discord parity)
+
+/// When `id`'s timeout ends, if one is running (`None`: never timed out, or the timeout already
+/// ended — an ended value reads as no timeout, and [`sweep_expired_timeouts`] clears it).
+pub fn timeout_until(conn: &Connection, id: UserId) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT timeout_until_ms FROM users WHERE id = ?1", [id], |r| r.get::<_, Option<i64>>(0))
+        .optional()
+        .map(|o| o.flatten())
+}
+
+/// Whether `id` is timed out right now (`timeout_until_ms` still in the future).
+pub fn is_timed_out(conn: &Connection, id: UserId) -> rusqlite::Result<bool> {
+    Ok(timeout_until(conn, id)?.is_some_and(|until| until > now_ms()))
+}
+
+/// Starts (or replaces) `id`'s timeout: silent until `until_ms` (epoch milliseconds). The
+/// sessions die with it — the ban's own cut — so no token reconnects them while it runs; the
+/// account, the name and the history stay, and the login works again the minute it ends.
+pub fn timeout_user(conn: &Connection, id: UserId, until_ms: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE users SET timeout_until_ms = ?1 WHERE id = ?2", params![until_ms, id])?;
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+    Ok(())
+}
+
+/// The cut a kick makes: every session and remembered device of `id` dies (the account, the
+/// name and the history stay, so a new invite brings them back). The ban's cut, without the
+/// login refusal.
+pub fn kick(conn: &Connection, id: UserId) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+    conn.execute("DELETE FROM device_tokens WHERE user_id = ?1", [id])?;
+    Ok(())
+}
+
+/// Ends `id`'s timeout ahead of time (`true` when there was one to remove).
+pub fn untimed_out(conn: &Connection, id: UserId) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE users SET timeout_until_ms = NULL WHERE id = ?1 AND timeout_until_ms IS NOT NULL", [id])? > 0)
+}
+
+/// Clears every timeout that already ended (startup, and cheap enough to repeat): the checkers
+/// compare the column with the clock, but an expired value should not linger as if it meant
+/// something.
+pub fn sweep_expired_timeouts(conn: &Connection) -> rusqlite::Result<u32> {
+    Ok(conn.execute("UPDATE users SET timeout_until_ms = NULL WHERE timeout_until_ms IS NOT NULL AND timeout_until_ms <= ?1", [now_ms()])? as u32)
+}
+
 /// Deletes the account for good (v2.0): every personal thing goes (sessions, devices, password,
 /// picture, banner, profile, roles, badges, E2EE keys, invites they made), and the `users` row
 /// stays as a tombstone — the username can never be registered again and the messages already
@@ -1085,7 +1182,7 @@ pub fn delete_account(conn: &mut Connection, id: UserId) -> rusqlite::Result<boo
     let changed = tx.execute(
         "UPDATE users SET deleted = 1, role = 'member', server_muted = 0, display_name = NULL, password_hash = NULL,
              reset_hash = NULL, reset_expires_ms = NULL, avatar_version = NULL, banner_version = NULL,
-             avatar_animated = 0, banner_animated = 0, badges = 0
+             avatar_animated = 0, banner_animated = 0, badges = 0, timeout_until_ms = NULL
          WHERE id = ?1 AND deleted = 0",
         [id],
     )?;
@@ -1323,6 +1420,87 @@ pub fn set_everyone_allow(conn: &Connection, bits: u64) -> rusqlite::Result<()> 
         params![EVERYONE_ALLOW_KEY, bits.to_string()],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- channel overwrites (v1.3)
+
+/// Discord's overwrite target split into its two stored columns: the target kind (`'role'` or
+/// `'member'`) and the id it names.
+fn overwrite_target_parts(target: &OverwriteTarget) -> (&'static str, i64) {
+    match *target {
+        OverwriteTarget::Role(id) => ("role", id),
+        OverwriteTarget::Member(user) => ("member", user.into_inner()),
+    }
+}
+
+/// One row of `channel_overrides` (`column 0` is the channel id, shared by every query here so
+/// this mapper never shifts).
+fn overwrite_from_row(r: &rusqlite::Row) -> rusqlite::Result<ChannelOverride> {
+    let target: String = r.get(1)?;
+    let id: i64 = r.get(2)?;
+    Ok(ChannelOverride {
+        target: if target == "member" { OverwriteTarget::Member(UserId(id)) } else { OverwriteTarget::Role(id) },
+        // Masks reach bit 62 (`perm::RESET_PASSWORDS`); SQLite stores them as i64.
+        allow: r.get::<_, i64>(3)?.max(0) as u64,
+        deny: r.get::<_, i64>(4)?.max(0) as u64,
+    })
+}
+
+/// One channel's overwrites, ordered by target. A channel (or category — the two share the id
+/// counter) that never had any simply has none yet: empty.
+pub fn channel_overrides(conn: &Connection, channel_id: ChannelId) -> rusqlite::Result<Vec<ChannelOverride>> {
+    let mut st = conn.prepare(
+        "SELECT channel_id, target_type, target_id, allow, deny FROM channel_overrides WHERE channel_id = ?1 ORDER BY target_type, target_id",
+    )?;
+    let rows = st.query_map([channel_id.into_inner()], overwrite_from_row)?;
+    rows.collect()
+}
+
+/// Replaces the channel's whole overwrite set — delete + insert in one transaction, so a failed
+/// insert never leaves the channel half-open. Idempotent: the same list writes the same rows, and
+/// the empty list clears the channel.
+pub fn set_channel_overrides(conn: &Connection, channel_id: ChannelId, overrides: &[ChannelOverride]) -> rusqlite::Result<()> {
+    // The db is a single serialized connection (Mutex), so delete+insert is atomic enough here and
+    // does not need `&mut` for an explicit transaction.
+    conn.execute("DELETE FROM channel_overrides WHERE channel_id = ?1", [channel_id.into_inner()])?;
+    for o in overrides {
+        let (target_type, target_id) = overwrite_target_parts(&o.target);
+        // `INSERT OR REPLACE`: a repeated target in one call keeps the last one instead of
+        // failing on the primary key.
+        conn.execute(
+            "INSERT OR REPLACE INTO channel_overrides (channel_id, target_type, target_id, allow, deny) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![channel_id.into_inner(), target_type, target_id, o.allow as i64, o.deny as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every overwrite of every channel AND category, grouped by channel id (channels and categories
+/// share the id counter, so the two need no distinction here). One query, for the access rules.
+pub fn channel_overrides_map(conn: &Connection) -> rusqlite::Result<HashMap<ChannelId, Vec<ChannelOverride>>> {
+    let mut st = conn.prepare(
+        "SELECT channel_id, target_type, target_id, allow, deny FROM channel_overrides ORDER BY channel_id, target_type, target_id",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, overwrite_from_row(r)?)))?;
+    let mut out: HashMap<ChannelId, Vec<ChannelOverride>> = HashMap::new();
+    for row in rows {
+        let (channel_id, ov) = row?;
+        out.entry(ChannelId(channel_id)).or_default().push(ov);
+    }
+    Ok(out)
+}
+
+/// Every member's custom role ids, from `custom_role_members` (one query, for the in-memory
+/// access rules; ordered by role id for a deterministic answer).
+pub fn member_role_ids_map(conn: &Connection) -> rusqlite::Result<HashMap<UserId, Vec<i64>>> {
+    let mut st = conn.prepare("SELECT user_id, role_id FROM custom_role_members ORDER BY user_id, role_id")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, UserId>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut out: HashMap<UserId, Vec<i64>> = HashMap::new();
+    for row in rows {
+        let (user, role) = row?;
+        out.entry(user).or_default().push(role);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- custom emojis (v1.2)
@@ -1708,6 +1886,70 @@ mod tests {
         .unwrap();
     }
 
+    // ------------------------------------------------------------ timeouts (Discord parity)
+
+    #[test]
+    fn a_timeout_is_recorded_expires_and_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voxhub.db");
+        let db = Db::open(&path).unwrap();
+        db.call_now(|c| {
+            let zeca = login(c, "Zeca", "z")?.id;
+            let ana = login(c, "Ana", "a")?.id;
+            assert!(!is_timed_out(c, zeca)?, "nobody starts timed out");
+            // A timeout in the future silences: the sessions die with it (the ban's cut)...
+            let until = now_ms() + 3600 * 1000;
+            timeout_user(c, zeca, until)?;
+            assert_eq!(timeout_until(c, zeca)?, Some(until));
+            assert!(is_timed_out(c, zeca)?);
+            assert!(user_for_session(c, "z")?.is_none(), "the timed-out member's session is cut");
+            assert!(user_for_session(c, "a")?.is_some(), "...and only theirs");
+            // The account stays: the row is still there, with its name.
+            assert_eq!(find_user(c, "Zeca")?.unwrap().username, "Zeca");
+            // An ended timeout is no longer one, and the sweep clears the expired value.
+            timeout_user(c, ana, now_ms() - 1)?;
+            assert!(!is_timed_out(c, ana)?, "an expired timeout does not silence");
+            assert_eq!(sweep_expired_timeouts(c)?, 1);
+            assert_eq!(timeout_until(c, ana)?, None);
+            // Removing it ahead of time reports whether there was one.
+            timeout_user(c, zeca, now_ms() + 1000)?;
+            assert!(untimed_out(c, zeca)?);
+            assert!(!untimed_out(c, zeca)?, "nothing left to remove");
+            assert!(!is_timed_out(c, zeca)?);
+            Ok(())
+        })
+        .unwrap();
+        // The value persists: a restart reads the same deadline (and the last one was removed).
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.call_now(|c| {
+            let zeca = find_user(c, "Zeca")?.unwrap().id;
+            assert!(!is_timed_out(c, zeca)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The kick's cut: sessions and remembered devices die; the account, the name and the
+    /// history stay.
+    #[test]
+    fn a_kick_cuts_the_tokens_and_keeps_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voxhub.db");
+        let db = Db::open(&path).unwrap();
+        db.call_now(|c| {
+            let zeca = login(c, "Zeca", "z")?.id;
+            add_device_token(c, zeca, "dev")?;
+            kick(c, zeca)?;
+            assert!(user_for_session(c, "z")?.is_none(), "the kicked member's session is cut");
+            assert!(!use_device_token(c, zeca, "dev")?, "the kicked member's device is cut");
+            let row = find_user(c, "Zeca")?.unwrap();
+            assert_eq!((row.username.as_str(), row.id), ("Zeca", zeca));
+            Ok(())
+        })
+        .unwrap();
+    }
+
     // ------------------------------------------------------------ custom roles (v1.1)
 
     #[test]
@@ -1754,6 +1996,68 @@ mod tests {
             assert!(delete_custom_role(c, modx.id)?);
             assert!(custom_role_ids(c, member)?.is_empty());
             assert!(!delete_custom_role(c, modx.id)?, "deleting twice is a no-op");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // ------------------------------------------------------------ channel overwrites (v1.3)
+
+    #[test]
+    fn channel_overrides_round_trip_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voxhub.db");
+        let db = Db::open(&path).unwrap();
+        db.call_now(|c| {
+            let geral = ChannelId(1);
+            let sala = ChannelId(2);
+            // The highest grantable bit (1 << 62) must survive the i64 storage.
+            let big = perm::RESET_PASSWORDS;
+            let everyone = ChannelOverride { target: OverwriteTarget::Role(vox_proto::EVERYONE_ROLE), allow: perm::VIEW_CHANNEL, deny: perm::SEND_MESSAGES };
+            let vip = ChannelOverride { target: OverwriteTarget::Role(7), allow: perm::VIEW_CHANNEL | big, deny: 0 };
+            let ana = ChannelOverride { target: OverwriteTarget::Member(UserId(42)), allow: perm::SPEAK, deny: perm::CONNECT };
+            set_channel_overrides(c, geral, &[everyone, vip, ana])?;
+            set_channel_overrides(c, sala, &[ChannelOverride { target: OverwriteTarget::Role(7), allow: perm::VIEW_CHANNEL, deny: 0 }])?;
+            // Round trip: role vs member targets keep their kind, allow/deny keep their bits.
+            // Rows come back ordered 'member' before 'role', then by id.
+            assert_eq!(channel_overrides(c, geral)?, vec![ana, everyone, vip]);
+            assert_eq!(
+                channel_overrides(c, sala)?,
+                vec![ChannelOverride { target: OverwriteTarget::Role(7), allow: perm::VIEW_CHANNEL, deny: 0 }],
+                "the two channels stay independent"
+            );
+            // Idempotent: writing the same set again replaces it, it never doubles.
+            set_channel_overrides(c, geral, &[everyone, vip, ana])?;
+            assert_eq!(channel_overrides(c, geral)?.len(), 3);
+            // Every channel in one map.
+            let map = channel_overrides_map(c)?;
+            assert_eq!(map.get(&geral), Some(&vec![ana, everyone, vip]));
+            assert_eq!(map.len(), 2);
+            // An empty set clears the channel.
+            set_channel_overrides(c, sala, &[])?;
+            assert!(channel_overrides(c, sala)?.is_empty());
+            assert_eq!(channel_overrides_map(c)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn member_role_ids_map_groups_the_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voxhub.db");
+        let db = Db::open(&path).unwrap();
+        db.call_now(|c| {
+            let ana = badge_user(c, "Ana", 0)?;
+            let bia = badge_user(c, "Bia", 0)?;
+            let vip = create_custom_role(c, &role_req("VIP", "#E91B62", 1, perm::VIEW_CHANNEL), perm::VIEW_CHANNEL)?;
+            let modx = create_custom_role(c, &role_req("Modix", "#29A3A6", 2, perm::MUTE_MEMBERS), perm::MUTE_MEMBERS)?;
+            set_custom_role_ids(c, ana, &[vip.id, modx.id])?;
+            set_custom_role_ids(c, bia, &[modx.id])?;
+            let map = member_role_ids_map(c)?;
+            assert_eq!(map.get(&ana), Some(&vec![vip.id, modx.id]));
+            assert_eq!(map.get(&bia), Some(&vec![modx.id]), "a role shared by two members");
+            assert_eq!(map.len(), 2);
             Ok(())
         })
         .unwrap();

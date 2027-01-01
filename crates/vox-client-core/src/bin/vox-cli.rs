@@ -801,6 +801,8 @@ impl App {
             VoiceEvent::ServerMuted { muted } => {
                 println!("[voice] {}", if muted { "server-muted by a moderator" } else { "server mute lifted" })
             }
+            VoiceEvent::Mic(status) => println!("[voice] microphone: {status:?}"),
+            VoiceEvent::MicAvailable => println!("[voice] your microphone is available again"),
             VoiceEvent::RtcStats { loss_pct, sent, .. } => {
                 println!("[rtc] perda {loss_pct:.1}% dos pacotes enviados ({sent} enviados)")
             }

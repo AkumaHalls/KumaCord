@@ -49,7 +49,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use vox_proto::{Channel, ChannelId, ChannelKind, PrivateAccess, Role, UserId};
+use vox_proto::{Channel, ChannelId, ChannelKind, ChannelOverride, PrivateAccess, Role, UserId};
 
 use crate::db;
 use crate::livekit_admin::LkError;
@@ -84,6 +84,10 @@ pub struct Rules {
     everyone: u64,
     /// Each account's union of custom-role permissions (v1.2), for the `VIEW_CHANNEL` check.
     custom: HashMap<UserId, u64>,
+    /// Channel permission overwrites (v1.3): per channel, the `@everyone`/role/member overrides.
+    overrides: HashMap<ChannelId, Vec<ChannelOverride>>,
+    /// Each account's custom-role ids (v1.3), for overwrite resolution.
+    role_ids: HashMap<UserId, Vec<i64>>,
 }
 
 impl Rules {
@@ -97,10 +101,25 @@ impl Rules {
         crate::perms::compose(self.role(user), self.everyone, self.custom.get(&user).copied().unwrap_or(0))
     }
 
+    /// v1.3: `user`'s effective permission mask in channel `ch` — the server-wide [`Rules::perms`]
+    /// with the channel's overwrites applied on top (`perms::channel_permissions`). Owner/Admin
+    /// (and anyone with `ADMINISTRATOR`) ignore every overwrite.
+    pub fn perms_for(&self, user: UserId, ch: ChannelId) -> u64 {
+        let is_top = self.role(user) >= Role::Admin;
+        crate::perms::channel_permissions(
+            is_top,
+            self.perms(user),
+            user,
+            self.role_ids.get(&user).map_or(&[], Vec::as_slice),
+            self.overrides.get(&ch).map_or(&[], Vec::as_slice),
+        )
+    }
+
     /// May `user` do `bit` in channel `ch`? Seeing the channel is part of it: an action on a
-    /// channel somebody cannot see answers `404`, never "no permission".
+    /// channel somebody cannot see answers `404`, never "no permission". v1.3: the mask is the
+    /// one resolved in the channel, overwrites included.
     pub fn may(&self, user: UserId, ch: ChannelId, bit: u64) -> bool {
-        self.can_see(user, ch) && self.perms(user) & bit != 0
+        self.can_see(user, ch) && self.perms_for(user, ch) & bit != 0
     }
 
     /// A server-wide permission (no channel): attachments, emoji, roles.
@@ -111,7 +130,7 @@ impl Rules {
     /// May `user` see channel `ch`? The one access check of the hub. v1.2: a member without
     /// `VIEW_CHANNEL` sees no channel at all (the same 404 as a private channel without access).
     pub fn can_see(&self, user: UserId, ch: ChannelId) -> bool {
-        if self.perms(user) & vox_proto::perm::VIEW_CHANNEL == 0 {
+        if self.perms_for(user, ch) & vox_proto::perm::VIEW_CHANNEL == 0 {
             return false;
         }
         let list = match self.channels.get(&ch) {
@@ -135,7 +154,15 @@ impl Rules {
             }
         }
         gone_private.retain(|id, _| !channels.contains_key(id));
-        Rules { channels, gone_private, roles: self.roles.clone(), everyone: self.everyone, custom: self.custom.clone() }
+        Rules {
+            channels,
+            gone_private,
+            roles: self.roles.clone(),
+            everyone: self.everyone,
+            custom: self.custom.clone(),
+            overrides: self.overrides.clone(),
+            role_ids: self.role_ids.clone(),
+        }
     }
 }
 
@@ -162,7 +189,15 @@ impl Access {
         if g.roles == roles {
             return false;
         }
-        *g = Arc::new(Rules { channels: g.channels.clone(), gone_private: g.gone_private.clone(), roles, everyone: g.everyone, custom: g.custom.clone() });
+        *g = Arc::new(Rules {
+            channels: g.channels.clone(),
+            gone_private: g.gone_private.clone(),
+            roles,
+            everyone: g.everyone,
+            custom: g.custom.clone(),
+            overrides: g.overrides.clone(),
+            role_ids: g.role_ids.clone(),
+        });
         true
     }
 
@@ -179,6 +214,45 @@ impl Access {
             roles: g.roles.clone(),
             everyone,
             custom,
+            overrides: g.overrides.clone(),
+            role_ids: g.role_ids.clone(),
+        });
+        true
+    }
+
+    /// v1.3: channel permission overwrites (`{channel_id -> overwrites}`). Returns whether the
+    /// effective access changed (then the connections recompute their view).
+    pub(crate) fn set_overrides(&self, overrides: HashMap<ChannelId, Vec<ChannelOverride>>) -> bool {
+        let mut g = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        if g.overrides == overrides {
+            return false;
+        }
+        *g = Arc::new(Rules {
+            channels: g.channels.clone(),
+            gone_private: g.gone_private.clone(),
+            roles: g.roles.clone(),
+            everyone: g.everyone,
+            custom: g.custom.clone(),
+            role_ids: g.role_ids.clone(),
+            overrides,
+        });
+        true
+    }
+
+    /// v1.3: each account's custom-role ids. Returns whether the effective access changed.
+    pub(crate) fn set_role_ids(&self, role_ids: HashMap<UserId, Vec<i64>>) -> bool {
+        let mut g = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        if g.role_ids == role_ids {
+            return false;
+        }
+        *g = Arc::new(Rules {
+            channels: g.channels.clone(),
+            gone_private: g.gone_private.clone(),
+            roles: g.roles.clone(),
+            everyone: g.everyone,
+            custom: g.custom.clone(),
+            overrides: g.overrides.clone(),
+            role_ids,
         });
         true
     }
@@ -213,26 +287,44 @@ pub fn voice_view(rules: &Rules, recipient: UserId, member: UserId, ch: Option<C
 
 // ---------------------------------------------------------------- roles
 
-/// Every account's effective role, the editable base and each account's custom-role permissions,
-/// from the database (v1.2: one extra query each, never one per account).
-async fn load_roles(s: &AppState) -> anyhow::Result<(HashMap<UserId, Role>, u64, HashMap<UserId, u64>)> {
+/// Every account's effective role, the editable base, each account's custom-role permissions, the
+/// channel overwrites and each account's custom-role ids, from the database (v1.2: one extra query
+/// each, never one per account).
+async fn load_roles(s: &AppState) -> anyhow::Result<(
+    HashMap<UserId, Role>,
+    u64,
+    HashMap<UserId, u64>,
+    HashMap<ChannelId, Vec<ChannelOverride>>,
+    HashMap<UserId, Vec<i64>>,
+)> {
     let owner = s.owner();
     let rows = s.db.call(|c| db::list_users(c)).await?;
     let everyone = s.db.call(|c| Ok(db::everyone_allow(c))).await?;
     let custom = s.db.call(|c| db::custom_allow_all(c)).await?;
-    Ok((rows.iter().map(|r| (r.id, r.effective_role(&owner))).collect(), everyone, custom))
+    let overrides = s.db.call(|c| db::channel_overrides_map(c)).await?;
+    let role_ids = s.db.call(|c| db::member_role_ids_map(c)).await?;
+    Ok((
+        rows.iter().map(|r| (r.id, r.effective_role(&owner))).collect(),
+        everyone,
+        custom,
+        overrides,
+        role_ids,
+    ))
 }
 
-/// Read every account's role, the base permissions and the custom grants again (after a role
-/// change, a new owner, a personal password set or reset, a login, or any edit to `@everyone` /
-/// the custom roles); when anything changed, everybody's view is recomputed and whoever lost
+/// Read every account's role, the base permissions, the custom grants, the channel overwrites and
+/// the custom-role memberships again (after a role change, a new owner, a personal password set or
+/// reset, a login, any edit to `@everyone` / the custom roles, or any edit to a channel's
+/// overwrites); when anything changed, everybody's view is recomputed and whoever lost
 /// access is taken out of the voice room at once.
 pub async fn reload_roles(s: &AppState) {
     match load_roles(s).await {
-        Ok((roles, everyone, custom)) => {
+        Ok((roles, everyone, custom, overrides, role_ids)) => {
             let roles_changed = s.set_roles(roles);
             let perms_changed = s.set_perms(everyone, custom);
-            if roles_changed || perms_changed {
+            let overrides_changed = s.set_overrides(overrides);
+            let role_ids_changed = s.set_role_ids(role_ids);
+            if roles_changed || perms_changed || overrides_changed || role_ids_changed {
                 enforce(s).await;
             }
         }
@@ -242,9 +334,11 @@ pub async fn reload_roles(s: &AppState) {
 
 /// At start (nothing to tell anybody yet).
 pub async fn init_roles(s: &AppState) -> anyhow::Result<()> {
-    let (roles, everyone, custom) = load_roles(s).await?;
+    let (roles, everyone, custom, overrides, role_ids) = load_roles(s).await?;
     s.access.set_roles(roles);
     s.access.set_perms(everyone, custom);
+    s.access.set_overrides(overrides);
+    s.access.set_role_ids(role_ids);
     Ok(())
 }
 

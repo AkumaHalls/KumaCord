@@ -662,7 +662,7 @@ impl App {
         let room_for_name = badge_left.map_or(header_rect.right(), |l| l - 4.0);
         let label_w = (room_for_name - 8.0 - plus_w - header_rect.left()).max(24.0);
         // Too long for the room the "+" leaves: ellipsis, like a truncated row's name.
-        let label = crate::app::notify::fit_name(ui.painter(), &format!("{caret} {}", cat.name.to_uppercase()), theme::semibold(11.5), color, label_w);
+        let label = crate::app::notify::fit_name(ui.painter(), &format!("{caret} {}", cat.name.to_uppercase()), theme::semibold(12.0), color, label_w);
         ui.painter().galley(
             Pos2::new(header_rect.left() + 8.0, header_rect.center().y - label.size().y / 2.0),
             label,

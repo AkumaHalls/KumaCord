@@ -74,9 +74,76 @@ pub async fn top_position(s: &AppState, user: vox_proto::UserId) -> Option<i64> 
     .flatten()
 }
 
+/// The effective mask for one member on one channel, applying Discord's overwrite resolution over
+/// the server-wide `base`: the `@everyone` overwrite first, then the member's roles' overwrites
+/// (union of allow and deny; allow wins at the same level), then the member's own overwrite last.
+/// Owner/admin and `ADMINISTRATOR` ignore every overwrite. Without `VIEW_CHANNEL` nothing else in
+/// the channel counts.
+pub fn channel_permissions(
+    is_top: bool,
+    base: u64,
+    member: vox_proto::UserId,
+    member_role_ids: &[i64],
+    overrides: &[vox_proto::ChannelOverride],
+) -> u64 {
+    if is_top {
+        return perm::GRANTABLE;
+    }
+    if base & perm::ADMINISTRATOR != 0 {
+        return perm::GRANTABLE;
+    }
+    let mut p = base;
+    if let Some(ov) = overrides.iter().find(|o| o.target == vox_proto::OverwriteTarget::Role(vox_proto::EVERYONE_ROLE)) {
+        p = (p & !ov.deny) | ov.allow;
+    }
+    let mut allow = 0u64;
+    let mut deny = 0u64;
+    for o in overrides {
+        if let vox_proto::OverwriteTarget::Role(id) = o.target {
+            if id != vox_proto::EVERYONE_ROLE && member_role_ids.contains(&id) {
+                allow |= o.allow;
+                deny |= o.deny;
+            }
+        }
+    }
+    p = (p & !deny) | allow;
+    if let Some(ov) = overrides.iter().find(|o| o.target == vox_proto::OverwriteTarget::Member(member)) {
+        p = (p & !ov.deny) | ov.allow;
+    }
+    if p & perm::VIEW_CHANNEL == 0 {
+        return 0;
+    }
+    p & perm::GRANTABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_resolution_follows_discord() {
+        use vox_proto::{perm, ChannelOverride as O, OverwriteTarget as T, UserId};
+        let mem = UserId(7);
+        let roles = [3i64];
+        // @everyone deny VIEW_CHANNEL hides the channel for a plain member...
+        let hid = channel_permissions(false, perm::DEFAULT_EVERYONE, mem, &[], &[O { target: T::Role(0), allow: 0, deny: perm::VIEW_CHANNEL }]);
+        assert_eq!(hid, 0);
+        // ...unless a role re-allows it (role overwrite beats the @everyone deny).
+        let seen = channel_permissions(false, 0, mem, &roles, &[
+            O { target: T::Role(0), allow: 0, deny: perm::VIEW_CHANNEL },
+            O { target: T::Role(3), allow: perm::VIEW_CHANNEL | perm::SEND_MESSAGES, deny: 0 },
+        ]);
+        assert_eq!(seen & perm::VIEW_CHANNEL, perm::VIEW_CHANNEL);
+        assert_eq!(seen & perm::SEND_MESSAGES, perm::SEND_MESSAGES);
+        // A member's own deny cuts a bit a role granted.
+        let cut = channel_permissions(false, perm::DEFAULT_EVERYONE, mem, &roles, &[
+            O { target: T::Member(mem), allow: 0, deny: perm::SEND_MESSAGES },
+        ]);
+        assert_eq!(cut & perm::SEND_MESSAGES, 0);
+        assert_eq!(cut & perm::VIEW_CHANNEL, perm::VIEW_CHANNEL);
+        // Owner ignores every overwrite.
+        assert_eq!(channel_permissions(true, 0, mem, &[], &[O { target: T::Role(0), allow: 0, deny: perm::GRANTABLE }]), perm::GRANTABLE);
+    }
 
     #[test]
     fn administrator_implies_every_bit() {

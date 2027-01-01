@@ -33,7 +33,7 @@ pub const MOVE_GRACE: Duration = Duration::from_secs(2);
 /// Same for a disconnected member.
 pub const DISCONNECT_GRACE: Duration = Duration::from_millis(1500);
 
-fn ok() -> Json<OkResponse> {
+pub(crate) fn ok() -> Json<OkResponse> {
     Json(OkResponse { ok: true })
 }
 
@@ -550,7 +550,7 @@ pub async fn delete_user(State(s): State<AppState>, me: Authed, Path(id): Path<U
 
 /// The permission gate of the custom-role world (v1.2: the full effective mask — fixed ladder,
 /// `@everyone` base and custom roles). This is the ONLY way a plain member ever gets a power.
-async fn may(s: &AppState, me: &Authed, bit: u64) -> bool {
+pub(crate) async fn may(s: &AppState, me: &Authed, bit: u64) -> bool {
     crate::perms::may(s, &me.user, me.role, bit).await
 }
 
@@ -628,6 +628,49 @@ pub async fn set_everyone_permissions(State(s): State<AppState>, me: Authed, bod
     s.set_everyone_allow(allow);
     crate::access::reload_roles(&s).await;
     audit(&s, Some(me.user.id), AUDIT_EVERYONE_PERMISSIONS, None, format!("allow={allow:#x}")).await;
+    Ok(ok())
+}
+
+/// `GET /api/admin/channels/{id}/overrides` (v1.3, Discord parity): the channel's permission
+/// overwrites. Works for categories too (they share the id counter).
+pub async fn channel_overrides(State(s): State<AppState>, me: Authed, Path(id): Path<ChannelId>) -> ApiResult<Vec<ChannelOverride>> {
+    if !may(&s, &me, perm::MANAGE_ROLES).await {
+        return Err(forbidden());
+    }
+    if !s.access.rules().can_see(me.user.id, id) {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "canal não encontrado"));
+    }
+    Ok(Json(s.db.call(move |c| db::channel_overrides(c, id)).await?))
+}
+
+/// `PUT /api/admin/channels/{id}/overrides` (v1.3): replaces the channel's whole overwrite set.
+/// Nobody grants a permission they do not have; unknown bits are refused.
+pub async fn set_channel_overrides(
+    State(s): State<AppState>,
+    me: Authed,
+    Path(id): Path<ChannelId>,
+    body: Result<Json<Vec<ChannelOverride>>, JsonRejection>,
+) -> ApiResult<OkResponse> {
+    let Json(req) = body?;
+    if !may(&s, &me, perm::MANAGE_ROLES).await {
+        return Err(forbidden());
+    }
+    if !s.access.rules().can_see(me.user.id, id) {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "canal não encontrado"));
+    }
+    let cap = grantable_by(&s, &me).await;
+    for o in &req {
+        if (o.allow | o.deny) & !perm::GRANTABLE != 0 {
+            return Err(ApiErr::new(StatusCode::BAD_REQUEST, "permissões desconhecidas"));
+        }
+        if o.allow & !cap != 0 {
+            return Err(ApiErr::new(StatusCode::FORBIDDEN, "você não pode conceder uma permissão que você não tem"));
+        }
+    }
+    let n = req.len();
+    s.db.call(move |c| db::set_channel_overrides(c, id, &req)).await?;
+    crate::access::reload_roles(&s).await;
+    audit(&s, Some(me.user.id), AUDIT_CHANNEL_ACCESS, None, format!("channel={id} n={n}")).await;
     Ok(ok())
 }
 

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use vox_capture::{MonitorInfo, WindowInfo};
 use vox_client_core::audio::device::{default_device_name, list_devices};
+use vox_client_core::audio::MicStatus;
 use vox_client_core::clips::events::{GameEvent, GameEventsConfig, GameEventsRuntime};
 use vox_client_core::clips::{ClipEvent, ClipMethod, ClipTarget, ClipsConfig, ClipsService};use vox_client_core::golive::{capture_call, SwitchRequest};
 use vox_client_core::hub::{HubClient, HubEvent, HubSender};
@@ -244,6 +245,9 @@ pub enum Cmd {
     /// Push-to-talk mode on/off (while on, the mic is only open while the key is held).
     SetPtt(bool),
     PttKey(bool),
+    /// Another microphone was picked in the settings (`None`: the system default): a call in
+    /// progress follows it at once.
+    SetInputDevice(Option<String>),
     /// "Testar microfone": open the mic and play it back locally with the gate applied.
     /// Nothing is sent to the room, even when in voice.
     StartMicTest {
@@ -677,6 +681,9 @@ struct Controller {
     out: Out,
     no_mic: bool,
     no_playback: bool,
+    /// The microphone picked in the settings: a join in flight opens what it was started with,
+    /// and this is what the session must be using once it is up.
+    input_device: Option<String>,
 
     creds: Option<Creds>,
     hub: Option<Arc<HubClient>>,
@@ -768,6 +775,7 @@ impl Controller {
             out,
             no_mic,
             no_playback,
+            input_device: None,
             creds: None,
             hub: None,
             hub_tx: None,
@@ -1038,6 +1046,12 @@ impl Controller {
                 }
                 if let Some(t) = &self.mic_test {
                     t.set_volume(pct.min(200) as f32 / 100.0);
+                }
+            }
+            Cmd::SetInputDevice(device) => {
+                self.input_device = device.clone();
+                if let Some(v) = &self.voice {
+                    v.set_input_device(device);
                 }
             }
             Cmd::StartMicTest { input_device, output_device, volume_pct, gate, noise } => {
@@ -2350,6 +2364,10 @@ impl Controller {
                         self.camera = false;
                         self.push_voice_state();
                     }
+                    VoiceEvent::MicAvailable => {
+                        self.apply_ptt();
+                        self.local_voice_changed();
+                    }
                     VoiceEvent::WatchStarted { identity } => {
                         if let Ok(id) = identity.parse::<UserId>() {
                             if !self.watch_set.contains(&id) {
@@ -2538,6 +2556,7 @@ impl Controller {
         self.ptt_down = false;
         opts.gate.set_ptt(opts.ptt);
         self.voice_gate = Some(opts.gate.clone());
+        self.input_device = opts.input_device.clone();
         let cfg = VoiceConfig {
             mic: !self.no_mic,
             playback: !self.no_playback,
@@ -2589,6 +2608,8 @@ impl Controller {
                 if let Some(w) = &warning {
                     warn!(warning = %w, mic_error = ?report.mic_error, playback_error = ?report.playback_error, "joined voice with limitations");
                 }
+                // (Picked while the join was on its way.)
+                session.set_input_device(self.input_device.clone());
                 session.set_cameras_hidden(&self.cams_hidden.iter().cloned().collect::<Vec<_>>());
                 session.set_cameras_visible(self.cams_visible).await;
                 session.set_share_preview(self.share_preview).await;
@@ -2978,6 +2999,30 @@ pub fn join_warning(report: &vox_client_core::JoinReport) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// What the person is told when the microphone changes by itself. (A switch they asked for needs
+/// no words: the level meter moves.)
+pub fn mic_status_text(status: &MicStatus) -> Option<String> {
+    match status {
+        MicStatus::Switched { .. } => None,
+        MicStatus::FellBack { wanted, device } => {
+            Some(format!("Microfone \"{wanted}\" indisponível: usando o padrão do sistema ({device}). Quando ele voltar, a voz volta para ele sozinha."))
+        }
+        MicStatus::Restored { device } => Some(format!("Microfone de volta: {device}.")),
+        MicStatus::Lost => Some("Microfone desconectado. Conecte um microfone: ele volta sozinho, sem sair da voz.".into()),
+    }
+}
+
+/// A notice left by [`mic_status_text`].
+pub fn is_mic_notice(notice: &str) -> bool {
+    notice.starts_with("Microfone")
+}
+
+/// The voice bar's warning once a microphone showed up: what is left of it.
+pub fn warning_without_mic(warning: String) -> Option<String> {
+    let left: Vec<&str> = warning.split(" · ").filter(|p| !p.starts_with("Entrou sem microfone:")).collect();
+    (!left.is_empty()).then(|| left.join(" · "))
+}
+
 fn is_denied(l: &str) -> bool {
     l.contains("denied") || l.contains("permission") || l.contains("0x80070005") || l.contains("not allowed")
 }
@@ -3134,6 +3179,29 @@ mod tests {
         report.mic_error = None;
         report.playback_error = Some("the audio device did not answer within 8 s".into());
         assert!(join_warning(&report).unwrap().starts_with("Entrou sem saída de áudio:"));
+    }
+
+    #[test]
+    fn microphone_changes_are_explained_in_portuguese() {
+        assert_eq!(mic_status_text(&MicStatus::Switched { device: "USB".into() }), None);
+        let fell = mic_status_text(&MicStatus::FellBack { wanted: "Headset".into(), device: "Realtek".into() }).unwrap();
+        assert!(fell.contains("\"Headset\" indisponível") && fell.contains("padrão do sistema (Realtek)"), "{fell}");
+        assert_eq!(mic_status_text(&MicStatus::Restored { device: "Headset".into() }).unwrap(), "Microfone de volta: Headset.");
+        assert!(mic_status_text(&MicStatus::Lost).unwrap().contains("sem sair da voz"));
+        for s in [MicStatus::FellBack { wanted: "a".into(), device: "b".into() }, MicStatus::Restored { device: "a".into() }, MicStatus::Lost] {
+            assert!(is_mic_notice(&mic_status_text(&s).unwrap()));
+        }
+        assert!(!is_mic_notice("Mensagem não enviada: sem conexão com o servidor."));
+    }
+
+    #[test]
+    fn the_warning_keeps_only_what_is_still_true_when_a_mic_shows_up() {
+        let mut report = vox_client_core::JoinReport::default();
+        report.mic_error = Some("no default input device".into());
+        assert_eq!(warning_without_mic(join_warning(&report).unwrap()), None);
+        report.playback_error = Some("no default output device".into());
+        let left = warning_without_mic(join_warning(&report).unwrap()).unwrap();
+        assert!(left.starts_with("Entrou sem saída de áudio:") && !left.contains("microfone"), "{left}");
     }
 
     #[test]

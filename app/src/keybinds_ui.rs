@@ -64,6 +64,8 @@ pub struct KeysUi {
     egui_keys: Vec<(u32, bool, u8)>,
     /// Bindings that ran (the autotest's probe; only filled in a test run).
     pub fired: Vec<&'static str>,
+    /// The middle / side buttons' polled state while a key is being recorded.
+    mouse_down: [bool; 3],
     /// When a recording last ended with a key (Esc cancelling it, too): that press must not also
     /// close the settings window.
     capture_ended: Option<Instant>,
@@ -103,6 +105,7 @@ impl Default for KeysUi {
             window_focus: false,
             egui_keys: Vec::new(),
             fired: Vec::new(),
+            mouse_down: [false; 3],
             capture_ended: None,
         }
     }
@@ -207,6 +210,7 @@ impl App {
                 Msg::Fire { gen, idx } if gen == self.keys.gen => self.run_keybind(idx as usize),
                 Msg::Fire { .. } | Msg::Ptt(_) => {}
                 Msg::Captured { combo, name } => {
+                    tracing::info!(?combo, capture = ?self.keys.capture, "kbdiag: pump received Captured");
                     if self.settings_ui.capturing_clip_key {
                         self.settings_ui.capturing_clip_key = false;
                         // A clip key that is also the push-to-talk key would eat the call's key.
@@ -239,7 +243,11 @@ impl App {
         self.keys.text_focus = focused && ctx.text_edit_focused();
         keybinds::set_typing(self.keys.text_focus);
         let lost = std::mem::replace(&mut self.keys.window_focus, focused) && !focused;
-        if self.keys.hook.is_some() {
+        // The OS hook is the main path; the window's own keys are the fallback while a key is being
+        // recorded (the grab window has the focus, so egui sees the keys even if the LL hook never
+        // fires — some setups blind a process's low-level hook entirely).
+        let capturing = self.keys.capture.is_some() || self.settings_ui.capturing_key || self.settings_ui.capturing_clip_key;
+        if self.keys.hook.is_some() && !capturing {
             return;
         }
         if lost {
@@ -253,18 +261,41 @@ impl App {
         keys.clear();
         ctx.input(|i| {
             for e in &i.events {
-                if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e {
-                    if let Some(vk) = keybinds::vk_of_egui(*key) {
-                        // A repeat is a press the matcher ignores anyway; skip it here.
-                        if !(*pressed && *repeat) {
-                            keys.push((vk, *pressed, keybinds::mods_of_egui(*modifiers)));
+                match e {
+                    egui::Event::Key { key, pressed, repeat, modifiers, .. } => {
+                        if let Some(vk) = keybinds::vk_of_egui(*key) {
+                            // A repeat is a press the matcher ignores anyway; skip it here.
+                            if !(*pressed && *repeat) {
+                                keys.push((vk, *pressed, keybinds::mods_of_egui(*modifiers)));
+                            }
                         }
                     }
+                    egui::Event::PointerButton { button, pressed, .. } => {
+                        // Middle / side mouse buttons are grabbable shortcut keys; Primary and
+                        // Secondary stay with the UI itself.
+                        if let Some(vk) = keybinds::vk_of_pointer(*button) {
+                            keys.push((vk, *pressed, 0));
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
         for &(vk, down, mods) in &keys {
             keybinds::feed(vk, down, mods);
+        }
+        // The middle / side buttons are also polled straight from the asynchronous key state:
+        // the poll reads below any hook chain and any mouse driver, so a side button the event
+        // stream never reports still ends the recording.
+        if capturing {
+            const MOUSE_VKS: [u32; 3] = [0x04, 0x05, 0x06];
+            for (n, &vk) in MOUSE_VKS.iter().enumerate() {
+                let down_now = keybinds::mouse_key_down(vk);
+                if down_now != self.keys.mouse_down[n] {
+                    keybinds::feed(vk, down_now, 0);
+                    self.keys.mouse_down[n] = down_now;
+                }
+            }
         }
         self.keys.egui_keys = keys;
         if !self.keys.egui_keys.is_empty() {
@@ -276,6 +307,7 @@ impl App {
         self.keys.capture = None;
         self.settings_ui.capturing_key = false;
         self.settings_ui.capturing_clip_key = false;
+        self.keys.mouse_down = [false; 3];
         keybinds::cancel_capture();
         self.ptt_settings_changed();
     }
@@ -286,6 +318,7 @@ impl App {
         self.settings_ui.capturing_clip_key = false;
         self.sync_keybinds();
         keybinds::begin_capture();
+        tracing::info!(i, hook = self.keys.hook.is_some(), "kbdiag: capture started");
     }
 
     /// Closing the settings while a key is being recorded.

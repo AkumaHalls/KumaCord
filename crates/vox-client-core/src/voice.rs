@@ -48,7 +48,8 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::audio::device::{new_voice_apm, AudioIo, MicConfig, MicSink, MicTap, PlaybackConfig};
-use crate::audio::{AlertKind, AudioPrefs, Mixer, NoiseControl, SoundTag, SourceId, UserAudio, VoiceGate, MIX_CHANNELS, MIX_RATE};
+use crate::audio::speaking::SpeakingDetector;
+use crate::audio::{AlertKind, AudioPrefs, Mixer, MicStatus, NoiseControl, SoundTag, SourceId, UserAudio, VoiceGate, MIX_CHANNELS, MIX_RATE, NO_TAG};
 use crate::audio::sine::SineGenerator;
 use crate::golive::publish::{paced, ProducerThread};
 use crate::golive::camera::{camera_failure_pt, ActiveCamera, CameraOptions, CameraPublication, PreviewFactory};
@@ -95,7 +96,11 @@ pub enum VoiceEvent {
     Connected { room: String, identity: String, participants: Vec<String> },
     ParticipantJoined { identity: String, name: String },
     ParticipantLeft { identity: String },
-    /// Identities currently speaking (may include ourselves).
+    /// Identities currently speaking, sent whenever the set changes (v2.3, see
+    /// [`crate::audio::speaking`]): remote voices by their decoded level, LiveKit's active
+    /// speakers for people whose audio is not arriving, and whoever has a soundboard sound
+    /// playing. Our own identity is in it only while one of our soundboard sounds plays (our
+    /// own voice is shown from our gate).
     ActiveSpeakers { identities: Vec<String> },
     ShareStarted { identity: String },
     ShareStopped { identity: String },
@@ -120,6 +125,12 @@ pub enum VoiceEvent {
     /// The voice server stopped (or resumed) accepting our microphone: a moderator server-muted
     /// us (item 12). While muted the mic is not published at all; it comes back by itself.
     ServerMuted { muted: bool },
+    /// Our microphone changed: as asked ([`VoiceSession::set_input_device`]) or by itself (the
+    /// chosen one went away or came back).
+    Mic(MicStatus),
+    /// A session that joined without a microphone has one now: it is published and can be
+    /// unmuted, the "no microphone" state is over.
+    MicAvailable,
     /// Rede da chamada (a cada 2 s): perda de pacotes do nosso uplink de áudio, para o card
     /// de conexão do Discord. `rtt_ms` é `None` até haver medição própria.
     RtcStats {
@@ -154,6 +165,12 @@ pub const MAX_WATCHED: usize = 4;
 /// How long a watched stream may stay off screen before its video is paused at the SFU. A quick
 /// look at the chat and back keeps it running (no keyframe request, no black tile on return).
 pub const HIDDEN_GRACE: Duration = Duration::from_millis(1500);
+
+/// A remote microphone counts as not delivering audio (and its speaking verdict comes from
+/// LiveKit's active speakers instead of the detector) once its decoded samples have not moved
+/// for this long. The detector's hold is 350 ms; this leaves the gap between "expired" and
+/// "audio back" covered from either side.
+const MIC_FRESH_MS: u64 = 600;
 
 /// [`VoiceSession::watch`] refused a stream because [`MAX_WATCHED`] are already being watched;
 /// reachable with `err.downcast_ref::<WatchLimit>()`.
@@ -461,8 +478,11 @@ struct Inner {
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     muted_before_deafen: AtomicBool,
-    /// The microphone was wanted but is not available: the session stays muted for good.
+    /// The microphone was wanted but is not available: the session stays muted until one shows
+    /// up ([`publish_late_mic`]).
     mic_unavailable: AtomicBool,
+    /// What a microphone that shows up after the join is published with.
+    mic_late: Mutex<Option<LateMic>>,
     volume: Arc<AtomicU32>,
     mixer: Arc<Mixer>,
     /// Clip recording taps (v1.2): the microphone track and the room-voice track. They exist from
@@ -519,6 +539,17 @@ struct Inner {
     viewer_tx: mpsc::UnboundedSender<ViewerNotice>,
     /// Item 12: the microphone while the server does not accept it.
     server_mute: ServerMute,
+    /// Who is speaking (v2.3): the decoded-level detector of every remote mic, fed from the
+    /// subscriber tasks and turned into [`VoiceEvent::ActiveSpeakers`] by the periodic loop.
+    speaking: Arc<SpeakingDetector>,
+    /// LiveKit's last active-speakers list: stands in for microphones whose audio is not
+    /// arriving (deafened, paused track) until the detector has fresh frames again.
+    lk_speakers: Mutex<HashSet<String>>,
+    /// The speaking set as last sent (change detection for [`VoiceEvent::ActiveSpeakers`]).
+    last_speakers: Mutex<Vec<String>>,
+    /// Frame freshness of each remote mic, by identity: `(samples, ms when the count last
+    /// moved)`. A count that stops moving is a mic not delivering audio.
+    mic_fresh: Mutex<HashMap<String, (u64, u64)>>,
 }
 
 /// A joined voice channel. Call [`VoiceSession::leave`] to disconnect cleanly.
@@ -620,6 +651,7 @@ impl VoiceSession {
             deafened: deafened_flag,
             muted_before_deafen: AtomicBool::new(false),
             mic_unavailable: AtomicBool::new(false),
+            mic_late: Mutex::new(None),
             volume: Arc::new(AtomicU32::new(cfg.output_volume.unwrap_or(1.0).clamp(0.0, 2.0).to_bits())),
             mixer: mixer.clone(),
             mic_tap: MicTap::default(),
@@ -652,6 +684,10 @@ impl VoiceSession {
             events: ev_tx,
             viewer_tx,
             server_mute: ServerMute::default(),
+            speaking: Arc::new(SpeakingDetector::new()),
+            lk_speakers: Mutex::new(HashSet::new()),
+            last_speakers: Mutex::new(Vec::new()),
+            mic_fresh: Mutex::new(HashMap::new()),
         });
         // Stats de rede a cada 2 s: o card de conexão mostra o ping real e a perda de
         // pacotes do nosso uplink de áudio, em vez de números fixos.
@@ -719,6 +755,22 @@ impl VoiceSession {
                 }
             });
         }
+        // v2.3: quem fala, pelo áudio decodado (audio::speaking). A cada 250 ms o detector
+        // expira holds vencidos e colhe as mudanças; o conjunto (detector + soundboard + a
+        // lista do LiveKit para quem não manda áudio) é enviado em ActiveSpeakers só quando
+        // muda. Weak: o loop acaba junto com a sessão, não a segura viva.
+        {
+            let weak = Arc::downgrade(&inner);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Some(inner) = weak.upgrade() else { return };
+                    inner.speaking_tick();
+                }
+            });
+        }
         // From here on, dropping the in-flight join (the user cancelled) closes the room instead of
         // leaving a ghost participant behind.
         let mut guard = CloseOnDrop(Some(inner.clone()));
@@ -735,6 +787,9 @@ impl VoiceSession {
         // (see audio::device) with the playback mix as far-end reference.
         let mic_source = cfg.mic.then(|| NativeAudioSource::new(AudioSourceOptions::default(), MIX_RATE, 1, 0));
         let counters = Arc::new(StreamCounters::default());
+        // The microphone route reports its changes here (v2.3): the session relays them as
+        // VoiceEvent::Mic and uses them to publish a microphone that shows up after the join.
+        let (mic_status_tx, mic_status_rx) = mpsc::unbounded_channel::<MicStatus>();
         let mic_cfg = match (&mic_source, cfg.mic_test_tone) {
             (Some(src), None) => Some(MicConfig {
                 device: cfg.input_device.clone(),
@@ -745,6 +800,14 @@ impl VoiceSession {
                 gate: inner.gate.clone(),
                 noise: noise.clone(),
                 tap: inner.mic_tap.clone(),
+                // The chosen device gone (or it will not open): the system default captures
+                // instead of nothing, and the chosen one takes over again if it comes back.
+                fall_back: true,
+                on_status: Some(Arc::new(move |s| {
+                    let _ = mic_status_tx.send(s);
+                })),
+                // Autotest fake mics (audio::fake_mic): not wired yet — the real devices only.
+                fake: None,
             }),
             _ => None,
         };
@@ -831,31 +894,22 @@ impl VoiceSession {
                 Err(why) => {
                     warn!(error = %why, "voice join: microphone not published; listening only");
                     report.mic_error = Some(why);
-                    // Stop capturing for a track nobody listens to (and release the mic indicator).
-                    if let Some(old) = io.take() {
-                        let playback = make_playback();
-                        let restarted = tokio::task::spawn_blocking(move || {
-                            drop(old);
-                            AudioIo::start(None, playback)
-                        })
-                        .await;
-                        match restarted {
-                            Ok(new_io) => {
-                                if want_out_dev && !new_io.playback_ok && report.playback_error.is_none() {
-                                    report.playback_error = Some(new_io.playback_error.clone().unwrap_or_else(|| "unknown error".into()));
-                                }
-                                io = Some(new_io);
-                            }
-                            Err(e) => warn!(error = %e, "could not reopen playback after the mic failure"),
-                        }
-                    }
+                    // The audio thread stays as it is (v2.3): the microphone route keeps
+                    // running and retrying, so a device change later on still comes back
+                    // through `on_status`. A failed publish is listen-only until the next
+                    // microphone status; see `publish_late_mic`.
                 }
             }
         }
         if report.mic_error.is_some() {
-            // Listen-only: stay muted so the others see the truth.
+            // Listen-only: stay muted so the others see the truth. The audio thread keeps
+            // looking for a microphone (MicRoute retries on its own); one that opens is
+            // published then (v2.3, see `publish_late_mic`).
             inner.mic_unavailable.store(true, Ordering::Relaxed);
             inner.muted.store(true, Ordering::Relaxed);
+            if let Some(source) = mic_source.clone() {
+                *inner.mic_late.lock() = Some(LateMic { source, counters: counters.clone(), start_muted: cfg.start_muted });
+            }
         }
         *inner.audio_io.lock() = io;
         report.total = t0.elapsed();
@@ -879,7 +933,7 @@ impl VoiceSession {
         }
         let _ = inner.events.send(VoiceEvent::Connected { room: room_name, identity, participants });
 
-        let event_task = tokio::spawn(run_events(inner.clone(), room_rx, viewer_rx));
+        let event_task = tokio::spawn(run_events(inner.clone(), room_rx, viewer_rx, mic_status_rx));
         *inner.rx_health.lock() = Some(tokio::spawn(rx_health_guard(Arc::downgrade(&inner))));
         guard.0 = None; // the session owns the room now
         Ok((VoiceSession { inner, event_task, report }, ev_rx))
@@ -925,6 +979,15 @@ impl VoiceSession {
 
     pub fn has_mic(&self) -> bool {
         self.inner.mic.lock().is_some()
+    }
+
+    /// Capture from another microphone from now on (`None`: the system default): the old one
+    /// stops at once and the track goes on, nobody has to rejoin. Does not wait for the device;
+    /// the outcome comes as [`VoiceEvent::Mic`].
+    pub fn set_input_device(&self, device: Option<String>) {
+        if let Some(io) = self.inner.audio_io.lock().as_ref() {
+            io.set_mic_device(device);
+        }
     }
 
     /// Mute stops sending immediately (callback early-outs) but keeps the device open.
@@ -1709,6 +1772,72 @@ impl Inner {
         }
     }
 
+    /// One pass of the speaking set (v2.3): expire the detector's holds, then merge what is
+    /// speaking right now — decoded voices, soundboard clips still playing, and LiveKit's active
+    /// speakers for microphones whose audio is not arriving — and send
+    /// [`VoiceEvent::ActiveSpeakers`] when the set changed.
+    fn speaking_tick(&self) {
+        let now = self.speaking.elapsed_ms();
+        self.speaking.tick(now);
+        // Deafen pauses the remote subscriptions: no frames arrive, so the detector would expire
+        // everyone after its hold (350 ms) and the ring would blink dark until the SFU fallback
+        // (600 ms fresh) caught up. Deafened, the SFU's list is the source of truth from the
+        // start — skip the detector and use it directly. Soundboard counts either way.
+        let deafened = self.deafened.load(Ordering::Relaxed);
+        let mut set: HashSet<String> = if deafened {
+            HashSet::new()
+        } else {
+            self.speaking.speaking_identities().into_iter().collect()
+        };
+        // Soundboard: a clip still playing counts for its player (the tag is the user id; the
+        // room's identity is that same user id as a string).
+        for tag in self.mixer.speaking_sound_tags() {
+            if tag != NO_TAG {
+                set.insert(tag.to_string());
+            }
+        }
+        // LiveKit's list fills in for remote mics with no fresh audio: deafen disables the
+        // publication and a paused track stops the frames, so the detector expires them; until
+        // audio arrives again, the SFU's word stands in.
+        let mics: Vec<(String, Arc<StreamCounters>)> = self
+            .remote_audio
+            .lock()
+            .values()
+            .filter(|s| s.source == TrackSource::Microphone)
+            .map(|s| (s.identity.clone(), s.counters.clone()))
+            .collect();
+        if deafened {
+            // The SFU's word stands in for everyone (frames are paused; the detector is moot).
+            let lk = self.lk_speakers.lock();
+            for (who, _) in &mics {
+                if lk.contains(who.as_str()) {
+                    set.insert(who.clone());
+                }
+            }
+        } else {
+            let live: HashSet<&str> = mics.iter().map(|(who, _)| who.as_str()).collect();
+            let mut fresh = self.mic_fresh.lock();
+            fresh.retain(|who, _| live.contains(who.as_str()));
+            for (who, counters) in &mics {
+                let samples = counters.samples.load(Ordering::Relaxed);
+                let entry = fresh.entry(who.clone()).or_insert((samples, now));
+                if entry.0 != samples {
+                    *entry = (samples, now); // a frame arrived: fresh again
+                } else if now.saturating_sub(entry.1) > MIC_FRESH_MS && self.lk_speakers.lock().contains(who) {
+                    set.insert(who.clone());
+                }
+            }
+            drop(fresh);
+        }
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort();
+        let mut last = self.last_speakers.lock();
+        if *last != sorted {
+            *last = sorted.clone();
+            let _ = self.events.send(VoiceEvent::ActiveSpeakers { identities: sorted });
+        }
+    }
+
     /// Decide whether to subscribe to a (newly seen) remote publication.
     fn on_publication(&self, publication: &RemoteTrackPublication, p: &RemoteParticipant) {
         match publication.source() {
@@ -2014,11 +2143,18 @@ impl Inner {
                 let mut stream = NativeAudioStream::new(audio.rtc_track(), MIX_RATE as i32, MIX_CHANNELS as i32);
                 let mixer = self.mixer.clone();
                 let c = counters.clone();
+                // A microphone also tells who is speaking, from what is decoded (v2.3): the raw
+                // pre-gain PCM goes through the detector next to the mixer push.
+                let det = (source == TrackSource::Microphone).then(|| self.speaking.clone());
+                let who = identity.clone();
                 // (`MIX_CHANNELS` = 2: the shared sound keeps its stereo image, so measure it.)
                 let stereo = source == TrackSource::ScreenshareAudio;
                 let task = tokio::spawn(async move {
                     while let Some(frame) = stream.next().await {
                         mixer.push(id, &frame.data);
+                        if let Some(d) = &det {
+                            d.feed(&who, &frame.data);
+                        }
                         if stereo {
                             c.audio_stereo(&frame.data);
                         } else {
@@ -2084,8 +2220,13 @@ impl Inner {
     }
 
     fn on_track_unsubscribed(&self, publication: &RemoteTrackPublication) {
-        if self.remote_audio.lock().remove(&publication.sid()).is_some() {
+        if let Some(sub) = self.remote_audio.lock().remove(&publication.sid()) {
             debug!(sid = %publication.sid(), "remote audio unsubscribed");
+            if sub.source == TrackSource::Microphone {
+                // Its speaking state goes with the track (a re-subscribe starts fresh).
+                self.speaking.remove(&sub.identity);
+                self.mic_fresh.lock().remove(&sub.identity);
+            }
         }
         let gone = {
             let mut cams = self.remote_cams.lock();
@@ -2456,6 +2597,7 @@ async fn run_events(
     inner: Arc<Inner>,
     mut room_rx: mpsc::UnboundedReceiver<RoomEvent>,
     mut viewer_rx: mpsc::UnboundedReceiver<ViewerNotice>,
+    mut mic_rx: mpsc::UnboundedReceiver<MicStatus>,
 ) {
     loop {
         tokio::select! {
@@ -2472,6 +2614,16 @@ async fn run_events(
                 if let Some(ViewerNotice::Closed { key }) = n {
                     inner.unwatch(&key, "viewer window closed");
                 }
+            }
+            // (Without a microphone the sender is gone and this branch sits out.)
+            Some(status) = mic_rx.recv() => {
+                info!(?status, "microphone");
+                // A microphone that shows up in a session that joined without one: publish it
+                // the way the join would have, and lift the "no microphone" state.
+                if status != MicStatus::Lost && inner.mic_late.lock().is_some() {
+                    tokio::spawn(publish_late_mic(inner.clone()));
+                }
+                let _ = inner.events.send(VoiceEvent::Mic(status));
             }
         }
     }
@@ -2492,6 +2644,8 @@ fn handle_room_event(inner: &Inner, ev: RoomEvent) -> bool {
             info!(identity = %identity, "participant left");
             inner.unwatch(&identity, "participant left");
             inner.camera_gone(&identity);
+            // Their voice (if any was arriving) is out of the speaking set for good.
+            inner.speaking.remove(&identity);
             if inner.audio_only.lock().remove(&identity) {
                 emit(VoiceEvent::ShareKind { identity: identity.clone(), audio_only: false });
             }
@@ -2565,8 +2719,11 @@ fn handle_room_event(inner: &Inner, ev: RoomEvent) -> bool {
             }
         }
         RoomEvent::ActiveSpeakersChanged { speakers } => {
-            let identities = speakers.iter().map(|p| p.identity().0.clone()).collect();
-            emit(VoiceEvent::ActiveSpeakers { identities });
+            // v2.3: stored, not sent — the speaking set is merged with the decoded levels and
+            // the soundboard, and the periodic loop sends it only when it changes.
+            let mut lk = inner.lk_speakers.lock();
+            lk.clear();
+            lk.extend(speakers.iter().map(|p| p.identity().0.clone()));
         }
         RoomEvent::Connected { participants_with_tracks } => {
             for (p, pubs) in participants_with_tracks {
@@ -2646,6 +2803,59 @@ impl ServerMute {
         *self.held.lock() = Some((track, counters));
         self.on.store(true, Ordering::Relaxed);
     }
+}
+
+/// A session that joined without a microphone: what publishing one takes.
+struct LateMic {
+    source: NativeAudioSource,
+    counters: Arc<StreamCounters>,
+    start_muted: bool,
+}
+
+/// A microphone opened in a session that joined without one: publish it, the way the join would
+/// have, and lift the "no microphone" state. (A failed publish stays listen-only until the next
+/// time the microphone changes.)
+async fn publish_late_mic(inner: Arc<Inner>) {
+    let _one = inner.server_mute.busy.lock().await;
+    let Some(late) = inner.mic_late.lock().take() else { return };
+    let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(late.source.clone()));
+    let local = inner.room.local_participant();
+    let keep_muted = late.start_muted || inner.deafened.load(Ordering::Relaxed);
+    let mut final_muted = keep_muted;
+    if mic_allowed(&local) {
+        let publishing = local.publish_track(LocalTrack::Audio(track.clone()), mic_publish_options());
+        let publication = match tokio::time::timeout(PUBLISH_TIMEOUT, publishing).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                warn!(error = %e, "could not publish the microphone that showed up");
+                *inner.mic_late.lock() = Some(late);
+                return;
+            }
+            Err(_) => {
+                warn!("the microphone that showed up: publish got no answer");
+                *inner.mic_late.lock() = Some(late);
+                return;
+            }
+        };
+        // Re-read deafen AFTER the await: the user may have deafened while the publish was in
+        // flight (up to PUBLISH_TIMEOUT), and a deafened user's microphone must never transmit.
+        // (`apply_mic_permission` reads its state after the await for the same reason.)
+        final_muted = late.start_muted || inner.deafened.load(Ordering::Relaxed);
+        if final_muted {
+            publication.mute();
+        }
+        // Clear "no microphone" before the state lands, so a concurrent mute/unmute meets the
+        // publication together with the flag (narrows the TOCTOU window the audit flagged).
+        inner.mic_unavailable.store(false, Ordering::Relaxed);
+        *inner.mic.lock() = Some(MicPublished { publication, track, counters: late.counters });
+    } else {
+        inner.server_mute.hold(track, late.counters);
+        inner.mic_unavailable.store(false, Ordering::Relaxed);
+    }
+    inner.muted_before_deafen.store(late.start_muted, Ordering::Relaxed);
+    inner.muted.store(final_muted, Ordering::Relaxed);
+    info!("microphone published after the join");
+    let _ = inner.events.send(VoiceEvent::MicAvailable);
 }
 
 /// Our LiveKit permission changed: follow what it says about the microphone. Taken away, the

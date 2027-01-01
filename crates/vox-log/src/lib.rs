@@ -184,7 +184,20 @@ pub fn init(app: &str, log_dir: Option<&Path>, console: bool) -> LogGuard {
     tracing_subscriber::registry().with(file_layer).with(console_layer).with(ice_layer).init();
 
     let prev = std::panic::take_hook();
+    let sidecar = log_dir.clone();
     std::panic::set_hook(Box::new(move |info| {
+        // Synchronous sidecar write: the non-blocking appender can lose this line when
+        // `panic = "abort"` kills the writer thread before it flushes — a dying process must
+        // leave a trace even when the log pipeline dies with it.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("{stamp} {info}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(sidecar.join("panic.log")) {
+            let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+            let _ = std::io::Write::flush(&mut f);
+        }
         tracing::error!(target: "panic", "{info}");
         prev(info);
     }));

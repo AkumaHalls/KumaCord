@@ -409,6 +409,19 @@ impl Mixer {
         Some(std::time::Duration::from_millis((frames as u64 * 1000).div_ceil(MIX_RATE as u64)))
     }
 
+    /// The tags (the players' user ids) of the soundboard clips still playing with voice
+    /// (v1.1: whoever played a sound counts as speaking until it ends or is stopped — the
+    /// caller merges these into the speaking set, see `crate::audio::speaking`). Clips being
+    /// stopped (fading out) do not count; a clip nobody is known to have started carries
+    /// [`NO_TAG`], which the caller filters. Sorted and deduplicated.
+    pub fn speaking_sound_tags(&self) -> Vec<SoundTag> {
+        let g = self.inner.lock();
+        let mut tags: Vec<SoundTag> = g.sounds.iter().filter(|v| v.pos < v.frames() && v.fade.is_none()).map(|v| v.tag).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        tags
+    }
+
     /// Soundboard clips still playing.
     pub fn sounds_active(&self) -> usize {
         self.inner.lock().sounds.len()
@@ -1116,5 +1129,30 @@ mod tests {
         g.set_muted(true);
         assert_eq!(g.effective(), 0.0);
         assert_eq!(g.level(), 0.8);
+    }
+
+    #[test]
+    fn speaking_sound_tags_list_the_players_of_clips_with_voice() {
+        let m = Mixer::new();
+        assert!(m.speaking_sound_tags().is_empty());
+        assert!(m.play_sound_by(clip(1000, 4800, 1), 1, 7));
+        assert!(m.play_sound_by(clip(10, 4800, 1), 1, 8));
+        assert_eq!(m.speaking_sound_tags(), [7, 8]);
+        // The same player twice: one tag in the list.
+        assert!(m.play_sound_by(clip(100, 4800, 1), 1, 7));
+        assert_eq!(m.speaking_sound_tags(), [7, 8]);
+        // A clip with no known player: NO_TAG, the caller's to filter.
+        let m2 = Mixer::new();
+        assert!(m2.play_sound(clip(1000, 480, 1), 1));
+        assert_eq!(m2.speaking_sound_tags(), [NO_TAG]);
+        // Stopped (fading out) clips do not count: both of 7's clips go, 8 stays.
+        assert_eq!(m.stop_sounds(Some(7)), 2);
+        assert_eq!(m.speaking_sound_tags(), [8]);
+        // ...and neither do finished ones.
+        let mut out = vec![0i16; MIX_10MS];
+        for _ in 0..10 {
+            m.mix(&mut out);
+        }
+        assert!(m.speaking_sound_tags().is_empty());
     }
 }

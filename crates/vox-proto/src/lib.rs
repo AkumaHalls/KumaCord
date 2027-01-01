@@ -218,73 +218,183 @@ impl User {
 /// Owner/Admin matrix always wins). The hub is the only enforcer; the app gates its UI
 /// with the same bits. ADMINISTRATOR means every bit below it.
 pub mod perm {
-    /// See the channel at all (without it the channel is hidden, like a private one).
-    pub const VIEW_CHANNEL: u64 = 1 << 0;
-    /// Write in text channels.
-    pub const SEND_MESSAGES: u64 = 1 << 1;
-    /// Send attachments.
-    pub const ATTACH: u64 = 1 << 2;
-    /// React to messages.
-    pub const REACT: u64 = 1 << 3;
-    /// Join a voice room.
-    pub const CONNECT: u64 = 1 << 4;
-    /// Talk in a voice room.
-    pub const SPEAK: u64 = 1 << 5;
-    /// Turn the camera on.
-    pub const VIDEO: u64 = 1 << 6;
-    /// Go Live (share the screen).
-    pub const STREAM: u64 = 1 << 7;
-    /// Delete anybody's message.
-    pub const DELETE_MESSAGES: u64 = 1 << 8;
-    /// Server-mute someone.
-    pub const MUTE_MEMBERS: u64 = 1 << 9;
-    /// Move someone between voice rooms.
-    pub const MOVE_MEMBERS: u64 = 1 << 10;
-    /// End someone's Go Live.
-    pub const STOP_STREAMS: u64 = 1 << 11;
-    /// Disconnect someone from voice.
-    pub const DISCONNECT: u64 = 1 << 12;
+    // Bits sit at Discord's EXACT positions (its "Bitwise Permission Flags") so a Discord bit is
+    // the same bit here — auditable 1:1 parity. The v1.1 KumaCord positions survive only as the
+    // aliases below and in [`LEGACY_TO_DISCORD`], which the one-shot DB migration uses.
+
+    // ---- Discord-exact.
+    /// Create invites.
+    pub const CREATE_INVITE: u64 = 1 << 0;
+    /// Kick members.
+    pub const KICK_MEMBERS: u64 = 1 << 1;
     /// Ban (and unban) members.
-    pub const BAN_MEMBERS: u64 = 1 << 13;
+    pub const BAN_MEMBERS: u64 = 1 << 2;
+    /// Every bit, and overwrites are ignored.
+    pub const ADMINISTRATOR: u64 = 1 << 3;
     /// Create, rename, reorder, make private and delete channels.
-    pub const MANAGE_CHANNELS: u64 = 1 << 14;
-    /// Create and revoke invites.
-    pub const MANAGE_INVITES: u64 = 1 << 15;
-    /// Create, edit, delete custom roles and assign them.
-    pub const MANAGE_ROLES: u64 = 1 << 16;
-    /// Grant badges by hand.
-    pub const MANAGE_BADGES: u64 = 1 << 17;
+    pub const MANAGE_CHANNELS: u64 = 1 << 4;
+    /// Edit the server (and revoke invites).
+    pub const MANAGE_GUILD: u64 = 1 << 5;
+    /// React to messages.
+    pub const ADD_REACTIONS: u64 = 1 << 6;
     /// Read the moderation log.
-    pub const VIEW_AUDIT: u64 = 1 << 18;
+    pub const VIEW_AUDIT_LOG: u64 = 1 << 7;
+    /// Speak with priority in a stage.
+    pub const PRIORITY_SPEAKER: u64 = 1 << 8;
+    /// Go Live (share the screen).
+    pub const STREAM: u64 = 1 << 9;
+    /// See the channel at all (without it the channel is hidden, like a private one).
+    pub const VIEW_CHANNEL: u64 = 1 << 10;
+    /// Write in text channels.
+    pub const SEND_MESSAGES: u64 = 1 << 11;
+    /// Send /tts messages.
+    pub const SEND_TTS_MESSAGES: u64 = 1 << 12;
+    /// Delete anybody's message.
+    pub const MANAGE_MESSAGES: u64 = 1 << 13;
+    /// Auto-embed links.
+    pub const EMBED_LINKS: u64 = 1 << 14;
+    /// Send attachments.
+    pub const ATTACH_FILES: u64 = 1 << 15;
+    /// Read the message history.
+    pub const READ_MESSAGE_HISTORY: u64 = 1 << 16;
+    /// Send `@todos` / `@here`.
+    pub const MENTION_EVERYONE: u64 = 1 << 17;
+    /// Use emojis from other servers.
+    pub const USE_EXTERNAL_EMOJIS: u64 = 1 << 18;
+    /// Read the server's insights.
+    pub const VIEW_GUILD_INSIGHTS: u64 = 1 << 19;
+    /// Join a voice room.
+    pub const CONNECT: u64 = 1 << 20;
+    /// Talk in a voice room.
+    pub const SPEAK: u64 = 1 << 21;
+    /// Server-mute someone.
+    pub const MUTE_MEMBERS: u64 = 1 << 22;
+    /// Server-deafen someone.
+    pub const DEAFEN_MEMBERS: u64 = 1 << 23;
+    /// Move someone between voice rooms.
+    pub const MOVE_MEMBERS: u64 = 1 << 24;
+    /// Use voice activity detection.
+    pub const USE_VAD: u64 = 1 << 25;
+    /// Change their own nickname.
+    pub const CHANGE_NICKNAME: u64 = 1 << 26;
+    /// Change other people's nicknames.
+    pub const MANAGE_NICKNAMES: u64 = 1 << 27;
+    /// Create, edit, delete custom roles and assign them.
+    pub const MANAGE_ROLES: u64 = 1 << 28;
+    /// Manage webhooks.
+    pub const MANAGE_WEBHOOKS: u64 = 1 << 29;
+    /// Rename and delete the server's custom emojis/stickers.
+    pub const MANAGE_EXPRESSIONS: u64 = 1 << 30;
+    /// Use application (slash) commands.
+    pub const USE_APPLICATION_COMMANDS: u64 = 1 << 31;
+    /// Timeout a member (they keep `VIEW_CHANNEL` and `READ_MESSAGE_HISTORY`).
+    pub const MODERATE_MEMBERS: u64 = 1 << 40;
+    /// Use the soundboard.
+    pub const USE_SOUNDBOARD: u64 = 1 << 42;
+    /// Upload new custom emojis/stickers.
+    pub const CREATE_EXPRESSIONS: u64 = 1 << 43;
+    /// Send voice messages.
+    pub const SEND_VOICE_MESSAGES: u64 = 1 << 46;
+    /// Set a voice channel's status.
+    pub const SET_VOICE_CHANNEL_STATUS: u64 = 1 << 48;
+    /// Send polls.
+    pub const SEND_POLLS: u64 = 1 << 49;
+    /// Pin and unpin messages.
+    pub const PIN_MESSAGES: u64 = 1 << 51;
+    /// Post while a channel is in slowmode.
+    pub const BYPASS_SLOWMODE: u64 = 1 << 52;
+
+    // ---- KumaCord-exclusive, in the bit space Discord leaves free.
+    /// Turn the camera on (Discord has no camera bit).
+    pub const VIDEO: u64 = 1 << 58;
+    /// End someone's Go Live.
+    pub const STOP_STREAMS: u64 = 1 << 59;
+    /// Disconnect someone from voice.
+    pub const DISCONNECT: u64 = 1 << 60;
+    /// Grant badges by hand.
+    pub const MANAGE_BADGES: u64 = 1 << 61;
     /// Reset personal passwords (and see the one-time codes).
-    pub const RESET_PASSWORDS: u64 = 1 << 19;
-    /// Upload, rename and delete the server's custom emojis.
-    pub const MANAGE_EMOJIS: u64 = 1 << 21;
-    /// Upload new custom emojis (Discord's `CREATE_GUILD_EXPRESSIONS`). Renaming and deleting
-    /// somebody else's still needs [`MANAGE_EMOJIS`] (Discord's `MANAGE_GUILD_EXPRESSIONS`).
-    pub const CREATE_EMOJIS: u64 = 1 << 22;
-    /// Send `@todos`, which notifies the whole server (Discord's `MENTION_EVERYONE`).
-    pub const MENTION_EVERYONE: u64 = 1 << 23;
+    pub const RESET_PASSWORDS: u64 = 1 << 62;
 
-    /// Everything above — and it cannot be taken from someone by a lower hand.
-    pub const ADMINISTRATOR: u64 = 1 << 20;
+    // ---- KumaCord aliases: the v1.1 names the existing code still uses.
+    /// React to messages.
+    pub const REACT: u64 = ADD_REACTIONS;
+    /// Delete anybody's message.
+    pub const DELETE_MESSAGES: u64 = MANAGE_MESSAGES;
+    /// Send attachments.
+    pub const ATTACH: u64 = ATTACH_FILES;
+    /// Read the moderation log.
+    pub const VIEW_AUDIT: u64 = VIEW_AUDIT_LOG;
+    /// Rename and delete the server's custom emojis.
+    pub const MANAGE_EMOJIS: u64 = MANAGE_EXPRESSIONS;
+    /// Upload new custom emojis.
+    pub const CREATE_EMOJIS: u64 = CREATE_EXPRESSIONS;
+    /// Create and revoke invites.
+    pub const MANAGE_INVITES: u64 = CREATE_INVITE;
 
-    /// Every grantable bit.
-    pub const GRANTABLE: u64 = VIEW_CHANNEL | SEND_MESSAGES | ATTACH | REACT | CONNECT | SPEAK | VIDEO | STREAM
-        | DELETE_MESSAGES | MUTE_MEMBERS | MOVE_MEMBERS | STOP_STREAMS | DISCONNECT | BAN_MEMBERS
-        | MANAGE_CHANNELS | MANAGE_INVITES | MANAGE_ROLES | MANAGE_BADGES | VIEW_AUDIT | RESET_PASSWORDS
-        | MANAGE_EMOJIS | CREATE_EMOJIS | MENTION_EVERYONE | ADMINISTRATOR;
+    /// Every bit a hand may grant (the owner/admin matrix is above all of it).
+    pub const GRANTABLE: u64 = CREATE_INVITE | KICK_MEMBERS | BAN_MEMBERS | MANAGE_CHANNELS | MANAGE_GUILD
+        | ADD_REACTIONS | VIEW_AUDIT_LOG | STREAM | VIEW_CHANNEL | SEND_MESSAGES | SEND_TTS_MESSAGES
+        | MANAGE_MESSAGES | EMBED_LINKS | ATTACH_FILES | READ_MESSAGE_HISTORY | MENTION_EVERYONE
+        | USE_EXTERNAL_EMOJIS | VIEW_GUILD_INSIGHTS | PRIORITY_SPEAKER | CONNECT | SPEAK | MUTE_MEMBERS | DEAFEN_MEMBERS
+        | MOVE_MEMBERS | USE_VAD | CHANGE_NICKNAME | MANAGE_NICKNAMES | MANAGE_ROLES | MANAGE_WEBHOOKS
+        | MANAGE_EXPRESSIONS | USE_APPLICATION_COMMANDS | MODERATE_MEMBERS | USE_SOUNDBOARD
+        | CREATE_EXPRESSIONS | SEND_VOICE_MESSAGES | SET_VOICE_CHANNEL_STATUS | SEND_POLLS | PIN_MESSAGES
+        | BYPASS_SLOWMODE | VIDEO | STOP_STREAMS | DISCONNECT | MANAGE_BADGES | RESET_PASSWORDS
+        | ADMINISTRATOR;
 
     /// What `@everyone` starts with. The old fixed member matrix plus the one power Discord's own
-    /// `@everyone` role carries and this hub now enforces (`MENTION_EVERYONE`). An admin can clear
-    /// any of these and hand them back through custom roles, which is Discord's allow model.
-    /// `CREATE_EMOJIS` is deliberately *not* here: Discord gives `Create Expressions` to staff
-    /// roles, not to `@everyone` by default, and a server that wants it can grant it through a role.
+    /// `@everyone` role carries and this hub enforces (`MENTION_EVERYONE`). An admin can clear any
+    /// of these and hand them back through custom roles, which is Discord's allow model.
+    /// `CREATE_EXPRESSIONS` is deliberately *not* here: Discord gives `Create Expressions` to staff
+    /// roles, not to `@everyone` by default.
     pub const DEFAULT_EVERYONE: u64 =
-        VIEW_CHANNEL | SEND_MESSAGES | ATTACH | REACT | CONNECT | SPEAK | VIDEO | STREAM | MENTION_EVERYONE;
+        VIEW_CHANNEL | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | CONNECT | SPEAK | VIDEO | STREAM | MENTION_EVERYONE;
 
     /// The bits the fixed Moderador ladder adds on top of `@everyone`.
-    pub const MODERATOR_BASE: u64 = DELETE_MESSAGES | MUTE_MEMBERS | MOVE_MEMBERS | STOP_STREAMS | DISCONNECT;
+    pub const MODERATOR_BASE: u64 = MANAGE_MESSAGES | MUTE_MEMBERS | MOVE_MEMBERS | STOP_STREAMS | DISCONNECT;
+
+    /// `(v1.1 position, Discord position)`. The only place the pre-parity positions still exist;
+    /// the hub's one-shot DB migration remaps every stored mask through it.
+    pub const LEGACY_TO_DISCORD: &[(u64, u64)] = &[
+        (1 << 0, VIEW_CHANNEL),
+        (1 << 1, SEND_MESSAGES),
+        (1 << 2, ATTACH_FILES),
+        (1 << 3, ADD_REACTIONS),
+        (1 << 4, CONNECT),
+        (1 << 5, SPEAK),
+        (1 << 6, VIDEO),
+        (1 << 7, STREAM),
+        (1 << 8, MANAGE_MESSAGES),
+        (1 << 9, MUTE_MEMBERS),
+        (1 << 10, MOVE_MEMBERS),
+        (1 << 11, STOP_STREAMS),
+        (1 << 12, DISCONNECT),
+        (1 << 13, BAN_MEMBERS),
+        (1 << 14, MANAGE_CHANNELS),
+        (1 << 15, CREATE_INVITE),
+        (1 << 16, MANAGE_ROLES),
+        (1 << 17, MANAGE_BADGES),
+        (1 << 18, VIEW_AUDIT_LOG),
+        (1 << 19, RESET_PASSWORDS),
+        (1 << 20, ADMINISTRATOR),
+        (1 << 21, MANAGE_EXPRESSIONS),
+        (1 << 22, CREATE_EXPRESSIONS),
+        (1 << 23, MENTION_EVERYONE),
+    ];
+
+    /// Remap a stored v1.1 mask to the Discord positions. **Only ever called on a pre-remap mask**:
+    /// the legacy positions it reads overlap some Discord positions, so running it twice would
+    /// mis-assign. The migration marker guarantees a single run.
+    pub fn remap_legacy(mask: u64) -> u64 {
+        let mut out = 0u64;
+        for &(old, new) in LEGACY_TO_DISCORD {
+            if mask & old != 0 {
+                out |= new;
+            }
+        }
+        out
+    }
 }
 
 /// One custom role (v1.1): a name, a colour, a rank and the permissions it grants.
@@ -670,6 +780,8 @@ pub const PERSONAL_PASSWORD_MAX: usize = 128;
 // - `POST /api/mod/users/{id}/disconnect`                           disconnect from voice
 // - `POST /api/mod/users/{id}/move`             [`ModMoveRequest`]  move to another voice channel
 // - `POST /api/mod/users/{id}/stop-stream`                          end their Go Live
+// - `POST /api/mod/users/{id}/kick`             [`KickRequest`]     remove from the server (the account stays)
+// - `POST /api/mod/users/{id}/timeout`          [`TimeoutRequest`]  silence for a number of minutes
 // - `POST /api/messages/{id}/delete`                                own message, or any (Moderador+)
 // - `POST /api/admin/users/{id}/role`           [`SetRoleRequest`]
 // - `POST /api/admin/users/{id}/reset-password` -> [`ResetPasswordResponse`] (owner only)
@@ -752,17 +864,26 @@ pub struct BanRequest {
     pub reason: String,
 }
 
-/// `POST /api/admin/users/{id}/kick` (v1.1): kick a user from the server.
+/// `POST /api/mod/users/{id}/kick` (v1.1, Discord parity): kick this member from the server.
+/// Empty is allowed (no reason given), same as [`BanRequest`]. The account stays — a new invite
+/// brings the person back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KickRequest {
     #[serde(default)]
     pub reason: String,
 }
 
-/// `POST /api/admin/users/{id}/timeout` (v1.1): timeout a user for a duration.
+/// A timeout lasts at least this many minutes...
+pub const TIMEOUT_MINUTES_MIN: u64 = 1;
+/// ...and at most this many (Discord's own maximum: 28 days).
+pub const TIMEOUT_MINUTES_MAX: u64 = 28 * 24 * 60;
+
+/// `POST /api/mod/users/{id}/timeout` (v1.1, Discord parity): silence this member for `minutes`
+/// minutes ([`TIMEOUT_MINUTES_MIN`] to [`TIMEOUT_MINUTES_MAX`]). Empty `reason` is allowed, same
+/// as [`BanRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutRequest {
-    pub duration_ms: u64,
+    pub minutes: u64,
     #[serde(default)]
     pub reason: String,
 }
@@ -1062,6 +1183,15 @@ pub enum ModAction {
     StopStream,
     /// v1.1: banned from the server (the connection dies right after this arrives).
     Banned { reason: String },
+    /// v1.1 (Discord parity): kicked — removed from the server. The connection dies right after
+    /// this arrives; the account stays (the name, the history), so a new invite brings the
+    /// person back. `by` is who kicked (the event's own `by` carries the same person in full).
+    Kicked { by: UserId, reason: String },
+    /// v1.1 (Discord parity): timed out ("Timed Out") — silenced until `until_ms` (epoch
+    /// milliseconds): no sending, no reacting, no speaking, and the login is refused while it
+    /// runs. The connection dies right after this arrives; the minute `until_ms` passes the
+    /// login works again by itself.
+    TimedOut { by: UserId, until_ms: i64, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1168,6 +1298,31 @@ impl PrivateAccess {
         users.dedup();
         PrivateAccess { roles, users }
     }
+}
+
+/// The id of the implicit `@everyone` role: every member holds it, it is never deleted, and its
+/// channel overwrite applies to everyone (Discord gives it the server's id; here a fixed sentinel).
+pub const EVERYONE_ROLE: i64 = 0;
+
+/// Whom a channel overwrite names: a custom role (including [`EVERYONE_ROLE`]) or one member.
+/// Discord's `Permission Overwrite Object` target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum OverwriteTarget {
+    Role(i64),
+    Member(UserId),
+}
+
+/// One channel override (Discord's `Permission Overwrite Object`): what a role or member gains and
+/// loses on a single channel, on top of the server-wide base. `allow`/`deny` are [`perm`] masks.
+/// Unlike a role (allow-only), an overwrite carries a deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOverride {
+    pub target: OverwriteTarget,
+    #[serde(default)]
+    pub allow: u64,
+    #[serde(default)]
+    pub deny: u64,
 }
 
 /// `GET /api/channels/{id}/messages?before=<MessageId>&limit=<n>` -> `Vec<Message>` (newest first, limit <= 100)
@@ -1922,6 +2077,31 @@ mod tests {
         assert_eq!(serde_json::to_string(&ModAction::ServerMute).unwrap(), r#"{"kind":"server_mute"}"#);
         let ev = ServerEvent::MessageDeleted { channel_id: ChannelId(1), message_id: MessageId(2) };
         assert_eq!(serde_json::to_string(&ev).unwrap(), r#"{"type":"message_deleted","channel_id":1,"message_id":2}"#);
+    }
+
+    /// v1.1 (Discord parity): kick and timeout ride `Moderated` the way the ban does, carrying
+    /// who did it and (for the timeout) when it ends.
+    #[test]
+    fn kicked_and_timed_out_carry_who_and_when() {
+        assert_eq!(
+            serde_json::to_string(&ModAction::Kicked { by: UserId(2), reason: "briga".into() }).unwrap(),
+            r#"{"kind":"kicked","by":2,"reason":"briga"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<ModAction>(r#"{"kind":"kicked","by":2,"reason":"briga"}"#).unwrap(),
+            ModAction::Kicked { by, reason } if by == UserId(2) && reason == "briga"
+        ));
+        assert_eq!(
+            serde_json::to_string(&ModAction::TimedOut { by: UserId(2), until_ms: 1700000000000, reason: String::new() }).unwrap(),
+            r#"{"kind":"timed_out","by":2,"until_ms":1700000000000,"reason":""}"#
+        );
+        // ...and inside the event that carries them, including an empty reason.
+        let ev = ServerEvent::Moderated { action: ModAction::TimedOut { by: UserId(2), until_ms: 7, reason: "flood".into() }, by: role_user(1, Role::Admin) };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ServerEvent>(&json).unwrap(),
+            ServerEvent::Moderated { action: ModAction::TimedOut { by, until_ms: 7, reason }, .. } if by == UserId(2) && reason == "flood"
+        ));
     }
 
     #[test]

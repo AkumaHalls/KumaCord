@@ -150,9 +150,9 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hover: &str, state: IconState) -> Re
 // ---------------------------------------------------------------- sidebar rows
 
 /// Height of a sidebar row.
-pub const ROW_H: f32 = 30.0;
+pub const ROW_H: f32 = 34.0;
 /// Font of a sidebar row's name.
-const ROW_FONT: f32 = 14.0;
+const ROW_FONT: f32 = 15.5;
 /// Font of the counter in a pill.
 const PILL_FONT: f32 = 11.0;
 

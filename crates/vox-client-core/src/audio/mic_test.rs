@@ -55,6 +55,11 @@ impl MicTest {
             gate: cfg.gate.clone(),
             noise: cfg.noise.clone(),
             tap: MicTap::default(),
+            // The mic test probes the device that was chosen: falling back to another one in its
+            // place would prove nothing, and there is no live route or fake bank here.
+            fall_back: false,
+            on_status: None,
+            fake: None,
         };
         let playback = cfg.playback.then(|| PlaybackConfig {
             device: cfg.output_device,
